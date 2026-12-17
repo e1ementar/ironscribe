@@ -1,0 +1,59 @@
+services:
+  ironscribe-sqlite:
+    build: .
+    profiles: ["sqlite"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_BACKEND: sqlite
+      DATABASE_URL: sqlite:///data/ironscribe.db?mode=rwc
+    volumes:
+      - ironscribe_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ironscribe}
+      POSTGRES_USER: ${POSTGRES_USER:-ironscribe}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ironscribe} -d ${POSTGRES_DB:-ironscribe}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  ironscribe-postgres:
+    build: .
+    profiles: ["postgres"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_BACKEND: postgres
+      DATABASE_URL: postgres://${POSTGRES_USER:-ironscribe}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ironscribe}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  ironscribe_data:
+  postgres_data:

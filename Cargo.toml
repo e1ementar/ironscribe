@@ -1,0 +1,92 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dnd-domain",
+    "crates/dnd-rules",
+    "crates/dnd-storage",
+    "crates/dnd-memory",
+    "crates/dnd-ai",
+    "crates/dnd-engine",
+    "crates/dnd-i18n",
+    "crates/dnd-telegram",
+    "crates/dnd-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Async & runtime
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+
+# Serialization & data
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.9"
+thiserror = "2"
+anyhow = "1"
+
+# Storage
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+] }
+
+# HTTP & Telegram
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-tls",
+] }
+axum = "0.8"
+teloxide = { version = "0.17", default-features = false, features = [
+    "rustls",
+    "macros",
+    "webhooks-axum",
+] }
+
+# Crypto & Secrets
+chacha20poly1305 = "0.10"
+secrecy = { version = "0.10", features = ["serde"] }
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+
+# i18n
+fluent-templates = "0.13"
+unic-langid = "0.9"
+
+# Config & Observability
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Internal workspace crates
+dnd-domain = { path = "crates/dnd-domain" }
+dnd-rules = { path = "crates/dnd-rules" }
+dnd-storage = { path = "crates/dnd-storage" }
+dnd-memory = { path = "crates/dnd-memory" }
+dnd-ai = { path = "crates/dnd-ai" }
+dnd-engine = { path = "crates/dnd-engine" }
+dnd-i18n = { path = "crates/dnd-i18n" }
+dnd-telegram = { path = "crates/dnd-telegram" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

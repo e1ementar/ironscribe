@@ -1,0 +1,778 @@
+//! Telegram adapter for Ironscribe v2: commands, reply-to-scene actions,
+//! short-token inline callbacks, deadline sweeper, and long-polling runner.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
+use dnd_domain::model::UserId;
+use dnd_domain::window::{ActionWindow, PlayerSlotState, StakesProposal, WindowKind, WindowPreset};
+use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
+use dnd_rules::pregens::PregenArchetype;
+use dnd_storage::UiCallback;
+use serde_json::{Value, json};
+use teloxide::dispatching::Dispatcher;
+use teloxide::prelude::*;
+use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use teloxide::utils::command::BotCommands;
+use uuid::Uuid;
+
+const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS: u64 = 30_000;
+const TELEGRAM_MAX_CHARS: usize = 4000;
+
+const WELCOME: &str = concat!(
+    "<b>Ironscribe</b>: ИИ-мастер для D&amp;D с честной процедурой хода.\n",
+    "В группе включен privacy mode: бот не читает флуд и реагирует только на реплаи и команды.\n\n",
+    "Команды:\n",
+    "/new_oneshot - запустить стартовый ваншот\n",
+    "/join - присоединиться к партии в этом чате\n",
+    "/pause - встать на паузу\n",
+    "/resume - вернуться и получить догонялку\n",
+    "/status - табло окна и дедлайн\n",
+    "/summary - последняя сводка эпизода\n\n",
+    "Чтобы заявить ход, ответь реплаем на сообщение бота.",
+);
+
+#[derive(BotCommands, Clone)]
+#[command(rename_rule = "snake_case")]
+pub enum Command {
+    #[command(description = "приветствие")]
+    Start,
+    #[command(description = "запустить стартовый ваншот")]
+    NewOneshot,
+    #[command(description = "присоединиться к партии")]
+    Join,
+    #[command(description = "встать на паузу")]
+    Pause,
+    #[command(description = "вернуться и получить догонялку")]
+    Resume,
+    #[command(description = "табло окна и дедлайн")]
+    Status,
+    #[command(description = "последняя сводка эпизода")]
+    Summary,
+}
+
+pub struct BotContext {
+    pub coordinator: Arc<TurnCoordinator>,
+}
+
+async fn report_error<E: std::fmt::Display>(bot: &Bot, chat: ChatId, err: E) -> ResponseResult<()> {
+    tracing::warn!("bot error: {err}");
+    bot.send_message(chat, format!("Ошибка: {}", escape_html(&err.to_string())))
+        .parse_mode(ParseMode::Html)
+        .await?;
+    Ok(())
+}
+
+macro_rules! try_or_report {
+    ($res:expr, $bot:expr, $chat:expr) => {
+        match $res {
+            Ok(value) => value,
+            Err(err) => return report_error(&$bot, $chat, err).await,
+        }
+    };
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn to_domain_user(tg_user_id: u64) -> UserId {
+    UserId(i64::try_from(tg_user_id).unwrap_or(0))
+}
+
+fn short_token() -> String {
+    let raw = Uuid::new_v4().simple().to_string();
+    raw[..16].to_string()
+}
+
+#[must_use]
+pub fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[must_use]
+pub fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
+    let max = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        while word.chars().count() > max {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+            }
+            let cut = word
+                .char_indices()
+                .nth(max)
+                .map_or(word.len(), |(idx, _)| idx);
+            chunks.push(word[..cut].to_string());
+            word = &word[cut..];
+        }
+        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > max {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn fmt_msk(ms: u64) -> String {
+    let secs = ms.div_euclid(1_000) + 3 * 3_600;
+    let days = secs.div_euclid(86_400);
+    let time_of_day = secs.rem_euclid(86_400);
+    let (h, m) = (time_of_day / 3_600, time_of_day % 3_600 / 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{day:02}.{month:02}.{year:04} {h:02}:{m:02} MSK")
+}
+
+fn fmt_remaining(deadline_ms: u64, now: u64) -> String {
+    let left_s = deadline_ms.saturating_sub(now) / 1_000;
+    let (h, m, s) = (left_s / 3_600, left_s % 3_600 / 60, left_s % 60);
+    if h > 0 {
+        format!("{h}ч {m}м")
+    } else {
+        format!("{m}м {s}с")
+    }
+}
+
+const fn kind_label(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Action => "действие",
+        WindowKind::Vote => "голосование",
+    }
+}
+
+fn format_stakes_card(stakes: &StakesProposal) -> String {
+    let mut card = format!(
+        "<b>Ставки за действие</b>\nПонял так: {}\n",
+        escape_html(&stakes.understood_intent),
+    );
+    if let Some(label) = stakes.check_label.as_deref() {
+        let _ = writeln!(card, "Проверка: {}", escape_html(label));
+    }
+    if let Some(formula) = &stakes.formula {
+        let _ = writeln!(card, "Формула: <code>{formula}</code>");
+    }
+    if let Some(dc) = stakes.dc {
+        let difficulty = stakes.difficulty_label.as_deref().unwrap_or("сложность");
+        let _ = writeln!(card, "Цель: DC {dc} ({})", escape_html(difficulty));
+    }
+    if !stakes.failure_cost.is_empty() {
+        let _ = writeln!(card, "Цена провала: {}", escape_html(&stakes.failure_cost));
+    }
+    if !stakes.safe_fallback.is_empty() {
+        let _ = writeln!(
+            card,
+            "Безопасный вариант: {}",
+            escape_html(&stakes.safe_fallback)
+        );
+    }
+    card.push_str("<i>Обещание мастера: последствия провала не жестче названной цены.</i>");
+    card
+}
+
+fn format_scoreboard(window: &ActionWindow) -> String {
+    let mut out = format!(
+        "<b>Табло окна ({})</b> | дедлайн: {}\n",
+        kind_label(window.kind),
+        fmt_msk(window.deadline_ms),
+    );
+    for (user, state) in &window.slots {
+        let line = match state {
+            PlayerSlotState::Pending => "ход не сдан".to_string(),
+            PlayerSlotState::Paused { missed_streak } => {
+                format!("на паузе (пропущено: {missed_streak})")
+            }
+            PlayerSlotState::ActionRecorded {
+                text,
+                locked_roll,
+                ready,
+                ..
+            } => {
+                if let Some(roll) = locked_roll {
+                    format!("готово, бросок {}", roll.total)
+                } else if *ready {
+                    format!("готово: {}", escape_html(text))
+                } else {
+                    format!("записано: {}", escape_html(text))
+                }
+            }
+        };
+        let _ = writeln!(out, "Игрок {}: {line}", user.0);
+    }
+    if let Some(vote) = &window.vote {
+        let _ = writeln!(out, "Голосование: {}", escape_html(&vote.prompt));
+        for option in &vote.options {
+            let _ = writeln!(out, "- {}", escape_html(&option.label));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Осталось: {}",
+        fmt_remaining(window.deadline_ms, now_ms())
+    );
+    out
+}
+
+fn format_resolution(res: &WindowResolution) -> String {
+    let mut out = format!("<b>Итог окна</b>\n{}\n", escape_html(&res.narration));
+    if !res.roll_summaries.is_empty() {
+        out.push_str("\n<b>Броски</b>\n");
+        for line in &res.roll_summaries {
+            let _ = writeln!(out, "- <code>{}</code>", escape_html(line));
+        }
+    }
+    if let Some(summary) = &res.summary {
+        let _ = writeln!(
+            out,
+            "\nСводка эпизода #{} (/summary)",
+            summary.episode_number
+        );
+    }
+    if let Some(next) = &res.next_window {
+        let _ = writeln!(
+            out,
+            "Следующее окно ({}): до {}",
+            kind_label(next.kind),
+            fmt_msk(next.deadline_ms)
+        );
+    }
+    out
+}
+
+fn format_summary(summary: &EpisodeSummary) -> String {
+    let mut out = format!("<b>Сводка эпизода #{}</b>\n", summary.episode_number);
+    for entry in &summary.entries {
+        let label = match entry.status {
+            EpistemicStatus::ObservedFact => "Факт",
+            EpistemicStatus::Hypothesis => "Предположение",
+            EpistemicStatus::OpenQuestion => "Открытый вопрос",
+        };
+        let _ = writeln!(out, "- [{label}] {}", escape_html(&entry.text));
+    }
+    out
+}
+
+async fn send_html_chunked(bot: &Bot, chat: ChatId, html: &str) -> ResponseResult<()> {
+    for chunk in chunk_message(html, TELEGRAM_MAX_CHARS) {
+        bot.send_message(chat, chunk)
+            .parse_mode(ParseMode::Html)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Shared group buttons use `UserId(0)` so any group member can click them.
+const SHARED_BUTTON_USER: UserId = UserId(0);
+
+async fn build_join_keyboard(
+    ctx: &BotContext,
+    campaign_id: &dnd_domain::CampaignId,
+    now: u64,
+) -> Result<InlineKeyboardMarkup, dnd_storage::StorageError> {
+    let mut row = Vec::new();
+    for (action, label) in [
+        ("join_rogue", "Плут"),
+        ("join_cleric", "Жрец"),
+        ("join_wizard", "Маг"),
+    ] {
+        let token = short_token();
+        ctx.coordinator
+            .storage
+            .put_ui_callback(&UiCallback {
+                token: token.clone(),
+                campaign_id: campaign_id.clone(),
+                user_id: SHARED_BUTTON_USER,
+                action_kind: action.to_string(),
+                payload: json!({}),
+                expires_at_ms: now + CALLBACK_TTL_MS,
+            })
+            .await?;
+        row.push(InlineKeyboardButton::callback(label, token));
+    }
+    Ok(InlineKeyboardMarkup::new(vec![row]))
+}
+
+async fn send_resolution_with_buttons(
+    bot: &Bot,
+    chat: ChatId,
+    ctx: &BotContext,
+    res: &WindowResolution,
+    now: u64,
+) -> ResponseResult<()> {
+    send_html_chunked(bot, chat, &format_resolution(res)).await?;
+    if let Some(next) = &res.next_window
+        && let Some(vote) = &next.vote
+    {
+        let mut rows = Vec::new();
+        for option in &vote.options {
+            let token = short_token();
+            if ctx
+                .coordinator
+                .storage
+                .put_ui_callback(&UiCallback {
+                    token: token.clone(),
+                    campaign_id: next.campaign_id.clone(),
+                    user_id: SHARED_BUTTON_USER,
+                    action_kind: "vote".to_string(),
+                    payload: json!({ "option_id": option.id }),
+                    expires_at_ms: now + CALLBACK_TTL_MS,
+                })
+                .await
+                .is_ok()
+            {
+                rows.push(vec![InlineKeyboardButton::callback(
+                    option.label.clone(),
+                    token,
+                )]);
+            }
+        }
+        if !rows.is_empty() {
+            bot.send_message(
+                chat,
+                format!("<b>Голосование:</b> {}", escape_html(&vote.prompt)),
+            )
+            .parse_mode(ParseMode::Html)
+            .reply_markup(InlineKeyboardMarkup::new(rows))
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn handle_command(
+    bot: Bot,
+    msg: Message,
+    cmd: Command,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let chat = msg.chat.id;
+    let chat_id = chat.0;
+    let user = to_domain_user(from.id.0);
+    let storage = ctx.coordinator.storage.clone();
+
+    match cmd {
+        Command::Start => {
+            bot.send_message(chat, WELCOME)
+                .parse_mode(ParseMode::Html)
+                .await?;
+            return Ok(());
+        }
+        Command::NewOneshot => {
+            let now = now_ms();
+            let (campaign, window) = try_or_report!(
+                ctx.coordinator
+                    .start_oneshot(chat_id, user, WindowPreset::Standard12h, now)
+                    .await,
+                bot,
+                chat
+            );
+            let mut text = format!(
+                "<b>Ваншот «{}» запущен.</b>\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
+                escape_html(&campaign.name),
+            );
+            text.push_str(&format_scoreboard(&window));
+            let keyboard = try_or_report!(
+                build_join_keyboard(&ctx, &campaign.id, now).await,
+                bot,
+                chat
+            );
+            bot.send_message(chat, text)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(keyboard)
+                .await?;
+            return Ok(());
+        }
+        Command::Join | Command::Pause | Command::Resume | Command::Status | Command::Summary => {}
+    }
+
+    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat_id).await, bot, chat)
+    else {
+        bot.send_message(
+            chat,
+            "Кампания в этом чате не найдена. Запусти /new_oneshot.",
+        )
+        .await?;
+        return Ok(());
+    };
+
+    match cmd {
+        Command::Join => {
+            let existing = try_or_report!(storage.list_characters(&campaign.id).await, bot, chat);
+            let archetype = match existing.len() % 4 {
+                0 => PregenArchetype::Fighter,
+                1 => PregenArchetype::Rogue,
+                2 => PregenArchetype::Cleric,
+                _ => PregenArchetype::Wizard,
+            };
+            let sheet = try_or_report!(
+                ctx.coordinator
+                    .join_with_pregen(&campaign.id, user, archetype)
+                    .await,
+                bot,
+                chat
+            );
+            bot.send_message(
+                chat,
+                format!(
+                    "Готово: ты в партии за героя <b>{}</b> (HP {}, AC {}).",
+                    escape_html(&sheet.name),
+                    sheet.hp_max,
+                    sheet.ac
+                ),
+            )
+            .parse_mode(ParseMode::Html)
+            .await?;
+        }
+        Command::Pause => {
+            try_or_report!(
+                ctx.coordinator.pause_player(&campaign.id, user).await,
+                bot,
+                chat
+            );
+            bot.send_message(chat, "Ты на паузе. Вернуться с догонялкой: /resume.")
+                .await?;
+        }
+        Command::Resume => {
+            let catchup = try_or_report!(
+                ctx.coordinator
+                    .resume_player_catchup(&campaign.id, user)
+                    .await,
+                bot,
+                chat
+            );
+            bot.send_message(chat, escape_html(&catchup))
+                .parse_mode(ParseMode::Html)
+                .await?;
+        }
+        Command::Status => {
+            match try_or_report!(storage.get_open_window(&campaign.id).await, bot, chat) {
+                Some(window) => {
+                    bot.send_message(chat, format_scoreboard(&window))
+                        .parse_mode(ParseMode::Html)
+                        .await?;
+                }
+                None => {
+                    bot.send_message(chat, "Открытого окна нет.").await?;
+                }
+            }
+        }
+        Command::Summary => {
+            match try_or_report!(
+                storage.get_latest_episode_summary(&campaign.id).await,
+                bot,
+                chat
+            ) {
+                Some(summary) => {
+                    bot.send_message(chat, format_summary(&summary))
+                        .parse_mode(ParseMode::Html)
+                        .await?;
+                }
+                None => {
+                    bot.send_message(chat, "Сводок пока нет.").await?;
+                }
+            }
+        }
+        Command::Start | Command::NewOneshot => {}
+    }
+    Ok(())
+}
+
+pub async fn handle_reply_action(
+    bot: Bot,
+    msg: Message,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let Some(reply) = msg.reply_to_message() else {
+        return Ok(());
+    };
+    if !reply.from.as_ref().is_some_and(|f| f.is_bot) {
+        return Ok(());
+    }
+    let Some(text) = msg.text() else {
+        return Ok(());
+    };
+
+    let chat = msg.chat.id;
+    let user = to_domain_user(from.id.0);
+    let now = now_ms();
+    let storage = &ctx.coordinator.storage;
+
+    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat.0).await, bot, chat)
+    else {
+        return Ok(());
+    };
+
+    let (window_id, stakes) = match ctx
+        .coordinator
+        .submit_action(
+            &campaign.id,
+            user,
+            text.to_string(),
+            i64::from(msg.id.0),
+            now,
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(EngineError::NoOpenWindow) => {
+            bot.send_message(chat, "Сейчас нет открытого окна действия.")
+                .await?;
+            return Ok(());
+        }
+        Err(err) => return report_error(&bot, chat, err).await,
+    };
+
+    let token = short_token();
+    try_or_report!(
+        storage
+            .put_ui_callback(&UiCallback {
+                token: token.clone(),
+                campaign_id: campaign.id.clone(),
+                user_id: user,
+                action_kind: "roll_now".to_string(),
+                payload: json!({ "window_id": window_id.0 }),
+                expires_at_ms: now + CALLBACK_TTL_MS,
+            })
+            .await,
+        bot,
+        chat
+    );
+
+    let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "Ок, бросить сейчас",
+        token,
+    )]]);
+    bot.send_message(chat, format_stakes_card(&stakes))
+        .parse_mode(ParseMode::Html)
+        .reply_markup(keyboard)
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn handle_callback(
+    bot: Bot,
+    q: CallbackQuery,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    let user = to_domain_user(q.from.id.0);
+    let Some(token) = q.data.as_deref() else {
+        return Ok(());
+    };
+
+    let storage = &ctx.coordinator.storage;
+    let now = now_ms();
+    let cb = match storage.get_ui_callback(token, now).await {
+        Ok(Some(cb)) if cb.user_id == SHARED_BUTTON_USER || cb.user_id == user => {
+            bot.answer_callback_query(q.id).await?;
+            cb
+        }
+        Ok(Some(_)) => {
+            bot.answer_callback_query(q.id)
+                .text("Эта кнопка принадлежит другому игроку.")
+                .await?;
+            return Ok(());
+        }
+        Ok(None) => {
+            bot.answer_callback_query(q.id)
+                .text("Кнопка устарела.")
+                .await?;
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::warn!("get_ui_callback({token}): {err}");
+            bot.answer_callback_query(q.id).await?;
+            return Ok(());
+        }
+    };
+
+    let Some(campaign) = storage.get_campaign(&cb.campaign_id).await.ok().flatten() else {
+        return Ok(());
+    };
+    let chat = ChatId(campaign.telegram_chat_id);
+
+    match cb.action_kind.as_str() {
+        "roll_now" => {
+            if let Some(expected_window_id) = cb.payload.get("window_id").and_then(Value::as_str)
+                && let Ok(Some(open)) = storage.get_open_window(&cb.campaign_id).await
+                && open.id.0 != expected_window_id
+            {
+                bot.send_message(chat, "Эта карточка ставок относится к прошлому окну.")
+                    .await?;
+                return Ok(());
+            }
+            let (roll, resolution) = try_or_report!(
+                ctx.coordinator
+                    .confirm_and_roll_now(&cb.campaign_id, user, now)
+                    .await,
+                bot,
+                chat
+            );
+            let text = match roll {
+                Some(r) => format!("Бросок: <code>{}</code>", escape_html(&r.to_string())),
+                None => "Действие зафиксировано, ждем остальных.".to_string(),
+            };
+            send_html_chunked(&bot, chat, &text).await?;
+            if let Some(res) = resolution {
+                send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
+            }
+        }
+        "join_rogue" | "join_cleric" | "join_wizard" => {
+            let (archetype, label) = match cb.action_kind.as_str() {
+                "join_rogue" => (PregenArchetype::Rogue, "плут"),
+                "join_cleric" => (PregenArchetype::Cleric, "жрец"),
+                _ => (PregenArchetype::Wizard, "маг"),
+            };
+            try_or_report!(
+                ctx.coordinator
+                    .join_with_pregen(&cb.campaign_id, user, archetype)
+                    .await,
+                bot,
+                chat
+            );
+            bot.send_message(chat, format!("Готово: ты в партии ({label})."))
+                .await?;
+        }
+        "pause" => {
+            try_or_report!(
+                ctx.coordinator.pause_player(&cb.campaign_id, user).await,
+                bot,
+                chat
+            );
+            bot.send_message(chat, "Ты на паузе. Вернуться: /resume.")
+                .await?;
+        }
+        "vote" => {
+            let Some(option_id) = cb.payload.get("option_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            let resolution = try_or_report!(
+                ctx.coordinator
+                    .cast_vote(&cb.campaign_id, user, option_id, now)
+                    .await,
+                bot,
+                chat
+            );
+            if let Some(res) = resolution {
+                send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
+            } else {
+                bot.send_message(chat, "Голос учтен.").await?;
+            }
+        }
+        other => tracing::warn!("unknown callback action: {other}"),
+    }
+    Ok(())
+}
+
+async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
+    let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(SWEEP_INTERVAL_MS));
+    loop {
+        ticker.tick().await;
+        let now = now_ms();
+        let storage = &ctx.coordinator.storage;
+        if let Ok(pruned) = storage.prune_expired_callbacks(now).await
+            && pruned > 0
+        {
+            tracing::debug!("pruned ui callbacks: {pruned}");
+        }
+        let resolutions = match ctx.coordinator.sweep_expired_windows(now).await {
+            Ok(resolutions) => resolutions,
+            Err(err) => {
+                tracing::warn!("sweep_expired_windows: {err}");
+                continue;
+            }
+        };
+        for res in &resolutions {
+            let Some(campaign_id) = res.summary.as_ref().map(|summary| &summary.campaign_id) else {
+                continue;
+            };
+            let Ok(Some(campaign)) = storage.get_campaign(campaign_id).await else {
+                continue;
+            };
+            if let Err(err) = send_resolution_with_buttons(
+                &bot,
+                ChatId(campaign.telegram_chat_id),
+                &ctx,
+                res,
+                now,
+            )
+            .await
+            {
+                tracing::warn!("sweep notify chat {}: {err}", campaign.telegram_chat_id);
+            }
+        }
+    }
+}
+
+pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
+    tokio::spawn(deadline_sweeper(bot.clone(), ctx.clone()));
+
+    let handler = dptree::entry()
+        .branch(
+            Update::filter_message()
+                .filter_command::<Command>()
+                .endpoint(handle_command),
+        )
+        .branch(Update::filter_message().endpoint(handle_reply_action))
+        .branch(Update::filter_edited_message().endpoint(handle_reply_action))
+        .branch(Update::filter_callback_query().endpoint(handle_callback));
+
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![ctx])
+        .build()
+        .dispatch()
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_html_escapes_required_chars() {
+        assert_eq!(escape_html("a & b < c > d"), "a &amp; b &lt; c &gt; d");
+    }
+
+    #[test]
+    fn chunk_respects_max_chars() {
+        let text = "alpha beta gamma delta epsilon zeta";
+        for max in 1..=20 {
+            for chunk in chunk_message(text, max) {
+                assert!(chunk.chars().count() <= max);
+            }
+        }
+        assert_eq!(chunk_message("", 5), Vec::<String>::new());
+    }
+}

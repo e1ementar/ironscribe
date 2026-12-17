@@ -1,0 +1,991 @@
+//! SQLite backend: WAL mode, foreign keys on, FTS5 full-text search over lore.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
+use dnd_domain::memory::EpisodeSummary;
+use dnd_domain::model::{Campaign, CampaignId, CharacterId, CharacterSheet, TurnNumber, UserId};
+use dnd_domain::window::ActionWindow;
+use sqlx::migrate::Migrator;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+use crate::{
+    LoreHit, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64, window_kind_str,
+    window_status_str, window_write_error,
+};
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
+
+pub struct SqliteStorage {
+    pool: SqlitePool,
+}
+
+impl SqliteStorage {
+    pub async fn new(database_url: &str) -> Result<Self> {
+        let path = database_url
+            .strip_prefix("sqlite://")
+            .or_else(|| database_url.strip_prefix("sqlite:"))
+            .unwrap_or(database_url);
+        let path = path.split('?').next().unwrap_or(path);
+
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .create_if_missing(true);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        Ok(Self { pool })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct CampaignRow {
+    id: String,
+    telegram_chat_id: i64,
+    name: String,
+    settings_json: String,
+    owner_id: i64,
+    members_json: String,
+    turn: i64,
+    version: i64,
+    initiative_json: String,
+    active_character: Option<String>,
+}
+
+impl CampaignRow {
+    fn into_model(self) -> Result<Campaign> {
+        Ok(Campaign {
+            id: CampaignId(self.id),
+            telegram_chat_id: self.telegram_chat_id,
+            name: self.name,
+            settings: serde_json::from_str(&self.settings_json)?,
+            owner: UserId(self.owner_id),
+            members: serde_json::from_str(&self.members_json)?,
+            turn: TurnNumber(
+                u32::try_from(self.turn)
+                    .map_err(|_| StorageError::OutOfRange(i128::from(self.turn)))?,
+            ),
+            version: self.version,
+            initiative_order: serde_json::from_str(&self.initiative_json)?,
+            active_character: self.active_character.map(CharacterId),
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct VersionRow {
+    version: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct SheetRow {
+    sheet_json: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SeqRow {
+    seq: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct EventRow {
+    seq: i64,
+    at_ms: i64,
+    event_json: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SnapshotRow {
+    snapshot_json: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct IdRow {
+    id: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct LoreRow {
+    id: i64,
+    campaign_id: String,
+    title: String,
+    body: String,
+    is_secret: bool,
+}
+
+impl LoreRow {
+    fn into_hit(self) -> LoreHit {
+        LoreHit {
+            id: self.id,
+            campaign_id: CampaignId(self.campaign_id),
+            title: self.title,
+            body: self.body,
+            is_secret: self.is_secret,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct UiCallbackRow {
+    token: String,
+    campaign_id: String,
+    user_id: i64,
+    action_kind: String,
+    payload_json: String,
+    expires_at_ms: i64,
+}
+
+impl UiCallbackRow {
+    fn into_domain(self) -> Result<UiCallback> {
+        Ok(UiCallback {
+            token: self.token,
+            campaign_id: CampaignId(self.campaign_id),
+            user_id: UserId(self.user_id),
+            action_kind: self.action_kind,
+            payload: serde_json::from_str(&self.payload_json)?,
+            expires_at_ms: to_u64(self.expires_at_ms)?,
+        })
+    }
+}
+
+fn fts_match_query(query: &str) -> String {
+    query
+        .split_whitespace()
+        .map(|token| format!("\"{}\"", token.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+
+#[async_trait]
+impl Storage for SqliteStorage {
+    async fn migrate(&self) -> Result<()> {
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn upsert_campaign(&self, campaign: &Campaign) -> Result<Campaign> {
+        let id = campaign.id.0.clone();
+        let settings_json = serde_json::to_string(&campaign.settings)?;
+        let members_json = serde_json::to_string(&campaign.members)?;
+        let initiative_json = serde_json::to_string(&campaign.initiative_order)?;
+        let active = campaign.active_character.as_ref().map(|c| c.0.clone());
+
+        let stored_version: Option<i64> =
+            sqlx::query_as::<_, VersionRow>("SELECT version FROM campaigns WHERE id = ?1")
+                .bind(&id)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|row| row.version);
+
+        let updated;
+        if let Some(stored) = stored_version {
+            if stored != campaign.version {
+                return Err(StorageError::VersionConflict {
+                    campaign_id: id,
+                    stored,
+                    attempted: campaign.version,
+                });
+            }
+            let new_version = campaign.version + 1;
+            let result = sqlx::query(&format!(
+                "UPDATE campaigns
+                    SET telegram_chat_id = ?2,
+                        name = ?3,
+                        settings_json = ?4,
+                        owner_id = ?5,
+                        members_json = ?6,
+                        turn = ?7,
+                        version = ?8,
+                        initiative_json = ?9,
+                        active_character = ?10,
+                        updated_at = {NOW_SQL}
+                  WHERE id = ?1 AND version = ?11"
+            ))
+            .bind(&id)
+            .bind(campaign.telegram_chat_id)
+            .bind(&campaign.name)
+            .bind(settings_json)
+            .bind(campaign.owner.0)
+            .bind(members_json)
+            .bind(i64::from(campaign.turn.0))
+            .bind(new_version)
+            .bind(initiative_json)
+            .bind(active)
+            .bind(campaign.version)
+            .execute(&self.pool)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(StorageError::VersionConflict {
+                    campaign_id: id,
+                    stored: campaign.version,
+                    attempted: campaign.version,
+                });
+            }
+            updated = true;
+        } else {
+            let result = sqlx::query(&format!(
+                "INSERT INTO campaigns
+                    (id, telegram_chat_id, name, settings_json, owner_id, members_json,
+                     turn, version, initiative_json, active_character, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, {NOW_SQL}, {NOW_SQL})
+                 ON CONFLICT (id) DO NOTHING"
+            ))
+            .bind(&id)
+            .bind(campaign.telegram_chat_id)
+            .bind(&campaign.name)
+            .bind(settings_json)
+            .bind(campaign.owner.0)
+            .bind(members_json)
+            .bind(i64::from(campaign.turn.0))
+            .bind(campaign.version)
+            .bind(initiative_json)
+            .bind(active)
+            .execute(&self.pool)
+            .await?;
+            if result.rows_affected() == 0 {
+                return Err(StorageError::VersionConflict {
+                    campaign_id: id,
+                    stored: campaign.version,
+                    attempted: campaign.version,
+                });
+            }
+            updated = false;
+        }
+
+        let mut campaign = campaign.clone();
+        if updated {
+            campaign.version += 1;
+        }
+        Ok(campaign)
+    }
+
+    async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>> {
+        let row = sqlx::query_as::<_, CampaignRow>(
+            "SELECT id, telegram_chat_id, name, settings_json, owner_id, members_json,
+                    turn, version, initiative_json, active_character
+               FROM campaigns
+              WHERE id = ?1",
+        )
+        .bind(id.0.clone())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(CampaignRow::into_model).transpose()
+    }
+
+    async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>> {
+        let row = sqlx::query_as::<_, CampaignRow>(
+            "SELECT id, telegram_chat_id, name, settings_json, owner_id, members_json,
+                    turn, version, initiative_json, active_character
+               FROM campaigns
+              WHERE telegram_chat_id = ?1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(CampaignRow::into_model).transpose()
+    }
+
+    async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()> {
+        let result = sqlx::query(&format!(
+            "UPDATE campaigns
+                SET telegram_chat_id = ?2,
+                    updated_at = {NOW_SQL}
+              WHERE id = ?1"
+        ))
+        .bind(id.0.clone())
+        .bind(new_chat_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::CampaignNotFound(id.0.clone()));
+        }
+        Ok(())
+    }
+
+    async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()> {
+        let result = sqlx::query(&format!(
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, {NOW_SQL})
+             ON CONFLICT (id) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                sheet_json = excluded.sheet_json,
+                updated_at = {NOW_SQL}
+             WHERE characters.campaign_id = excluded.campaign_id"
+        ))
+        .bind(sheet.id.0.clone())
+        .bind(sheet.campaign_id.0.clone())
+        .bind(sheet.owner.0)
+        .bind(serde_json::to_string(sheet)?)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StorageError::TenantMismatch {
+                entity_id: sheet.id.0.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn list_characters(&self, campaign_id: &CampaignId) -> Result<Vec<CharacterSheet>> {
+        let rows = sqlx::query_as::<_, SheetRow>(
+            "SELECT sheet_json FROM characters WHERE campaign_id = ?1 ORDER BY updated_at, id",
+        )
+        .bind(campaign_id.0.clone())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok(serde_json::from_str(&row.sheet_json)?))
+            .collect()
+    }
+
+    async fn append_event(&self, event: &GameEvent, at_ms: u64) -> Result<u64> {
+        let row = sqlx::query_as::<_, SeqRow>(
+            "INSERT INTO game_events (campaign_id, at_ms, event_json)
+             VALUES (?1, ?2, ?3)
+             RETURNING seq",
+        )
+        .bind(event.campaign_id().0.clone())
+        .bind(to_i64(at_ms)?)
+        .bind(serde_json::to_string(event)?)
+        .fetch_one(&self.pool)
+        .await?;
+        to_u64(row.seq)
+    }
+
+    async fn list_events(
+        &self,
+        campaign_id: &CampaignId,
+        after_seq: u64,
+        limit: i64,
+    ) -> Result<Vec<RecordedEvent>> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT seq, at_ms, event_json
+               FROM game_events
+              WHERE campaign_id = ?1 AND seq > ?2
+              ORDER BY seq
+              LIMIT ?3",
+        )
+        .bind(campaign_id.0.clone())
+        .bind(to_i64(after_seq)?)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(RecordedEvent {
+                    seq: to_u64(row.seq)?,
+                    at_ms: to_u64(row.at_ms)?,
+                    event: serde_json::from_str(&row.event_json)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn save_snapshot(&self, snapshot: &TurnSnapshot) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO turn_snapshots (campaign_id, turn, taken_at_ms, snapshot_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (campaign_id, turn) DO UPDATE SET
+                taken_at_ms = excluded.taken_at_ms,
+                snapshot_json = excluded.snapshot_json",
+        )
+        .bind(snapshot.campaign_id.0.clone())
+        .bind(i64::from(snapshot.turn.0))
+        .bind(to_i64(snapshot.taken_at_ms)?)
+        .bind(serde_json::to_string(snapshot)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn pop_latest_snapshot(&self, campaign_id: &CampaignId) -> Result<Option<TurnSnapshot>> {
+        let row = sqlx::query_as::<_, SnapshotRow>(
+            "DELETE FROM turn_snapshots
+              WHERE campaign_id = ?1
+                AND turn = (SELECT MAX(turn) FROM turn_snapshots WHERE campaign_id = ?1)
+              RETURNING snapshot_json",
+        )
+        .bind(campaign_id.0.clone())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| Ok(serde_json::from_str(&row.snapshot_json)?))
+            .transpose()
+    }
+
+    async fn add_lore(
+        &self,
+        campaign_id: &CampaignId,
+        title: &str,
+        body: &str,
+        is_secret: bool,
+    ) -> Result<i64> {
+        let row = sqlx::query_as::<_, IdRow>(
+            "INSERT INTO lore_entries (campaign_id, title, body, is_secret)
+             VALUES (?1, ?2, ?3, ?4)
+             RETURNING id",
+        )
+        .bind(campaign_id.0.clone())
+        .bind(title)
+        .bind(body)
+        .bind(is_secret)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.id)
+    }
+
+    async fn search_lore(
+        &self,
+        campaign_id: &CampaignId,
+        query: &str,
+        include_secret: bool,
+    ) -> Result<Vec<LoreHit>> {
+        let cid = campaign_id.0.clone();
+        let trimmed = query.trim();
+        let secret_flag = i64::from(include_secret);
+
+        if trimmed.is_empty() {
+            let pattern = format!("%{trimmed}%");
+            let rows = sqlx::query_as::<_, LoreRow>(
+                "SELECT l.id, l.campaign_id, l.title, l.body, l.is_secret
+                   FROM lore_entries l
+                  WHERE l.campaign_id = ?1
+                    AND (l.title LIKE ?2 OR l.body LIKE ?2)
+                    AND (?3 = 1 OR l.is_secret = 0)
+                  ORDER BY l.id
+                  LIMIT 50",
+            )
+            .bind(&cid)
+            .bind(pattern)
+            .bind(secret_flag)
+            .fetch_all(&self.pool)
+            .await?;
+            return Ok(rows.into_iter().map(LoreRow::into_hit).collect());
+        }
+
+        let rows = sqlx::query_as::<_, LoreRow>(
+            "SELECT l.id, l.campaign_id, l.title, l.body, l.is_secret
+               FROM lore_entries l
+               JOIN lore_fts ON lore_fts.rowid = l.id
+              WHERE lore_fts MATCH ?1
+                AND l.campaign_id = ?2
+                AND (?3 = 1 OR l.is_secret = 0)
+              ORDER BY rank
+              LIMIT 50",
+        )
+        .bind(fts_match_query(trimmed))
+        .bind(&cid)
+        .bind(secret_flag)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(LoreRow::into_hit).collect())
+    }
+
+    async fn upsert_window(&self, window: &ActionWindow) -> Result<ActionWindow> {
+        let deadline_ms = to_i64(window.deadline_ms)?;
+        let updated_at = Utc::now().to_rfc3339();
+        let kind = window_kind_str(window.kind);
+        let status = window_status_str(window.status);
+        let campaign_id = window.campaign_id.clone();
+
+        let mut tx = self.pool.begin().await?;
+
+        let stored: Option<i64> =
+            sqlx::query_scalar::<_, i64>("SELECT version FROM action_windows WHERE id = ?1")
+                .bind(&window.id.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        let mut out = window.clone();
+        match stored {
+            None => {
+                let json = serde_json::to_string(&out)?;
+                sqlx::query(
+                    "INSERT INTO action_windows
+                        (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .bind(&out.id.0)
+                .bind(&campaign_id.0)
+                .bind(&out.scene_id)
+                .bind(kind)
+                .bind(status)
+                .bind(deadline_ms)
+                .bind(out.version)
+                .bind(&json)
+                .bind(&updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| window_write_error(e, &campaign_id))?;
+            }
+            Some(v) if v != window.version => {
+                return Err(StorageError::VersionConflict {
+                    campaign_id: campaign_id.0,
+                    stored: v,
+                    attempted: window.version,
+                });
+            }
+            Some(v) => {
+                out.version = v + 1;
+                let json = serde_json::to_string(&out)?;
+                let res = sqlx::query(
+                    "UPDATE action_windows
+                        SET scene_id = ?2, kind = ?3, status = ?4, deadline_ms = ?5,
+                            window_json = ?6, updated_at = ?7, version = ?8
+                      WHERE id = ?1 AND version = ?9",
+                )
+                .bind(&out.id.0)
+                .bind(&out.scene_id)
+                .bind(kind)
+                .bind(status)
+                .bind(deadline_ms)
+                .bind(&json)
+                .bind(&updated_at)
+                .bind(out.version)
+                .bind(v)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| window_write_error(e, &campaign_id))?;
+                if res.rows_affected() == 0 {
+                    return Err(StorageError::VersionConflict {
+                        campaign_id: campaign_id.0,
+                        stored: v,
+                        attempted: window.version,
+                    });
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    async fn get_open_window(&self, campaign_id: &CampaignId) -> Result<Option<ActionWindow>> {
+        let json: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT window_json FROM action_windows
+              WHERE campaign_id = ?1 AND status IN ('open', 'closing')
+              ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+    }
+
+    async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT window_json FROM action_windows
+              WHERE (status = 'open' AND deadline_ms <= ?1)
+                 OR (status = 'closing' AND deadline_ms <= ?1)
+              ORDER BY deadline_ms",
+        )
+        .bind(to_i64(now_ms)?)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(|j| Ok(serde_json::from_str(j)?)).collect()
+    }
+
+    async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO episode_summaries
+                (id, campaign_id, episode_number, summary_json, approved, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (campaign_id, episode_number) DO UPDATE SET
+                id = excluded.id,
+                summary_json = excluded.summary_json,
+                approved = excluded.approved,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&summary.id)
+        .bind(&summary.campaign_id.0)
+        .bind(to_i32(summary.episode_number)?)
+        .bind(serde_json::to_string(summary)?)
+        .bind(i32::from(summary.approved))
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_latest_episode_summary(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<EpisodeSummary>> {
+        let json: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT summary_json FROM episode_summaries
+              WHERE campaign_id = ?1
+              ORDER BY episode_number DESC LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+    }
+
+    async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO ui_callbacks (token, campaign_id, user_id, action_kind, payload_json, expires_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (token) DO UPDATE SET
+                campaign_id = excluded.campaign_id,
+                user_id = excluded.user_id,
+                action_kind = excluded.action_kind,
+                payload_json = excluded.payload_json,
+                expires_at_ms = excluded.expires_at_ms",
+        )
+        .bind(&cb.token)
+        .bind(&cb.campaign_id.0)
+        .bind(cb.user_id.0)
+        .bind(&cb.action_kind)
+        .bind(serde_json::to_string(&cb.payload)?)
+        .bind(to_i64(cb.expires_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>> {
+        sqlx::query_as::<_, UiCallbackRow>(
+            "SELECT token, campaign_id, user_id, action_kind, payload_json, expires_at_ms
+               FROM ui_callbacks
+              WHERE token = ?1 AND expires_at_ms > ?2",
+        )
+        .bind(token)
+        .bind(to_i64(now_ms)?)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(UiCallbackRow::into_domain)
+        .transpose()
+    }
+
+    async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM ui_callbacks WHERE expires_at_ms <= ?1")
+            .bind(to_i64(now_ms)?)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use dnd_domain::model::{
+        CampaignRole, CampaignSettings, CombatMode, Locale, RulesetKind, TurnTriggerMode,
+    };
+
+    fn campaign_fixture(id: &str, chat_id: i64) -> Campaign {
+        Campaign {
+            id: CampaignId(id.to_owned()),
+            telegram_chat_id: chat_id,
+            name: "Пещера драконов".to_owned(),
+            settings: CampaignSettings {
+                ruleset: RulesetKind::Srd2014,
+                combat_mode: CombatMode::TheaterOfTheMind,
+                turn_trigger: TurnTriggerMode::Explicit,
+                locale: Locale::Ru,
+                show_en_terms_hint: true,
+            },
+            owner: UserId(42),
+            members: BTreeMap::from([
+                (UserId(42), CampaignRole::Owner),
+                (UserId(7), CampaignRole::Player),
+            ]),
+            turn: TurnNumber(1),
+            version: 1,
+            initiative_order: vec![CharacterId("char-hero".to_owned())],
+            active_character: Some(CharacterId("char-hero".to_owned())),
+        }
+    }
+
+    fn character_fixture(campaign: &CampaignId, id: &str, owner: i64) -> CharacterSheet {
+        CharacterSheet::new(
+            CharacterId(id.to_owned()),
+            campaign.clone(),
+            UserId(owner),
+            "Торин",
+            22,
+            16,
+        )
+    }
+
+    async fn memory_storage() -> SqliteStorage {
+        let storage = SqliteStorage::new("sqlite::memory:")
+            .await
+            .expect("connect");
+        storage.migrate().await.expect("migrate");
+        storage
+    }
+
+    #[tokio::test]
+    async fn campaign_crud_optimistic_lock_and_chat_migration() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-1", -1001);
+
+        let saved = storage.upsert_campaign(&campaign).await.unwrap();
+        assert_eq!(saved.version, 1);
+
+        let read = storage
+            .get_campaign(&campaign.id)
+            .await
+            .unwrap()
+            .expect("campaign");
+        assert_eq!(read.name, campaign.name);
+        assert_eq!(read.telegram_chat_id, -1001);
+
+        let mut update = read.clone();
+        update.name = "Новая пещера".to_owned();
+        update.turn = update.turn.increment();
+        let saved = storage.upsert_campaign(&update).await.unwrap();
+        assert_eq!(saved.version, 2);
+
+        let stale = read.clone();
+        let err = storage.upsert_campaign(&stale).await.unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::VersionConflict {
+                stored: 2,
+                attempted: 1,
+                ..
+            }
+        ));
+
+        storage.migrate_chat_id(&campaign.id, -2002).await.unwrap();
+        assert!(storage.get_campaign_by_chat(-2002).await.unwrap().is_some());
+        assert!(
+            storage
+                .get_campaign_by_chat(campaign.telegram_chat_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn characters_events_and_turn_snapshots() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-2", 2002);
+        storage.upsert_campaign(&campaign).await.unwrap();
+
+        let hero = character_fixture(&campaign.id, "char-hero", 42);
+        let rogue = character_fixture(&campaign.id, "char-rogue", 7);
+
+        storage.upsert_character(&hero).await.unwrap();
+        storage.upsert_character(&rogue).await.unwrap();
+
+        let mut hero_upd = hero.clone();
+        hero_upd.hp_current = 5;
+        storage.upsert_character(&hero_upd).await.unwrap();
+
+        // Cross-tenant character hijack must be rejected.
+        let other_camp = campaign_fixture("camp-other", 9999);
+        storage.upsert_campaign(&other_camp).await.unwrap();
+        let mut hijack = hero_upd.clone();
+        hijack.campaign_id = other_camp.id.clone();
+        assert!(matches!(
+            storage.upsert_character(&hijack).await.unwrap_err(),
+            StorageError::TenantMismatch { .. }
+        ));
+
+        let characters = storage.list_characters(&campaign.id).await.unwrap();
+        assert_eq!(characters.len(), 2);
+
+        let scene = GameEvent::SceneChanged {
+            campaign_id: campaign.id.clone(),
+            scene: "Пещера".to_owned(),
+        };
+        let seq1 = storage.append_event(&scene, 1_000).await.unwrap();
+        assert_eq!(seq1, 1);
+
+        let snap1 = TurnSnapshot {
+            campaign_id: campaign.id.clone(),
+            turn: TurnNumber(1),
+            taken_at_ms: 1_500,
+            characters: BTreeMap::from([(CharacterId("char-hero".to_owned()), hero_upd)]),
+        };
+        storage.save_snapshot(&snap1).await.unwrap();
+        let popped = storage
+            .pop_latest_snapshot(&campaign.id)
+            .await
+            .unwrap()
+            .expect("snap1");
+        assert_eq!(popped.turn, TurnNumber(1));
+        assert!(
+            storage
+                .pop_latest_snapshot(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lore_fts_search_respects_secret_flag() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-lore", 3003);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        let cid = campaign.id.clone();
+
+        storage
+            .add_lore(
+                &cid,
+                "Драконы пещер",
+                "Древний красный дракон охраняет золотую пещеру.",
+                false,
+            )
+            .await
+            .unwrap();
+        storage
+            .add_lore(
+                &cid,
+                "Тропический дракон",
+                "Зеленый дракон живет в джунглях и дышит ядом.",
+                false,
+            )
+            .await
+            .unwrap();
+        storage
+            .add_lore(
+                &cid,
+                "Дракон-тезка",
+                "Секретный дракон: это засада мастера.",
+                true,
+            )
+            .await
+            .unwrap();
+
+        let public_hits = storage.search_lore(&cid, "дракон", false).await.unwrap();
+        assert_eq!(public_hits.len(), 2);
+        assert!(public_hits.iter().all(|hit| !hit.is_secret));
+
+        let all_hits = storage.search_lore(&cid, "дракон", true).await.unwrap();
+        assert_eq!(all_hits.len(), 3);
+        assert!(all_hits.iter().any(|hit| hit.is_secret));
+
+        let body_only = storage.search_lore(&cid, "джунглях", true).await.unwrap();
+        assert_eq!(body_only.len(), 1);
+        assert_eq!(body_only[0].title, "Тропический дракон");
+    }
+
+    #[tokio::test]
+    async fn windows_episode_summaries_and_ui_callbacks() {
+        use dnd_domain::memory::{EpistemicEntry, EpistemicStatus};
+        use dnd_domain::window::{PlayerSlotState, WindowId, WindowKind, WindowStatus};
+
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-win", 4004);
+        storage.upsert_campaign(&campaign).await.unwrap();
+
+        let w1 = ActionWindow {
+            id: WindowId("w-1".into()),
+            campaign_id: campaign.id.clone(),
+            scene_id: "tavern".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 5_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::from([(UserId(42), PlayerSlotState::Pending)]),
+            vote: None,
+        };
+        let saved = storage.upsert_window(&w1).await.unwrap();
+        assert_eq!(saved.version, 1);
+
+        // Second open window for same campaign must fail with WindowAlreadyOpen.
+        let mut w2 = w1.clone();
+        w2.id = WindowId("w-2".into());
+        assert!(matches!(
+            storage.upsert_window(&w2).await.unwrap_err(),
+            StorageError::WindowAlreadyOpen(_)
+        ));
+
+        // Sweeper finds expired open window.
+        assert_eq!(
+            storage
+                .list_expired_open_windows(4_999)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            storage
+                .list_expired_open_windows(5_000)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Close w1 with optimistic lock bump, then open w2 succeeds.
+        let mut closing = storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        closing.status = WindowStatus::Closed;
+        let closed = storage.upsert_window(&closing).await.unwrap();
+        assert_eq!(closed.version, 2);
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.upsert_window(&w2).await.unwrap();
+
+        // Episode summary upsert & fetch.
+        let mut summary = EpisodeSummary::new("ep-1", campaign.id.clone(), 1);
+        summary.entries.push(EpistemicEntry::new(
+            "f-1",
+            campaign.id.clone(),
+            EpistemicStatus::ObservedFact,
+            "Герои вошли в таверну",
+            TurnNumber(1),
+        ));
+        storage.save_episode_summary(&summary).await.unwrap();
+        let loaded = storage
+            .get_latest_episode_summary(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+
+        // UI callback TTL & prune.
+        let cb = UiCallback {
+            token: "tok-abc".into(),
+            campaign_id: campaign.id.clone(),
+            user_id: UserId(42),
+            action_kind: "roll_now".into(),
+            payload: serde_json::json!({"window_id": "w-2"}),
+            expires_at_ms: 10_000,
+        };
+        storage.put_ui_callback(&cb).await.unwrap();
+        assert!(
+            storage
+                .get_ui_callback("tok-abc", 9_999)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            storage
+                .get_ui_callback("tok-abc", 10_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(storage.prune_expired_callbacks(10_000).await.unwrap(), 1);
+    }
+}

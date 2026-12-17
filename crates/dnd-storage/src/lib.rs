@@ -1,0 +1,174 @@
+//! Storage layer for Ironscribe: interchangeable SQLite and PostgreSQL backends
+//! behind one async [`Storage`] trait.
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
+use dnd_domain::memory::EpisodeSummary;
+use dnd_domain::model::{Campaign, CampaignId, CharacterSheet, UserId};
+use dnd_domain::window::{ActionWindow, WindowKind, WindowStatus};
+use serde::{Deserialize, Serialize};
+
+pub type Result<T> = std::result::Result<T, StorageError>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiCallback {
+    pub token: String,
+    pub campaign_id: CampaignId,
+    pub user_id: UserId,
+    pub action_kind: String,
+    pub payload: serde_json::Value,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoreHit {
+    pub id: i64,
+    pub campaign_id: CampaignId,
+    pub title: String,
+    pub body: String,
+    pub is_secret: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("database error: {0}")]
+    Database(#[from] sqlx::Error),
+
+    #[error("migration error: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+
+    #[error("stored JSON decode error: {0}")]
+    Decode(#[from] serde_json::Error),
+
+    #[error(
+        "campaign {campaign_id}: optimistic lock conflict (stored v{stored}, attempted v{attempted})"
+    )]
+    VersionConflict {
+        campaign_id: String,
+        stored: i64,
+        attempted: i64,
+    },
+
+    #[error("campaign {0} not found")]
+    CampaignNotFound(String),
+
+    #[error("tenant isolation violation: entity {entity_id} belongs to another campaign")]
+    TenantMismatch { entity_id: String },
+
+    #[error("campaign {0} already has an open window")]
+    WindowAlreadyOpen(String),
+
+    #[error("value {0} out of range for storage")]
+    OutOfRange(i128),
+
+    #[error("unsupported storage backend: {0}")]
+    UnsupportedBackend(String),
+}
+
+#[async_trait]
+pub trait Storage: Send + Sync {
+    async fn migrate(&self) -> Result<()>;
+    async fn upsert_campaign(&self, campaign: &Campaign) -> Result<Campaign>;
+    async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>>;
+    async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>>;
+    async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()>;
+    async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()>;
+    async fn list_characters(&self, campaign_id: &CampaignId) -> Result<Vec<CharacterSheet>>;
+    async fn append_event(&self, event: &GameEvent, at_ms: u64) -> Result<u64>;
+    async fn list_events(
+        &self,
+        campaign_id: &CampaignId,
+        after_seq: u64,
+        limit: i64,
+    ) -> Result<Vec<RecordedEvent>>;
+    async fn save_snapshot(&self, snapshot: &TurnSnapshot) -> Result<()>;
+    async fn pop_latest_snapshot(&self, campaign_id: &CampaignId) -> Result<Option<TurnSnapshot>>;
+    async fn add_lore(
+        &self,
+        campaign_id: &CampaignId,
+        title: &str,
+        body: &str,
+        is_secret: bool,
+    ) -> Result<i64>;
+    async fn search_lore(
+        &self,
+        campaign_id: &CampaignId,
+        query: &str,
+        include_secret: bool,
+    ) -> Result<Vec<LoreHit>>;
+    async fn upsert_window(&self, window: &ActionWindow) -> Result<ActionWindow>;
+    async fn get_open_window(&self, campaign_id: &CampaignId) -> Result<Option<ActionWindow>>;
+    async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>>;
+    async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()>;
+    async fn get_latest_episode_summary(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<EpisodeSummary>>;
+    async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()>;
+    async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>>;
+    async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64>;
+}
+
+pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {
+    match backend {
+        #[cfg(feature = "sqlite")]
+        "sqlite" => Ok(Arc::new(sqlite::SqliteStorage::new(database_url).await?)),
+        #[cfg(feature = "postgres")]
+        "postgres" | "postgresql" => Ok(Arc::new(
+            postgres::PostgresStorage::new(database_url).await?,
+        )),
+        other => Err(StorageError::UnsupportedBackend(other.to_owned())),
+    }
+}
+
+pub(crate) fn to_u64(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|_| StorageError::OutOfRange(i128::from(value)))
+}
+
+pub(crate) fn to_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| StorageError::OutOfRange(i128::from(value)))
+}
+
+pub(crate) fn to_i32(value: u32) -> Result<i32> {
+    i32::try_from(value).map_err(|_| StorageError::OutOfRange(i128::from(value)))
+}
+
+pub(crate) const fn window_kind_str(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Action => "action",
+        WindowKind::Vote => "vote",
+    }
+}
+
+pub(crate) const fn window_status_str(status: WindowStatus) -> &'static str {
+    match status {
+        WindowStatus::Open => "open",
+        WindowStatus::Closing => "closing",
+        WindowStatus::Closed => "closed",
+    }
+}
+
+pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db) => {
+            db.code().as_deref() == Some("23505")
+                || db.message().to_ascii_lowercase().contains("unique")
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn window_write_error(err: sqlx::Error, campaign_id: &CampaignId) -> StorageError {
+    if is_unique_violation(&err) {
+        StorageError::WindowAlreadyOpen(campaign_id.0.clone())
+    } else {
+        StorageError::Database(err)
+    }
+}

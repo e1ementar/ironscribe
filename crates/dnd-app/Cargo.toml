@@ -1,0 +1,32 @@
+[package]
+name = "dnd-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ironscribe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+dnd-ai.workspace = true
+dnd-domain.workspace = true
+dnd-engine.workspace = true
+dnd-i18n.workspace = true
+dnd-memory.workspace = true
+dnd-rules.workspace = true
+dnd-storage.workspace = true
+dnd-telegram.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+teloxide.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

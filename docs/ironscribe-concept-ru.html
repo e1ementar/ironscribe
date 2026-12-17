@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Ironscribe v2: концепт ИИ-мастера для D&amp;D в Telegram</title>
+<style>
+  @page {
+    size: A4;
+    margin: 11mm 13mm 12mm 13mm;
+    @bottom-left {
+      content: "Ironscribe v2 · Концепт после разбора фидбека";
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 8pt;
+      color: #6b7280;
+    }
+    @bottom-right {
+      content: "Стр. " counter(page) " из " counter(pages);
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+      font-size: 8pt;
+      color: #6b7280;
+    }
+  }
+
+  @page :first {
+    margin-top: 10mm;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", Arial, sans-serif;
+    font-size: 8.9pt;
+    line-height: 1.38;
+    color: #1f2937;
+    margin: 0;
+    padding: 0;
+  }
+
+  .page-break {
+    page-break-before: always;
+  }
+
+  .hero {
+    background: linear-gradient(135deg, #111827 0%, #1e293b 60%, #312e81 100%);
+    color: #f8fafc;
+    padding: 15px 19px 13px 19px;
+    border-radius: 10px;
+    margin-bottom: 11px;
+    border-bottom: 3px solid #f59e0b;
+  }
+
+  .hero-kicker {
+    font-size: 7.8pt;
+    text-transform: uppercase;
+    letter-spacing: 1.3px;
+    color: #fbbf24;
+    font-weight: 700;
+    margin-bottom: 4px;
+  }
+
+  .hero h1 {
+    font-size: 20pt;
+    margin: 0 0 5px 0;
+    letter-spacing: 0.3px;
+    line-height: 1.12;
+  }
+
+  .hero p {
+    margin: 0;
+    font-size: 9.2pt;
+    color: #e2e8f0;
+    line-height: 1.38;
+  }
+
+  .invariant {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-left: 4px solid #f59e0b;
+    border-radius: 7px;
+    padding: 8px 11px;
+    margin-bottom: 10px;
+    font-size: 8.8pt;
+    color: #78350f;
+  }
+
+  .invariant strong {
+    color: #92400e;
+  }
+
+  h2 {
+    font-size: 11.6pt;
+    color: #111827;
+    margin: 11px 0 6px 0;
+    padding-bottom: 3px;
+    border-bottom: 2px solid #f59e0b;
+  }
+
+  h3 {
+    font-size: 9.4pt;
+    color: #1e293b;
+    margin: 0 0 4px 0;
+  }
+
+  p {
+    margin: 0 0 6px 0;
+  }
+
+  .grid-2 {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .grid-3 {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .col {
+    flex: 1;
+  }
+
+  .card {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .card-amber {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .card-amber h3 {
+    color: #92400e;
+  }
+
+  .card-slate {
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  ul {
+    margin: 3px 0 0 0;
+    padding-left: 15px;
+  }
+
+  li {
+    margin-bottom: 2.5px;
+  }
+
+  .small {
+    font-size: 8.2pt;
+    color: #475569;
+  }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 9px;
+    font-size: 8.2pt;
+  }
+
+  th {
+    background: #1e293b;
+    color: #f8fafc;
+    text-align: left;
+    padding: 5px 7px;
+    font-size: 8pt;
+  }
+
+  td {
+    border-bottom: 1px solid #e2e8f0;
+    padding: 4.5px 7px;
+    vertical-align: top;
+  }
+
+  tr:nth-child(even) td {
+    background: #f8fafc;
+  }
+
+  .pill {
+    display: inline-block;
+    font-size: 7.2pt;
+    font-weight: 700;
+    padding: 1.5px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+
+  .pill-green {
+    background: #dcfce7;
+    color: #166534;
+  }
+
+  .pill-amber {
+    background: #fef3c7;
+    color: #92400e;
+  }
+
+  .pill-blue {
+    background: #dbeafe;
+    color: #1e40af;
+  }
+
+  .pill-gray {
+    background: #e2e8f0;
+    color: #334155;
+  }
+
+  /* Telegram Mockup */
+  .tg-window {
+    background: #e7eef6;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    padding: 8px 11px;
+    margin-bottom: 9px;
+  }
+
+  .tg-header {
+    font-size: 8.2pt;
+    font-weight: 700;
+    color: #334155;
+    padding-bottom: 5px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid #cbd5e1;
+  }
+
+  .tg-header span {
+    font-weight: 400;
+    color: #64748b;
+    margin-left: 6px;
+  }
+
+  .scoreboard {
+    background: #1e293b;
+    color: #e2e8f0;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 7.7pt;
+    margin-bottom: 6px;
+    font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+
+  .scoreboard strong {
+    color: #fbbf24;
+  }
+
+  .msg {
+    max-width: 92%;
+    border-radius: 8px;
+    padding: 5.5px 8.5px;
+    margin-bottom: 5.5px;
+    font-size: 8.1pt;
+    line-height: 1.32;
+  }
+
+  .msg:last-child {
+    margin-bottom: 0;
+  }
+
+  .msg-player {
+    background: #dcfce7;
+    border: 1px solid #bbf7d0;
+    margin-left: auto;
+  }
+
+  .msg-bot {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+  }
+
+  .msg-stakes {
+    background: #fffbeb;
+    border: 1px solid #f59e0b;
+  }
+
+  .msg-author {
+    font-weight: 700;
+    font-size: 7.6pt;
+    margin-bottom: 1.5px;
+    color: #0f766e;
+  }
+
+  .msg-bot .msg-author,
+  .msg-stakes .msg-author {
+    color: #b45309;
+  }
+
+  .tg-btn {
+    display: inline-block;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 7.5pt;
+    font-weight: 600;
+    padding: 2.5px 7px;
+    border-radius: 5px;
+    margin-top: 3.5px;
+    margin-right: 4px;
+  }
+
+  .tg-btn-ok {
+    background: #16a34a;
+  }
+
+  .tg-btn-sec {
+    background: #475569;
+  }
+
+  .roll-box {
+    background: #f1f5f9;
+    border-left: 3px solid #f59e0b;
+    padding: 3.5px 6.5px;
+    margin: 3.5px 0;
+    font-family: "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 7.6pt;
+    color: #0f172a;
+  }
+
+  /* Summary mini-mockup */
+  .summary-box {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #312e81;
+    border-radius: 7px;
+    padding: 7px 10px;
+    font-size: 8pt;
+    margin-top: 5px;
+  }
+
+  .tag-fact {
+    color: #166534;
+    font-weight: 700;
+  }
+
+  .tag-guess {
+    color: #b45309;
+    font-weight: 700;
+  }
+
+  .tag-open {
+    color: #1d4ed8;
+    font-weight: 700;
+  }
+
+  /* A/B Questions */
+  .ab-item {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-left: 4px solid #f59e0b;
+    border-radius: 6px;
+    padding: 6px 9px;
+    margin-bottom: 5.5px;
+    font-size: 8.2pt;
+    line-height: 1.34;
+  }
+
+  .ab-num {
+    font-weight: 800;
+    color: #b45309;
+    margin-right: 4px;
+  }
+
+  .footer-cta {
+    background: #111827;
+    color: #f8fafc;
+    border-radius: 8px;
+    padding: 9px 13px;
+    margin-top: 7px;
+    font-size: 8.4pt;
+    line-height: 1.36;
+  }
+
+  .footer-cta strong {
+    color: #fbbf24;
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== PAGE 1 ==================== -->
+<div class="hero">
+  <div class="hero-kicker">Ironscribe v2 · Обновленный концепт по итогам вашего фидбека</div>
+  <h1>Честные кубы и честная процедура хода</h1>
+  <p>В версии v1 мы делали упор на «ИИ + строгий движок правил на Rust». Ваш фидбек точно показал главное: доверие к боту строится не только на честных бросках, но и на прозрачной процедуре хода с понятными дедлайнами, ставками до броска и уважением к тем, кто временно не на связи.</p>
+</div>
+
+<div class="invariant">
+  <strong>Главный принцип Ironscribe v2:</strong> бот никогда не ждет человека без дедлайна и никогда не ждет одного и того же человека дважды за один ход. В Telegram включен <code>privacy mode</code>: бот вообще не читает обычную болтовню в чате и реагирует только на реплаи к своим сообщениям и команды.
+</div>
+
+<h2>Что вы предложили и как мы обновили концепт</h2>
+<table>
+  <thead>
+    <tr>
+      <th style="width: 24%;">Ваш пункт</th>
+      <th style="width: 56%;">Решение в v2</th>
+      <th style="width: 20%;">Статус</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>1. Тестовый ваншот с финалом</strong></td>
+      <td>Первый тест строим вокруг готового ваншота (граф сцен на 10-14 окон, ~5-7 дней) с часами угрозы («фронтом») и достижимым финалом при любых пропусках.</td>
+      <td><span class="pill pill-green">Принято как есть</span></td>
+    </tr>
+    <tr>
+      <td><strong>2. Окно действий (2ч / 12ч / 24ч)</strong></td>
+      <td>Единый механизм для async и живого вечера (15 мин / 2ч / 12ч / 24ч). Реплай = запись действия, правка сообщения = правка действия, «Готово» закрывает ход раньше.</td>
+      <td><span class="pill pill-green">Принято как есть</span></td>
+    </tr>
+    <tr>
+      <td><strong>3. Личные действия vs голосование</strong></td>
+      <td>Два разных типа окна: <code>Окно действий</code> (параллельные заявки) и <code>Голосование</code> (общая развилка). Молчание не считается голосом.</td>
+      <td><span class="pill pill-green">Принято как есть</span></td>
+    </tr>
+    <tr>
+      <td><strong>4. Пропуск = норма и пауза</strong></td>
+      <td>Никаких штрафов и урона за отсутствие. Статус «На паузе» (вручную или после 2 пропусков подряд), при возврате короткая догонялка. Автопилот убран из MVP.</td>
+      <td><span class="pill pill-green">Принято как есть</span></td>
+    </tr>
+    <tr>
+      <td><strong>5. Намерение и ставки до броска</strong></td>
+      <td>Встроили прямо в открытое окно, чтобы не было двойного ожидания: карточка ставок приходит сразу после реплая игрока, а не после закрытия окна.</td>
+      <td><span class="pill pill-amber">Принято с уточнением</span></td>
+    </tr>
+    <tr>
+      <td><strong>6. Память (3 слоя) без тайн в MVP</strong></td>
+      <td>Неизменяемый журнал событий + проверяемая сводка эпизода (Факт / Предположение / Открытый вопрос) с кнопкой «Оспорить». Шепоты убраны из MVP.</td>
+      <td><span class="pill pill-green">Принято как есть</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Что осознанно вырезали из MVP ради фокуса и скорости</h2>
+<div class="grid-2">
+  <div class="col card-slate">
+    <h3>Убрали из первого этапа (перенесли в Этап 2+)</h3>
+    <ul>
+      <li><strong>Личные шепоты и скрытые броски:</strong> вернем, когда сделаем понятную доставку через личный чат с ботом.</li>
+      <li><strong>Умный роутер и буфер тишины:</strong> полностью заменены чистым Окном действий (и не требуют читать флуд в группе).</li>
+      <li><strong>Автопилот по голосованию и 2D-карта боя:</strong> не нужны для проверки базового игрового цикла.</li>
+      <li><strong>Конструктор миров и свободный билдер:</strong> на тест берем готовых героев (pregens) и один профиль правил (D&amp;D 5e 2024 SRD или Rules-Lite).</li>
+    </ul>
+  </div>
+  <div class="col card">
+    <h3>Что остается в основе (уже работает в коде)</h3>
+    <ul>
+      <li><strong>Детерминированный движок на Rust:</strong> парсер дайсов, валидация листов и честные броски без вмешательства ИИ.</li>
+      <li><strong>Один пост разрешения на окно:</strong> никакого спама и мигания от стриминга в групповом чате.</li>
+      <li><strong>Соло-режим как частный случай:</strong> та же машина состояний с 1 активным игроком (окно закрывается сразу после заявки).</li>
+      <li><strong>Экспорт летописи:</strong> журнал событий автоматически собирается в читаемую историю после финала.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ==================== PAGE 2 ==================== -->
+<div class="page-break"></div>
+
+<h2>Один ход целиком: как это выглядит в Telegram</h2>
+<p>Ниже реальный жизненный цикл одного окна. Обрати внимание: ставка приходит <strong>сразу</strong> в ответ на реплай игрока, поэтому не возникает второго 12-часового ожидания. Если игрок нажал «Бросить сейчас», ритуал сохранен; если нет, движок бросит сам при закрытии окна.</p>
+
+<div class="tg-window">
+  <div class="tg-header">Группа «Тени Невервинтера» <span>Ваншот · Сцена 2 из 5 · Окно действий (12ч)</span></div>
+  <div class="scoreboard"><strong>ТАБЛО ОКНА #4:</strong> Торин [Готово] · Лира [Ставка ок, бросок 19] · Бран [На паузе] · Закрытие в 21:00</div>
+
+  <div class="msg msg-bot">
+    <div class="msg-author">Ironscribe · Сцена</div>
+    За каменной аркой слышны шаги караула. В нише стоит окованный сундук с тонким слоем зеленоватой пыли на замке. У вас пара минут до смены стражи. <strong>Что делаете?</strong>
+    <div><span class="tg-btn">Записать действие</span> <span class="tg-btn tg-btn-sec">Взять паузу</span></div>
+  </div>
+
+  <div class="msg msg-player">
+    <div class="msg-author">Макс (Торин, воин) · реплай на сцену</div>
+    Встаю у арки со щитом, слежу за коридором и прикрываю Лиру. Если стража свернет сюда, подам знак.
+  </div>
+
+  <div class="msg msg-player">
+    <div class="msg-author">Аня (Лира, плут) · реплай на сцену</div>
+    Осторожно осматриваю замок и пытаюсь тихо вскрыть сундук отмычками.
+  </div>
+
+  <div class="msg msg-stakes">
+    <div class="msg-author">Ironscribe · Ставка для Лиры (приходит сразу, редактируется при правке)</div>
+    <strong>Понял так:</strong> Лира тихо вскрывает замок сундука. <strong>Проверка:</strong> Ловкость рук (сложно).<br>
+    <strong>Цена неудачи:</strong> сработает пружинная игла (2d4 урона ядом), замок останется закрыт, шум привлечет стражу.<br>
+    <em>Обещание мастера: последствия провала не будут жестче названной цены.</em>
+    <div><span class="tg-btn tg-btn-ok">Ок, бросить сейчас (1d20+5)</span> <span class="tg-btn tg-btn-sec">Уточнить</span> <span class="tg-btn tg-btn-sec">Отменить</span></div>
+  </div>
+
+  <div class="msg msg-bot">
+    <div class="msg-author">Ironscribe · Разрешение окна #4 (закрыто досрочно: все активные готовы)</div>
+    <div class="roll-box">Торин: безопасное прикрытие (бросок не требуется)<br>Лира · Ловкость рук (DC 15): 1d20 [14] + 5 = 19 -> Успех | +1 Зелье лечения<br>Бран: на паузе (держится в арьергарде, вне риска)</div>
+    Торин перекрывает проход, удерживая коридор в поле зрения. Щелчок отмычки едва слышен: игла ловушки замирает в пазе, крышка поддается. Внутри лежит флакон с зельем и запечатанный свиток с гербом гильдии. Шаги стражи приближаются. <strong>Что делаете?</strong>
+  </div>
+</div>
+
+<h2>Единый механизм для живого вечера и play-by-post</h2>
+<p>Синхронная и асинхронная игра работают по одной и той же схеме, меняется только длительность окна. Дедлайн никогда не выпадает на глубокую ночь по часовому поясу группы (сдвигается на утро).</p>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width: 22%;">Пресет окна</th>
+      <th style="width: 20%;">Срок</th>
+      <th style="width: 58%;">Как ощущается за столом</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Живой вечер</strong></td>
+      <td>10-15 минут</td>
+      <td>Все онлайн одновременно. Можно включить «живой спринт» внутри обычной партии на вечер, но только до ближайшей сюжетной развилки (чтобы не решить судьбу группы за отсутствующих).</td>
+    </tr>
+    <tr>
+      <td><strong>Быстрый</strong></td>
+      <td>2 часа</td>
+      <td>Бодрый темп на выходные или активный день.</td>
+    </tr>
+    <tr>
+      <td><strong>Обычный (дефолт)</strong></td>
+      <td>12 часов</td>
+      <td>Комфортные 1-2 хода в день без спешки. Ваншот на 10-14 окон проходится примерно за 5-7 дней.</td>
+    </tr>
+    <tr>
+      <td><strong>Неспешный</strong></td>
+      <td>24 часа</td>
+      <td>Для загруженных рабочих недель. Одно напоминание в личку на 75% срока, без спама в группу.</td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- ==================== PAGE 3 ==================== -->
+<div class="page-break"></div>
+
+<h2>Таблица тишины: что именно означает молчание</h2>
+<p>Чтобы ни у кого не было сюрпризов, у каждого вида молчания есть ровно одно заранее известное последствие:</p>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width: 28%;">Ситуация</th>
+      <th style="width: 72%;">Что делает Ironscribe</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Не записал действие до срока</strong></td>
+      <td>Окно закрывается по таймеру. Герой не совершает рискованных действий, не получает ранений и штрафов. История идет дальше с остальной группой.</td>
+    </tr>
+    <tr>
+      <td><strong>Записал, но не нажал «Ок» на ставке</strong></td>
+      <td>Последняя версия заявки считается принятой (или выполняется только безопасная часть: этот выбор выносим в раунд 2 вопросов).</td>
+    </tr>
+    <tr>
+      <td><strong>Не проголосовал на развилке</strong></td>
+      <td>Молчание не считается голосом. Итог подводят по ответившим активным игрокам.</td>
+    </tr>
+    <tr>
+      <td><strong>Пропустил 2 окна подряд</strong></td>
+      <td>Автоматический перевод в статус <strong>«На паузе»</strong>: герой выпадает из счетчика «все готовы» и кворума, чтобы группа не ждала.</td>
+    </tr>
+    <tr>
+      <td><strong>Молчит в бою</strong></td>
+      <td>1-й пропуск = нейтральное Уклонение без риска. 2-й пропуск = автопауза. Действует правило <strong>«нельзя умереть, пока тебя нет»</strong> (спасброски от смерти замораживаются).</td>
+    </tr>
+    <tr>
+      <td><strong>Молчит вся группа (пустое окно)</strong></td>
+      <td>Одно продление с напоминанием, затем партия засыпает до первого отклика. Мир за спиной у всех не уходит вперед.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Правила стола: развилки, пауза, бой и память</h2>
+<div class="grid-2">
+  <div class="col card">
+    <h3>Голосование на общей развилке</h3>
+    <ul>
+      <li>Запускается отдельным окном (не смешивается с личными действиями).</li>
+      <li>Голос можно менять до закрытия окна.</li>
+      <li>При ничьей: короткое продление, затем заранее выбранное правило партии (решение капитана или публичный жребий движка).</li>
+      <li>Если никто не проголосовал: срабатывает нейтральное событие мира из сценария (а не выдумка «за героев»).</li>
+    </ul>
+  </div>
+  <div class="col card-amber">
+    <h3>Пауза, возврат и боевка в async</h3>
+    <ul>
+      <li><strong>Пауза:</strong> персонаж вне сцены, его не ранят, без его навыков сценарий проходим (у каждой ключевой точки есть 2-3 пути).</li>
+      <li><strong>Возврат:</strong> бот присылает в личку сводку на 3-5 строк («что случилось, где группа, как войти в сцену»). Не нужно читать 100 сообщений.</li>
+      <li><strong>Бой в async:</strong> групповая инициатива, <code>1 раунд = 1 окно</code>, короткие стычки на 2-3 раунда с учетом морали врагов (чтобы бой не шел две недели).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="card">
+  <h3>Память, которой доверяет группа (Журнал + Эпистемическая сводка)</h3>
+  <p class="small">Движок ведет <strong>неизменяемый журнал</strong> (действия, ставки, броски, HP, предметы). После каждого эпизода мастер публикует короткую <strong>проверяемую сводку</strong> с тремя статусами. Важно: «Установленный факт» означает то, что герои <em>видели или слышали</em>, а не абсолютную правду мира (если NPC соврал, факт фиксирует именно его слова).</p>
+  <div class="summary-box">
+    <strong>Сводка эпизода 2 (можно поправить до закрытия следующего окна):</strong><br>
+    <span class="tag-fact">[Факт]</span> Лира вскрыла сундук без тревоги; найдены Зелье лечения и свиток с гербом гильдии.<br>
+    <span class="tag-fact">[Факт]</span> Капитан стражи заявил, что ночью был в таверне «Сломанное весло».<br>
+    <span class="tag-guess">[Предположение]</span> Группа подозревает, что свиток подбросили ради подставы.<br>
+    <span class="tag-open">[Открытый вопрос]</span> Кто именно нанял караул у западной арки?
+    <div><span class="tg-btn tg-btn-ok">Сводка верна</span> <span class="tg-btn tg-btn-sec">Оспорить строку</span></div>
+  </div>
+</div>
+
+<!-- ==================== PAGE 4 ==================== -->
+<div class="page-break"></div>
+
+<h2>Тестовый ваншот и обновленная дорожная карта</h2>
+<div class="card-slate" style="margin-bottom: 9px;">
+  <h3>Как устроен первый тестовый ваншот</h3>
+  <p class="small" style="margin-bottom: 0;">Сценарий строится как <strong>граф сцен</strong> (5 сцен, 10-14 окон, ~5-7 дней при 12ч) с 3-5 готовыми героями на выбор. Мастер импровизирует внутри сцены, но переходит между сценами только по карте сценария. В каждом ключевом узле минимум 2-3 улики/пути, нет ворот «только для одного героя», а встроенный «фронт» (часы угрозы) гарантирует, что партия дойдет до развязки даже при провалах и пропусках (меняется только цена финала).</p>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th style="width: 17%;">Этап</th>
+      <th style="width: 63%;">Содержание</th>
+      <th style="width: 20%;">Статус</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Этап 0</strong></td>
+      <td>Каркас на Rust, парсер дайсов, движок правил, двойная БД (SQLite + PostgreSQL), шифрование ключей, тесты и Docker.</td>
+      <td><span class="pill pill-green">Готово</span></td>
+    </tr>
+    <tr>
+      <td><strong>Этап 1 (MVP)</strong></td>
+      <td>Один готовый ваншот + прегены, Окна действий и голосований, ставки внутри окна, пауза и догонялка, журнал + проверяемая сводка, 1 профиль правил.</td>
+      <td><span class="pill pill-amber">Следующий шаг</span></td>
+    </tr>
+    <tr>
+      <td><strong>Этап 2</strong></td>
+      <td>После живого теста: несколько профилей правил (5e 2014/2024/Lite), конструктор кампаний и героев, личные шепоты в ЛС, 2D-карта боя (PNG).</td>
+      <td><span class="pill pill-blue">После теста</span></td>
+    </tr>
+    <tr>
+      <td><strong>Этап 3-4</strong></td>
+      <td>Telegram Mini App (лист героя, карта), голос (STT), иллюстрации, открытый релиз и облачная версия.</td>
+      <td><span class="pill pill-gray">Позже</span></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Раунд 2: 6 быстрых развилок (A / B) перед стартом разработки</h2>
+<p>Чтобы не разводить длинную переписку, можно ответить одной строкой в формате <strong><code>1A 2B 3A 4A 5B 6A</code></strong>:</p>
+
+<div class="ab-item">
+  <span class="ab-num">1.</span> <strong>Окно действий по умолчанию для первого теста:</strong> <strong>A)</strong> 12 часов (1-2 хода в день, ваншот ~5-7 дней) &nbsp;|&nbsp; <strong>B)</strong> 24 часа (спокойно, ~10 дней).
+</div>
+<div class="ab-item">
+  <span class="ab-num">2.</span> <strong>Если игрок записал действие, но не нажал «Ок» на карточке ставок до дедлайна:</strong> <strong>A)</strong> Считаем, что согласился со своей заявкой и движок бросает по дедлайну &nbsp;|&nbsp; <strong>B)</strong> Не бросаем риск без явного «Ок», герой делает только безопасную часть.
+</div>
+<div class="ab-item">
+  <span class="ab-num">3.</span> <strong>Как разрешать ничью в голосовании группы (если продление не помогло):</strong> <strong>A)</strong> Решающий голос капитана партии (если молчит, жребий) &nbsp;|&nbsp; <strong>B)</strong> Сразу публичный жребий движка (честный кубик).
+</div>
+<div class="ab-item">
+  <span class="ab-num">4.</span> <strong>Сложность проверки (DC) до броска:</strong> <strong>A)</strong> Показывать словом («легко / средне / сложно»), а точный DC уже в раскладке броска &nbsp;|&nbsp; <strong>B)</strong> Показывать точный DC сразу в карточке ставок.
+</div>
+<div class="ab-item">
+  <span class="ab-num">5.</span> <strong>Профиль правил на первый тестовый ваншот:</strong> <strong>A)</strong> Облегченный Rules-Lite (меньше цифр, быстрее вход) &nbsp;|&nbsp; <strong>B)</strong> Честный D&amp;D 5e (2024 SRD) на готовых героях.
+</div>
+<div class="ab-item">
+  <span class="ab-num">6.</span> <strong>Готовы ли вписаться в закрытый тест ваншота на 5-7 дней?</strong> <strong>A)</strong> Да, зови (можно написать желаемый жанр: темное фэнтези / детектив / классика / юмор) &nbsp;|&nbsp; <strong>B)</strong> Посмотрю со стороны, зайду на следующий этап.
+</div>
+
+<div class="footer-cta">
+  <strong>Демо нашего же протокола:</strong> собираем ответы <strong>48 часов</strong>. Можно просто кинуть в чат строку вида <code>1A 2A 3A 4A 5B 6A (детектив)</code>. Как и в Ironscribe, <strong>молчание не считается согласием</strong>, а любые правки можно дописать до закрытия окна!
+</div>
+
+</body>
+</html>
