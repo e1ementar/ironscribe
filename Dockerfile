@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.10
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./

@@ -641,3 +641,103 @@ impl Storage for PostgresStorage {
         Ok(res.rows_affected())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use dnd_domain::memory::{EpistemicEntry, EpistemicStatus};
+    use dnd_domain::model::{CombatMode, Locale, RulesetKind, TurnTriggerMode};
+    use dnd_domain::window::{PlayerSlotState, WindowId, WindowKind, WindowStatus};
+
+    #[tokio::test]
+    async fn postgres_end_to_end_when_configured() {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            return;
+        };
+        let storage = PostgresStorage::new(&url).await.expect("connect postgres");
+        storage.migrate().await.expect("migrate postgres");
+
+        let cid = CampaignId(format!("pg-camp-{}", uuid::Uuid::new_v4()));
+        let chat_id = i64::from(rand_chat_id());
+        let campaign = Campaign {
+            id: cid.clone(),
+            telegram_chat_id: chat_id,
+            name: "PG Тестовая кампания".into(),
+            settings: CampaignSettings {
+                ruleset: RulesetKind::Srd2024,
+                combat_mode: CombatMode::TheaterOfTheMind,
+                turn_trigger: TurnTriggerMode::Explicit,
+                locale: Locale::Ru,
+                show_en_terms_hint: false,
+            },
+            owner: UserId(10),
+            members: BTreeMap::from([(UserId(10), CampaignRole::Owner)]),
+            turn: TurnNumber(1),
+            version: 1,
+            initiative_order: Vec::new(),
+            active_character: None,
+        };
+
+        let saved = storage.upsert_campaign(&campaign).await.expect("insert");
+        assert_eq!(saved.version, 1);
+
+        let w1 = ActionWindow {
+            id: WindowId(format!("pg-w-{}", uuid::Uuid::new_v4())),
+            campaign_id: cid.clone(),
+            scene_id: "tavern".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 5_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::from([(UserId(10), PlayerSlotState::Pending)]),
+            vote: None,
+        };
+        storage.upsert_window(&w1).await.expect("open window");
+
+        let mut w2 = w1.clone();
+        w2.id = WindowId(format!("pg-w-{}", uuid::Uuid::new_v4()));
+        assert!(matches!(
+            storage.upsert_window(&w2).await.unwrap_err(),
+            StorageError::WindowAlreadyOpen(_)
+        ));
+
+        let mut summary =
+            EpisodeSummary::new(format!("pg-ep-{}", uuid::Uuid::new_v4()), cid.clone(), 1);
+        summary.entries.push(EpistemicEntry::new(
+            "e1",
+            cid.clone(),
+            EpistemicStatus::ObservedFact,
+            "Герои вошли в таверну",
+            TurnNumber(1),
+        ));
+        storage
+            .save_episode_summary(&summary)
+            .await
+            .expect("save summary");
+        let loaded = storage
+            .get_latest_episode_summary(&cid)
+            .await
+            .expect("load summary")
+            .expect("exists");
+        assert_eq!(loaded.entries.len(), 1);
+
+        storage
+            .add_lore(&cid, "Таверна", "Красный дракон спит под холмом", false)
+            .await
+            .expect("add lore");
+        let hits = storage
+            .search_lore(&cid, "дракон", false)
+            .await
+            .expect("search lore");
+        assert_eq!(hits.len(), 1);
+    }
+
+    fn rand_chat_id() -> i32 {
+        let bytes = *uuid::Uuid::new_v4().as_bytes();
+        i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+}

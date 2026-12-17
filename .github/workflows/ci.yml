@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -26,7 +30,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests (SQLite)
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   postgres-tests:
     name: PostgreSQL Integration Tests
@@ -52,13 +56,44 @@ jobs:
       - name: Run storage integration tests against PostgreSQL
         env:
           TEST_POSTGRES_URL: postgres://ironscribe:test_password@127.0.0.1:5432/ironscribe_test
-        run: cargo test -p dnd-storage -- --nocapture
+        run: cargo test -p dnd-storage --locked -- --nocapture
 
-  security-audit:
-    name: Security Audit
+  security:
+    name: Security & Policy Scanners
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
+      - name: Cargo Audit
+        uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cargo Deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      - name: Lint Workflows (actionlint)
+        uses: raven-actions/actionlint@v2
+      - name: Trivy FS Scan (vuln, misconfig, secret)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  docker-build:
+    name: Docker Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
