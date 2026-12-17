@@ -5,6 +5,9 @@
 //! - [`Srd2024`]: SRD 5.2 (2024): each level of exhaustion gives -2 to d20 tests.
 //! - [`RulesLite`]: simplified progression for casual play.
 
+pub mod bestiary;
+pub mod combat;
+pub mod import;
 pub mod pregens;
 
 use dnd_domain::model::{Ability, Advantage, CharacterSheet, Condition, RulesetKind, Skill};

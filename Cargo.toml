@@ -8,6 +8,7 @@ members = [
     "crates/dnd-ai",
     "crates/dnd-engine",
     "crates/dnd-i18n",
+    "crates/dnd-map",
     "crates/dnd-telegram",
     "crates/dnd-app",
 ]
@@ -66,6 +67,9 @@ base64 = "0.23"
 fluent-templates = "0.15"
 unic-langid = "0.9"
 
+# Tactical map rendering
+tiny-skia = "0.12"
+
 # Config & Observability
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
@@ -79,6 +83,7 @@ dnd-memory = { version = "0.1.0", path = "crates/dnd-memory" }
 dnd-ai = { version = "0.1.0", path = "crates/dnd-ai" }
 dnd-engine = { version = "0.1.0", path = "crates/dnd-engine" }
 dnd-i18n = { version = "0.1.0", path = "crates/dnd-i18n" }
+dnd-map = { version = "0.1.0", path = "crates/dnd-map" }
 dnd-telegram = { version = "0.1.0", path = "crates/dnd-telegram" }
 
 [workspace.lints.rust]

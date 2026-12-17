@@ -504,6 +504,34 @@ impl TurnCoordinator {
         Ok(catchup)
     }
 
+    pub async fn extend_window_deadline(
+        &self,
+        campaign_id: &CampaignId,
+        user: UserId,
+        add_ms: u64,
+        now_ms: u64,
+    ) -> Result<ActionWindow, EngineError> {
+        let campaign = self.load_campaign(campaign_id).await?;
+        if !campaign.role_of(user).is_some_and(CampaignRole::is_dm) {
+            return Err(EngineError::NotMember);
+        }
+        let max_deadline = now_ms.saturating_add(48 * 3_600_000);
+        for attempt in 0..3 {
+            let mut window = self
+                .storage
+                .get_open_window(campaign_id)
+                .await?
+                .ok_or(EngineError::NoOpenWindow)?;
+            window.deadline_ms = window.deadline_ms.saturating_add(add_ms).min(max_deadline);
+            match self.storage.upsert_window(&window).await {
+                Ok(saved) => return Ok(saved),
+                Err(StorageError::VersionConflict { .. }) if attempt < 2 => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(EngineError::NoOpenWindow)
+    }
+
     pub async fn sweep_expired_windows(
         &self,
         now_ms: u64,
@@ -608,6 +636,15 @@ impl TurnCoordinator {
         }
         let window = self.storage.upsert_window(&window).await?;
 
+        let char_names: BTreeMap<UserId, String> = self
+            .storage
+            .list_characters(campaign_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.owner, c.name))
+            .collect();
+
         let roll_summaries: Vec<String> = window
             .slots
             .iter()
@@ -615,7 +652,13 @@ impl TurnCoordinator {
                 PlayerSlotState::ActionRecorded {
                     locked_roll: Some(roll),
                     ..
-                } => Some(format!("Игрок {}: {roll}", user.0)),
+                } => {
+                    let label = char_names
+                        .get(user)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Игрок {}", user.0));
+                    Some(format!("{label}: {roll}"))
+                }
                 _ => None,
             })
             .collect();

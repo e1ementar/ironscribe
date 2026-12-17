@@ -398,10 +398,10 @@ impl TermRoll {
 
 impl fmt::Display for TermRoll {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{}", if self.sign < 0 { '-' } else { '+' }, self.term)?;
-        write!(f, " = ")?;
-        if !self.rolls.is_empty() {
-            f.write_str("[")?;
+        if self.rolls.is_empty() {
+            write!(f, "{}", self.term)
+        } else {
+            write!(f, "{} [", self.term)?;
             for (i, roll) in self.rolls.iter().enumerate() {
                 if i > 0 {
                     f.write_str(", ")?;
@@ -411,9 +411,8 @@ impl fmt::Display for TermRoll {
                     f.write_str("\u{2717}")?;
                 }
             }
-            f.write_str("]")?;
+            f.write_str("]")
         }
-        write!(f, "{}", self.value)
     }
 }
 
@@ -426,10 +425,12 @@ pub struct RollResult {
 impl fmt::Display for RollResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, term) in self.terms.iter().enumerate() {
-            if i > 0 {
-                f.write_str(" ")?;
+            match (i, term.sign < 0) {
+                (0, false) => write!(f, "{term}")?,
+                (0, true) => write!(f, "-{term}")?,
+                (_, false) => write!(f, " + {term}")?,
+                (_, true) => write!(f, " - {term}")?,
             }
-            write!(f, "{term}")?;
         }
         write!(f, " = {}", self.total)
     }

@@ -1,0 +1,22 @@
+# crates/dnd-map/Cargo.toml
+[package]
+name = "dnd-map"
+description = "Tactical battle-map grid, tokens, line of sight, cover and AoE templates with dependency-free PNG rendering for Ironscribe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Workspace root must provide:
+#   [workspace.dependencies]
+#   tiny-skia = "0.12"
+#   serde = { version = "1", features = ["derive"] }
+#   thiserror = "2"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true

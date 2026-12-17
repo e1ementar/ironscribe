@@ -9,6 +9,7 @@ license.workspace = true
 axum.workspace = true
 dnd-domain.workspace = true
 dnd-engine.workspace = true
+dnd-map.workspace = true
 dnd-rules.workspace = true
 dnd-storage.workspace = true
 reqwest.workspace = true

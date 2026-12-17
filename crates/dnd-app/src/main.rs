@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
     ));
 
     let bot = Bot::new(bot_token);
-    let ctx = Arc::new(BotContext { coordinator });
+    let ctx = Arc::new(BotContext::new(coordinator));
 
     info!("Starting Telegram long polling + deadline sweeper");
     run_polling(bot, ctx).await;

@@ -1,21 +1,28 @@
 //! Telegram adapter for Ironscribe v2: commands, reply-to-scene actions,
 //! short-token inline callbacks, deadline sweeper, and long-polling runner.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
 use dnd_domain::model::UserId;
-use dnd_domain::window::{ActionWindow, PlayerSlotState, StakesProposal, WindowKind, WindowPreset};
+use dnd_domain::window::{
+    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset,
+};
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::UiCallback;
 use serde_json::{Value, json};
 use teloxide::dispatching::Dispatcher;
 use teloxide::prelude::*;
-use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use teloxide::types::{
+    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId, ParseMode,
+};
 use teloxide::utils::command::BotCommands;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
@@ -31,7 +38,10 @@ const WELCOME: &str = concat!(
     "/pause - встать на паузу\n",
     "/resume - вернуться и получить догонялку\n",
     "/status - табло окна и дедлайн\n",
-    "/summary - последняя сводка эпизода\n\n",
+    "/summary - последняя сводка эпизода\n",
+    "/map - тактическая карта сцены (PNG)\n",
+    "/extend - продлить дедлайн окна (+6ч, владелец)\n",
+    "/export - экспорт кампании в Markdown\n\n",
     "Чтобы заявить ход, ответь реплаем на сообщение бота.",
 );
 
@@ -52,10 +62,27 @@ pub enum Command {
     Status,
     #[command(description = "последняя сводка эпизода")]
     Summary,
+    #[command(description = "тактическая карта сцены")]
+    Map,
+    #[command(description = "продлить дедлайн окна (+6ч)")]
+    Extend,
+    #[command(description = "экспорт кампании в Markdown")]
+    Export,
 }
 
 pub struct BotContext {
     pub coordinator: Arc<TurnCoordinator>,
+    pub stakes_messages: Mutex<HashMap<(CampaignId, UserId, WindowId), MessageId>>,
+}
+
+impl BotContext {
+    #[must_use]
+    pub fn new(coordinator: Arc<TurnCoordinator>) -> Self {
+        Self {
+            coordinator,
+            stakes_messages: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 fn friendly_error_message(err: &str) -> &'static str {
@@ -216,7 +243,7 @@ fn format_stakes_card(stakes: &StakesProposal) -> String {
     card
 }
 
-fn format_scoreboard(window: &ActionWindow) -> String {
+fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> String {
     let mut out = format!(
         "<b>Табло окна ({})</b> | дедлайн: {}\n",
         kind_label(window.kind),
@@ -243,7 +270,10 @@ fn format_scoreboard(window: &ActionWindow) -> String {
                 }
             }
         };
-        let _ = writeln!(out, "Игрок {}: {line}", user.0);
+        let label = names
+            .get(user)
+            .map_or_else(|| format!("Игрок {}", user.0), |n| escape_html(n));
+        let _ = writeln!(out, "{label}: {line}");
     }
     if let Some(vote) = &window.vote {
         let _ = writeln!(out, "Голосование: {}", escape_html(&vote.prompt));
@@ -257,6 +287,17 @@ fn format_scoreboard(window: &ActionWindow) -> String {
         fmt_remaining(window.deadline_ms, now_ms())
     );
     out
+}
+
+async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMap<UserId, String> {
+    ctx.coordinator
+        .storage
+        .list_characters(campaign_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.owner, c.name))
+        .collect()
 }
 
 fn format_resolution(res: &WindowResolution) -> String {
@@ -431,7 +472,8 @@ pub async fn handle_command(
             text.push_str(
                 "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
             );
-            text.push_str(&format_scoreboard(&window));
+            let names = load_player_names(&ctx, &campaign.id).await;
+            text.push_str(&format_scoreboard(&window, &names));
             let keyboard = try_or_report!(
                 build_join_keyboard(&ctx, &campaign.id, now).await,
                 bot,
@@ -443,7 +485,14 @@ pub async fn handle_command(
                 .await?;
             return Ok(());
         }
-        Command::Join | Command::Pause | Command::Resume | Command::Status | Command::Summary => {}
+        Command::Join
+        | Command::Pause
+        | Command::Resume
+        | Command::Status
+        | Command::Summary
+        | Command::Map
+        | Command::Extend
+        | Command::Export => {}
     }
 
     let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat_id).await, bot, chat)
@@ -508,7 +557,8 @@ pub async fn handle_command(
         Command::Status => {
             match try_or_report!(storage.get_open_window(&campaign.id).await, bot, chat) {
                 Some(window) => {
-                    bot.send_message(chat, format_scoreboard(&window))
+                    let names = load_player_names(&ctx, &campaign.id).await;
+                    bot.send_message(chat, format_scoreboard(&window, &names))
                         .parse_mode(ParseMode::Html)
                         .await?;
                 }
@@ -532,6 +582,69 @@ pub async fn handle_command(
                     bot.send_message(chat, "Сводок пока нет.").await?;
                 }
             }
+        }
+        Command::Map => {
+            let map = dnd_map::GridMap::starter_tavern_map();
+            let png = try_or_report!(dnd_map::render_png(&map), bot, chat);
+            let caption = format!(
+                "<b>Карта: {}</b> ({}x{}, 1 клетка = 5 фт)",
+                escape_html(&map.title),
+                map.width,
+                map.height
+            );
+            bot.send_photo(chat, InputFile::memory(png).file_name("ironscribe-map.png"))
+                .caption(caption)
+                .parse_mode(ParseMode::Html)
+                .await?;
+        }
+        Command::Extend => {
+            let now = now_ms();
+            let window = try_or_report!(
+                ctx.coordinator
+                    .extend_window_deadline(&campaign.id, user, 6 * 3_600_000, now)
+                    .await,
+                bot,
+                chat
+            );
+            let names = load_player_names(&ctx, &campaign.id).await;
+            let text = format!(
+                "Дедлайн продлен на 6 часов.\n\n{}",
+                format_scoreboard(&window, &names)
+            );
+            bot.send_message(chat, text)
+                .parse_mode(ParseMode::Html)
+                .await?;
+        }
+        Command::Export => {
+            let chars = try_or_report!(storage.list_characters(&campaign.id).await, bot, chat);
+            let summary = try_or_report!(
+                storage.get_latest_episode_summary(&campaign.id).await,
+                bot,
+                chat
+            );
+            let mut md = format!(
+                "# {}\n\n- Ход: {}\n\n## Герои\n",
+                campaign.name, campaign.turn.0
+            );
+            for ch in &chars {
+                let _ = writeln!(
+                    md,
+                    "- **{}** (ур. {}, HP {}/{}, AC {})",
+                    ch.name, ch.level, ch.hp_current, ch.hp_max, ch.ac
+                );
+            }
+            if let Some(s) = summary {
+                let _ = writeln!(md, "\n## Сводка эпизода #{}", s.episode_number);
+                for entry in &s.entries {
+                    let _ = writeln!(md, "- [{:?}] {}", entry.status, entry.text);
+                }
+            }
+            bot.send_document(
+                chat,
+                InputFile::memory(md.into_bytes()).file_name("ironscribe-export.md"),
+            )
+            .caption("Экспорт кампании в Markdown.")
+            .await?;
         }
         Command::Start | Command::NewOneshot => {}
     }
@@ -606,10 +719,29 @@ pub async fn handle_reply_action(
         "Ок, бросить сейчас",
         token,
     )]]);
-    bot.send_message(chat, format_stakes_card(&stakes))
+    let card_html = format_stakes_card(&stakes);
+    let key = (campaign.id.clone(), user, window_id.clone());
+    let existing_msg = { ctx.stakes_messages.lock().await.get(&key).copied() };
+    if let Some(msg_id) = existing_msg
+        && bot
+            .edit_message_text(chat, msg_id, &card_html)
+            .parse_mode(ParseMode::Html)
+            .reply_markup(keyboard.clone())
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    let sent = bot
+        .send_message(chat, card_html)
         .parse_mode(ParseMode::Html)
         .reply_markup(keyboard)
         .await?;
+    let mut map = ctx.stakes_messages.lock().await;
+    if map.len() >= 1024 {
+        map.clear();
+    }
+    map.insert(key, sent.id);
     Ok(())
 }
 
