@@ -63,11 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cargo Audit
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Cargo Deny
+      - name: Cargo Deny (RustSec advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2
       - name: Lint Dockerfile (Hadolint)
         uses: hadolint/hadolint-action@v3.1.0

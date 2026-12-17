@@ -163,8 +163,6 @@ fn fts_match_query(query: &str) -> String {
         .join(" ")
 }
 
-const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
-
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn migrate(&self) -> Result<()> {
@@ -196,7 +194,7 @@ impl Storage for SqliteStorage {
                 });
             }
             let new_version = campaign.version + 1;
-            let result = sqlx::query(&format!(
+            let result = sqlx::query(
                 "UPDATE campaigns
                     SET telegram_chat_id = ?2,
                         name = ?3,
@@ -207,9 +205,9 @@ impl Storage for SqliteStorage {
                         version = ?8,
                         initiative_json = ?9,
                         active_character = ?10,
-                        updated_at = {NOW_SQL}
-                  WHERE id = ?1 AND version = ?11"
-            ))
+                        updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                  WHERE id = ?1 AND version = ?11",
+            )
             .bind(&id)
             .bind(campaign.telegram_chat_id)
             .bind(&campaign.name)
@@ -232,13 +230,13 @@ impl Storage for SqliteStorage {
             }
             updated = true;
         } else {
-            let result = sqlx::query(&format!(
+            let result = sqlx::query(
                 "INSERT INTO campaigns
                     (id, telegram_chat_id, name, settings_json, owner_id, members_json,
                      turn, version, initiative_json, active_character, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, {NOW_SQL}, {NOW_SQL})
-                 ON CONFLICT (id) DO NOTHING"
-            ))
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                 ON CONFLICT (id) DO NOTHING",
+            )
             .bind(&id)
             .bind(campaign.telegram_chat_id)
             .bind(&campaign.name)
@@ -295,12 +293,12 @@ impl Storage for SqliteStorage {
     }
 
     async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()> {
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(
             "UPDATE campaigns
                 SET telegram_chat_id = ?2,
-                    updated_at = {NOW_SQL}
-              WHERE id = ?1"
-        ))
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE id = ?1",
+        )
         .bind(id.0.clone())
         .bind(new_chat_id)
         .execute(&self.pool)
@@ -312,15 +310,15 @@ impl Storage for SqliteStorage {
     }
 
     async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()> {
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(
             "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, {NOW_SQL})
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT (id) DO UPDATE SET
                 owner_id = excluded.owner_id,
                 sheet_json = excluded.sheet_json,
-                updated_at = {NOW_SQL}
-             WHERE characters.campaign_id = excluded.campaign_id"
-        ))
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE characters.campaign_id = excluded.campaign_id",
+        )
         .bind(sheet.id.0.clone())
         .bind(sheet.campaign_id.0.clone())
         .bind(sheet.owner.0)

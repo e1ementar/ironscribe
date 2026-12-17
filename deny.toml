@@ -3,7 +3,15 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Transitive from sqlx-sqlite 0.9.1 -> libsqlite3-sys 0.30.1 (local-only vector
+    # when opening untrusted .db + -wal pairs; Ironscribe only opens its own DB).
+    # Remove once sqlx-sqlite upgrades to libsqlite3-sys >= 0.39.0.
+    { id = "RUSTSEC-2026-0459", reason = "Transitive via sqlx-sqlite 0.9.1; local-only vector, DB is app-owned" },
+    # Informational unmaintained warnings from upstream ecosystem deps (sqlx/teloxide).
+    { id = "RUSTSEC-2026-0543", reason = "Transitive via sqlx/teloxide; tracked for migration to jiff/time" },
+    { id = "RUSTSEC-2026-0173", reason = "Transitive proc-macro dep via teloxide-macros" },
+]
 
 [licenses]
 version = 2
