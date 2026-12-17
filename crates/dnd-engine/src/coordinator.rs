@@ -1088,7 +1088,7 @@ fn propose_stakes_tool() -> ToolDefinition {
                 "failure_cost": { "type": "string" },
                 "safe_fallback": { "type": "string" }
             },
-            "required": ["understood_intent", "failure_cost", "safe_fallback"]
+            "required": ["understood_intent", "formula", "failure_cost", "safe_fallback"]
         }),
     }
 }
@@ -1147,14 +1147,15 @@ fn dm_tools() -> Vec<ToolDefinition> {
 }
 
 fn parse_stakes(args: &Value, source_message_id: i64) -> StakesProposal {
-    let formula = args
-        .get("formula")
-        .and_then(Value::as_str)
-        .and_then(|raw| DiceExpression::parse(raw).ok());
     let dc = args
         .get("dc")
         .and_then(Value::as_u64)
         .and_then(|value| u8::try_from(value).ok());
+    let formula = args
+        .get("formula")
+        .and_then(Value::as_str)
+        .and_then(|raw| DiceExpression::parse(raw).ok())
+        .or_else(|| dc.and_then(|_| DiceExpression::parse("1d20").ok()));
     StakesProposal {
         understood_intent: args
             .get("understood_intent")
