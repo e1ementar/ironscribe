@@ -4,7 +4,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::cleanup::{
+    CleanupTracker, EPHEMERAL_ERROR_SECS, clear_inline_buttons, format_cleanup_duration,
+    parse_cleanup_arg,
+};
+use crate::releases::{CURRENT_VERSION, announce_current_release, format_recent_changelog};
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
@@ -82,7 +88,9 @@ const RULES_GUIDE: &str = concat!(
     "/map (показать карту текущей сцены)\n",
     "/pause и /resume (поставить героя на паузу и вернуться)\n",
     "/extend (продлить время хода еще на 6 часов)\n",
-    "/export (скачать историю партии файлом)",
+    "/export (скачать историю партии файлом)\n",
+    "/cleanup (настроить автоуборку служебных сообщений бота)\n",
+    "/changelog (последние обновления бота)",
 );
 
 const INFO_RULES_CALLBACK: &str = "info:rules";
@@ -94,38 +102,54 @@ fn welcome_keyboard() -> InlineKeyboardMarkup {
     )]])
 }
 
-#[derive(BotCommands, Clone)]
-#[command(rename_rule = "snake_case")]
-pub enum Command {
-    #[command(description = "приветствие и быстрый старт")]
-    Start,
-    #[command(description = "правила игры и команды")]
-    Help,
-    #[command(description = "правила игры простым языком")]
-    Rules,
-    #[command(description = "начать стартовое приключение")]
-    NewOneshot,
-    #[command(description = "вступить в игру")]
-    Join,
-    #[command(description = "поставить героя на паузу")]
-    Pause,
-    #[command(description = "вернуться в игру и узнать новости")]
-    Resume,
-    #[command(description = "кто сходил и сколько времени осталось")]
-    Status,
-    #[command(description = "короткая сводка прошлых событий")]
-    Summary,
-    #[command(description = "карта текущей сцены")]
-    Map,
-    #[command(description = "продлить время хода (+6ч)")]
-    Extend,
-    #[command(description = "скачать историю партии")]
-    Export,
+#[allow(unreachable_code)]
+mod commands {
+    use teloxide::utils::command::BotCommands;
+
+    #[derive(BotCommands, Clone)]
+    #[command(rename_rule = "snake_case")]
+    pub enum Command {
+        #[command(description = "приветствие и быстрый старт")]
+        Start,
+        #[command(description = "правила игры и команды")]
+        Help,
+        #[command(description = "правила игры простым языком")]
+        Rules,
+        #[command(description = "начать стартовое приключение")]
+        NewOneshot,
+        #[command(description = "вступить в игру")]
+        Join,
+        #[command(description = "поставить героя на паузу")]
+        Pause,
+        #[command(description = "вернуться в игру и узнать новости")]
+        Resume,
+        #[command(description = "кто сходил и сколько времени осталось")]
+        Status,
+        #[command(description = "короткая сводка прошлых событий")]
+        Summary,
+        #[command(description = "карта текущей сцены")]
+        Map,
+        #[command(description = "продлить время хода (+6ч)")]
+        Extend,
+        #[command(description = "скачать историю партии")]
+        Export,
+        #[command(description = "автоуборка служебных сообщений (/cleanup 300|off)")]
+        Cleanup(String),
+        #[command(description = "последние обновления бота")]
+        Changelog,
+        #[command(description = "вкл/выкл анонсы обновлений в чате")]
+        ChangelogPost,
+        #[command(description = "статус анонсов обновлений")]
+        ChangelogStatus,
+    }
 }
+
+pub use commands::Command;
 
 pub struct BotContext {
     pub coordinator: Arc<TurnCoordinator>,
     pub metrics: Arc<Metrics>,
+    pub cleanup: Arc<CleanupTracker>,
     pub stakes_messages: Mutex<HashMap<(CampaignId, UserId, WindowId), MessageId>>,
 }
 
@@ -135,9 +159,68 @@ impl BotContext {
         Self {
             coordinator,
             metrics,
+            cleanup: Arc::new(CleanupTracker::new()),
             stakes_messages: Mutex::new(HashMap::new()),
         }
     }
+}
+
+async fn schedule_service_cleanup(bot: &Bot, ctx: &BotContext, chat: ChatId, msg_id: MessageId) {
+    let secs = ctx
+        .coordinator
+        .storage
+        .get_chat_settings(chat.0)
+        .await
+        .map_or(crate::cleanup::DEFAULT_CLEANUP_SECS, |s| {
+            s.auto_cleanup_secs
+        });
+    if secs > 0 {
+        ctx.cleanup
+            .schedule_delete(
+                bot.clone(),
+                ctx.metrics.clone(),
+                chat,
+                msg_id,
+                Duration::from_secs(secs),
+            )
+            .await;
+    }
+}
+
+async fn schedule_error_cleanup(bot: &Bot, ctx: &BotContext, chat: ChatId, msg_id: MessageId) {
+    let chat_secs = ctx
+        .coordinator
+        .storage
+        .get_chat_settings(chat.0)
+        .await
+        .map_or(crate::cleanup::DEFAULT_CLEANUP_SECS, |s| {
+            s.auto_cleanup_secs
+        });
+    if chat_secs > 0 {
+        let secs = chat_secs.min(EPHEMERAL_ERROR_SECS);
+        ctx.cleanup
+            .schedule_delete(
+                bot.clone(),
+                ctx.metrics.clone(),
+                chat,
+                msg_id,
+                Duration::from_secs(secs),
+            )
+            .await;
+    }
+}
+
+async fn is_chat_admin(
+    bot: &Bot,
+    chat: &teloxide::types::Chat,
+    user_id: teloxide::types::UserId,
+) -> bool {
+    if chat.is_private() {
+        return true;
+    }
+    bot.get_chat_member(chat.id, user_id)
+        .await
+        .is_ok_and(|member| member.is_privileged())
 }
 
 fn chat_meta(chat: &teloxide::types::Chat) -> (ChatTypeLabel, &'static str, Option<&str>) {
@@ -177,6 +260,10 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Map => CommandLabel::Map,
         Command::Extend => CommandLabel::Extend,
         Command::Export => CommandLabel::Export,
+        Command::Cleanup(_) => CommandLabel::Cleanup,
+        Command::Changelog => CommandLabel::Changelog,
+        Command::ChangelogPost => CommandLabel::ChangelogPost,
+        Command::ChangelogStatus => CommandLabel::ChangelogStatus,
     }
 }
 
@@ -564,9 +651,116 @@ pub async fn handle_command(
             return Ok(());
         }
         Command::Help | Command::Rules => {
-            bot.send_message(chat, RULES_GUIDE)
+            let sent = bot
+                .send_message(chat, RULES_GUIDE)
                 .parse_mode(ParseMode::Html)
                 .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            return Ok(());
+        }
+        Command::Changelog => {
+            let sent = bot
+                .send_message(chat, format_recent_changelog(3))
+                .parse_mode(ParseMode::Html)
+                .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            return Ok(());
+        }
+        Command::ChangelogStatus => {
+            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+            let state = if settings.changelog_enabled {
+                "включены"
+            } else {
+                "выключены"
+            };
+            let last = settings
+                .last_announced_version
+                .as_deref()
+                .map_or_else(|| "пока не отправлялись".to_owned(), |v| format!("v{v}"));
+            let text = format!(
+                "<b>Анонсы обновлений Ironscribe</b>\nСтатус в этом чате: <b>{state}</b>\nПоследняя объявленная версия: {last}\nТекущая версия бота: v{CURRENT_VERSION}\n\nПереключить: /changelog_post"
+            );
+            let sent = bot
+                .send_message(chat, text)
+                .parse_mode(ParseMode::Html)
+                .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            return Ok(());
+        }
+        Command::ChangelogPost => {
+            if !is_chat_admin(&bot, &msg.chat, from.id).await {
+                let sent = bot
+                    .send_message(
+                        chat,
+                        "Менять настройку анонсов может только администратор чата.",
+                    )
+                    .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            }
+            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+            let next = !settings.changelog_enabled;
+            try_or_report!(
+                storage.set_chat_changelog_enabled(chat_id, next).await,
+                bot,
+                chat
+            );
+            let reply = if next {
+                "Анонсы обновлений Ironscribe в этом чате включены."
+            } else {
+                "Анонсы обновлений Ironscribe в этом чате выключены."
+            };
+            let sent = bot.send_message(chat, reply).await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            return Ok(());
+        }
+        Command::Cleanup(arg) => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+                let text = format!(
+                    "<b>Автоуборка служебных сообщений:</b> {}\n\nСцены мастера, итоги ходов, карты и сообщения игроков бот никогда не удаляет. Убираются только справка, ошибки и технические подтверждения.\n\nНастроить: <code>/cleanup 300</code> (от 10 до 3600 с) или <code>/cleanup off</code>.",
+                    format_cleanup_duration(settings.auto_cleanup_secs),
+                );
+                let sent = bot
+                    .send_message(chat, text)
+                    .parse_mode(ParseMode::Html)
+                    .await?;
+                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            }
+            if !is_chat_admin(&bot, &msg.chat, from.id).await {
+                let sent = bot
+                    .send_message(chat, "Менять автоуборку может только администратор чата.")
+                    .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            }
+            let Some(secs) = parse_cleanup_arg(trimmed) else {
+                let sent = bot
+                    .send_message(
+                        chat,
+                        "Укажи число от 10 до 3600 секунд (например, /cleanup 300) или /cleanup off.",
+                    )
+                    .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            };
+            try_or_report!(
+                storage.set_chat_cleanup_secs(chat_id, secs).await,
+                bot,
+                chat
+            );
+            let sent = bot
+                .send_message(
+                    chat,
+                    format!(
+                        "Автоуборка служебных сообщений: {}.",
+                        format_cleanup_duration(secs)
+                    ),
+                )
+                .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
         Command::NewOneshot => {
@@ -618,11 +812,13 @@ pub async fn handle_command(
 
     let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat_id).await, bot, chat)
     else {
-        bot.send_message(
-            chat,
-            "Кампания в этом чате не найдена. Запусти /new_oneshot.",
-        )
-        .await?;
+        let sent = bot
+            .send_message(
+                chat,
+                "Кампания в этом чате не найдена. Запусти /new_oneshot.",
+            )
+            .await?;
+        schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
         return Ok(());
     };
 
@@ -660,8 +856,10 @@ pub async fn handle_command(
                 bot,
                 chat
             );
-            bot.send_message(chat, "Ты на паузе. Вернуться с догонялкой: /resume.")
+            let sent = bot
+                .send_message(chat, "Ты на паузе. Вернуться с догонялкой: /resume.")
                 .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
         }
         Command::Resume => {
             let catchup = try_or_report!(
@@ -676,16 +874,18 @@ pub async fn handle_command(
                 .await?;
         }
         Command::Status => {
-            match try_or_report!(storage.get_open_window(&campaign.id).await, bot, chat) {
-                Some(window) => {
-                    let names = load_player_names(&ctx, &campaign.id).await;
-                    bot.send_message(chat, format_scoreboard(&window, &names))
-                        .parse_mode(ParseMode::Html)
-                        .await?;
-                }
-                None => {
-                    bot.send_message(chat, "Открытого окна нет.").await?;
-                }
+            if let Some(window) =
+                try_or_report!(storage.get_open_window(&campaign.id).await, bot, chat)
+            {
+                let names = load_player_names(&ctx, &campaign.id).await;
+                let sent = bot
+                    .send_message(chat, format_scoreboard(&window, &names))
+                    .parse_mode(ParseMode::Html)
+                    .await?;
+                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            } else {
+                let sent = bot.send_message(chat, "Открытого окна нет.").await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
         Command::Summary => {
@@ -768,7 +968,14 @@ pub async fn handle_command(
             .caption("Экспорт кампании в Markdown.")
             .await?;
         }
-        Command::Start | Command::Help | Command::Rules | Command::NewOneshot => {}
+        Command::Start
+        | Command::Help
+        | Command::Rules
+        | Command::NewOneshot
+        | Command::Cleanup(_)
+        | Command::Changelog
+        | Command::ChangelogPost
+        | Command::ChangelogStatus => {}
     }
     Ok(())
 }
@@ -902,12 +1109,18 @@ pub async fn handle_callback(
         return Ok(());
     };
 
+    let callback_msg_id = q
+        .message
+        .as_ref()
+        .map(teloxide::types::MaybeInaccessibleMessage::id);
     if token == INFO_RULES_CALLBACK {
         bot.answer_callback_query(q.id).await?;
         if let Some(msg) = q.message {
-            bot.send_message(msg.chat().id, RULES_GUIDE)
+            let sent = bot
+                .send_message(msg.chat().id, RULES_GUIDE)
                 .parse_mode(ParseMode::Html)
                 .await?;
+            schedule_service_cleanup(&bot, &ctx, msg.chat().id, sent.id).await;
         }
         return Ok(());
     }
@@ -942,6 +1155,9 @@ pub async fn handle_callback(
         return Ok(());
     };
     let chat = ChatId(campaign.telegram_chat_id);
+    if let Some(msg_id) = callback_msg_id {
+        ctx.cleanup.cancel(chat, msg_id, &ctx.metrics).await;
+    }
 
     match cb.action_kind.as_str() {
         "roll_now" => {
@@ -949,8 +1165,13 @@ pub async fn handle_callback(
                 && let Ok(Some(open)) = storage.get_open_window(&cb.campaign_id).await
                 && open.id.0 != expected_window_id
             {
-                bot.send_message(chat, "Эта карточка ставок относится к прошлому окну.")
+                if let Some(msg_id) = callback_msg_id {
+                    clear_inline_buttons(&bot, chat, msg_id).await;
+                }
+                let sent = bot
+                    .send_message(chat, "Эта карточка ставок относится к прошлому окну.")
                     .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             }
             let (roll, resolution) = try_or_report!(
@@ -960,6 +1181,10 @@ pub async fn handle_callback(
                 bot,
                 chat
             );
+            if let Some(msg_id) = callback_msg_id {
+                clear_inline_buttons(&bot, chat, msg_id).await;
+                schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+            }
             let text = match &roll {
                 Some(r) => {
                     ctx.metrics.record_roll(extract_natural_d20(r));
@@ -1012,8 +1237,10 @@ pub async fn handle_callback(
                 bot,
                 chat
             );
-            bot.send_message(chat, "Ты на паузе. Вернуться: /resume.")
+            let sent = bot
+                .send_message(chat, "Ты на паузе. Вернуться: /resume.")
                 .await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
         }
         "vote" => {
             let Some(option_id) = cb.payload.get("option_id").and_then(Value::as_str) else {
@@ -1028,9 +1255,13 @@ pub async fn handle_callback(
                 chat
             );
             if let Some(res) = resolution {
+                if let Some(msg_id) = callback_msg_id {
+                    clear_inline_buttons(&bot, chat, msg_id).await;
+                }
                 send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
             } else {
-                bot.send_message(chat, "Голос учтен.").await?;
+                let sent = bot.send_message(chat, "Голос учтен.").await?;
+                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
         other => tracing::warn!("unknown callback action: {other}"),
@@ -1106,6 +1337,11 @@ pub async fn handle_my_chat_member(
             .storage
             .upsert_bot_chat(update.chat.id.0, chat_type_str, chat_title, "active", now)
             .await;
+        let _ = ctx
+            .coordinator
+            .storage
+            .mark_chat_changelog_announced(update.chat.id.0, CURRENT_VERSION)
+            .await;
         log_biz_event(
             "bot_added_to_chat",
             update.chat.id.0,
@@ -1141,6 +1377,11 @@ pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
         tracing::warn!("set_my_commands: {err}");
     }
     tokio::spawn(deadline_sweeper(bot.clone(), ctx.clone()));
+    tokio::spawn(announce_current_release(
+        bot.clone(),
+        ctx.coordinator.storage.clone(),
+        ctx.metrics.clone(),
+    ));
 
     let handler = dptree::entry()
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))

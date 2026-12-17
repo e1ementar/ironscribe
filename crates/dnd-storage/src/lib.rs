@@ -78,6 +78,27 @@ pub struct BusinessStats {
     pub recent_campaigns: Vec<CampaignStatRow>,
 }
 
+/// Per-chat service settings (message cleanup TTL and release changelog announcements).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSettings {
+    /// Auto-delete TTL in seconds for service messages (`0` disables auto-cleanup).
+    pub auto_cleanup_secs: u64,
+    /// Whether this chat receives automatic release announcements on bot upgrade.
+    pub changelog_enabled: bool,
+    /// Last release version announced to this chat, if any.
+    pub last_announced_version: Option<String>,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            auto_cleanup_secs: 300,
+            changelog_enabled: true,
+            last_announced_version: None,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -174,6 +195,11 @@ pub trait Storage: Send + Sync {
         now_ms: u64,
     ) -> Result<()>;
     async fn get_business_stats(&self, now_ms: u64) -> Result<BusinessStats>;
+    async fn get_chat_settings(&self, chat_id: i64) -> Result<ChatSettings>;
+    async fn set_chat_cleanup_secs(&self, chat_id: i64, secs: u64) -> Result<()>;
+    async fn set_chat_changelog_enabled(&self, chat_id: i64, enabled: bool) -> Result<()>;
+    async fn list_chats_needing_changelog(&self, current_version: &str) -> Result<Vec<i64>>;
+    async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

@@ -820,6 +820,92 @@ impl Storage for PostgresStorage {
         }
         Ok(stats)
     }
+
+    async fn get_chat_settings(&self, chat_id: i64) -> Result<crate::ChatSettings> {
+        #[derive(sqlx::FromRow)]
+        struct SettingsRow {
+            auto_cleanup_secs: i32,
+            changelog_enabled: bool,
+            last_announced_version: Option<String>,
+        }
+        let row = sqlx::query_as::<_, SettingsRow>(
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version
+               FROM bot_chats
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => crate::ChatSettings {
+                auto_cleanup_secs: u64::try_from(r.auto_cleanup_secs).unwrap_or(300),
+                changelog_enabled: r.changelog_enabled,
+                last_announced_version: r.last_announced_version,
+            },
+            None => crate::ChatSettings::default(),
+        })
+    }
+
+    async fn set_chat_cleanup_secs(&self, chat_id: i64, secs: u64) -> Result<()> {
+        let secs_i32 =
+            i32::try_from(secs).map_err(|_| StorageError::OutOfRange(i128::from(secs)))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
+             VALUES ($1, 'group', 'active', $2, $2, $3)
+             ON CONFLICT (chat_id) DO UPDATE SET auto_cleanup_secs = EXCLUDED.auto_cleanup_secs",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(secs_i32)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_chat_changelog_enabled(&self, chat_id: i64, enabled: bool) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, changelog_enabled)
+             VALUES ($1, 'group', 'active', $2, $2, $3)
+             ON CONFLICT (chat_id) DO UPDATE SET changelog_enabled = EXCLUDED.changelog_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_chats_needing_changelog(&self, current_version: &str) -> Result<Vec<i64>> {
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT chat_id
+               FROM bot_chats
+              WHERE status = 'active'
+                AND chat_type IN ('group', 'supergroup')
+                AND changelog_enabled = TRUE
+                AND (last_announced_version IS NULL OR last_announced_version != $1)
+              ORDER BY last_activity_ms DESC",
+        )
+        .bind(current_version)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE bot_chats
+                SET last_announced_version = $2
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +918,7 @@ mod tests {
     use dnd_domain::window::{PlayerSlotState, WindowId, WindowKind, WindowStatus};
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn postgres_end_to_end_when_configured() {
         let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
             return;
@@ -936,6 +1023,27 @@ mod tests {
             .expect("business stats");
         assert!(stats.active_chats >= 1);
         assert!(stats.total_campaigns >= 1);
+
+        let s = storage
+            .get_chat_settings(campaign.telegram_chat_id)
+            .await
+            .expect("chat settings");
+        assert_eq!(s.auto_cleanup_secs, 300);
+        assert!(s.changelog_enabled);
+        storage
+            .set_chat_cleanup_secs(campaign.telegram_chat_id, 180)
+            .await
+            .expect("set cleanup");
+        storage
+            .mark_chat_changelog_announced(campaign.telegram_chat_id, "0.3.0")
+            .await
+            .expect("mark announced");
+        let s2 = storage
+            .get_chat_settings(campaign.telegram_chat_id)
+            .await
+            .expect("chat settings 2");
+        assert_eq!(s2.auto_cleanup_secs, 180);
+        assert_eq!(s2.last_announced_version.as_deref(), Some("0.3.0"));
     }
 
     fn rand_chat_id() -> i32 {

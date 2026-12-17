@@ -165,6 +165,10 @@ pub enum CommandLabel {
     Map,
     Extend,
     Export,
+    Cleanup,
+    Changelog,
+    ChangelogPost,
+    ChangelogStatus,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -275,6 +279,9 @@ pub struct Metrics {
     llm_tokens: Family<TokenLabels, Counter>,
     llm_duration: Histogram,
     llm_consecutive_errors: AtomicU64,
+    cleanup_deleted: Counter,
+    cleanup_cancelled: Counter,
+    changelog_announced: Counter,
 }
 
 impl Metrics {
@@ -418,6 +425,27 @@ impl Metrics {
             llm_duration.clone(),
         );
 
+        let cleanup_deleted = Counter::default();
+        registry.register(
+            "ironscribe_cleanup_deleted",
+            "Service messages deleted by auto-cleanup",
+            cleanup_deleted.clone(),
+        );
+
+        let cleanup_cancelled = Counter::default();
+        registry.register(
+            "ironscribe_cleanup_cancelled",
+            "Scheduled cleanups cancelled due to user interaction",
+            cleanup_cancelled.clone(),
+        );
+
+        let changelog_announced = Counter::default();
+        registry.register(
+            "ironscribe_changelog_announced",
+            "Release changelog announcements delivered to chats",
+            changelog_announced.clone(),
+        );
+
         Self {
             registry,
             started_at: Instant::now(),
@@ -441,6 +469,9 @@ impl Metrics {
             llm_tokens,
             llm_duration,
             llm_consecutive_errors: AtomicU64::new(0),
+            cleanup_deleted,
+            cleanup_cancelled,
+            changelog_announced,
         }
     }
 
@@ -482,6 +513,18 @@ impl Metrics {
 
     pub fn record_map_render(&self) {
         self.map_renders.inc();
+    }
+
+    pub fn record_cleanup_deleted(&self) {
+        self.cleanup_deleted.inc();
+    }
+
+    pub fn record_cleanup_cancelled(&self) {
+        self.cleanup_cancelled.inc();
+    }
+
+    pub fn record_changelog_announced(&self) {
+        self.changelog_announced.inc();
     }
 
     pub fn record_roll(&self, natural_d20: Option<u8>) {

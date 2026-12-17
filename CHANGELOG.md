@@ -4,7 +4,26 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-18
+
+### Для пользователей
+
+- Бот теперь сам убирает за собой служебный шум (справку `/help` и `/rules`, технические ошибки, старые карточки ставок и табло `/status`) через 5 минут, но никогда не трогает сцены мастера, итоги ходов, карты и сообщения игроков.
+- Настроить время уборки можно командой `/cleanup 300` (от 10 до 3600 секунд) или отключить через `/cleanup off`.
+- Со старых карточек ставок и завершенных голосований автоматически снимаются кнопки, чтобы в истории чата не копились нерабочие кнопки.
+- Появились команды `/changelog` (последние обновления бота простым языком), `/changelog_post` (включить или выключить анонсы новых версий в чате) и `/changelog_status`.
+
+### Added
+
+- Per-chat service message auto-cleanup (`CleanupTracker`, migration `0004_chat_settings.sql` for SQLite and PostgreSQL 19, default 300s TTL, 60s transient error TTL, inline button pruning on resolved stakes/votes, `/cleanup` command).
+- Embedded release changelog parser and startup announcement broadcaster (`/changelog`, `/changelog_post`, `/changelog_status`, enabled by default for active groups with idempotent `last_announced_version` tracking).
+- Telemetry counters `ironscribe_cleanup_deleted_total`, `ironscribe_cleanup_cancelled_total`, and `ironscribe_changelog_announced_total`.
+
 ## [0.2.0] - 2026-12-17
+
+### Для пользователей
+
+- Добавлен внутренний мониторинг стабильности бота, скорости ответов мастера и честности бросков d20.
 
 ### Added
 

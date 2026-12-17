@@ -848,6 +848,92 @@ impl Storage for SqliteStorage {
         }
         Ok(stats)
     }
+
+    async fn get_chat_settings(&self, chat_id: i64) -> Result<crate::ChatSettings> {
+        #[derive(sqlx::FromRow)]
+        struct SettingsRow {
+            auto_cleanup_secs: i64,
+            changelog_enabled: i64,
+            last_announced_version: Option<String>,
+        }
+        let row = sqlx::query_as::<_, SettingsRow>(
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version
+               FROM bot_chats
+              WHERE chat_id = ?1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => crate::ChatSettings {
+                auto_cleanup_secs: u64::try_from(r.auto_cleanup_secs).unwrap_or(300),
+                changelog_enabled: r.changelog_enabled != 0,
+                last_announced_version: r.last_announced_version,
+            },
+            None => crate::ChatSettings::default(),
+        })
+    }
+
+    async fn set_chat_cleanup_secs(&self, chat_id: i64, secs: u64) -> Result<()> {
+        let secs_i64 = to_i64(secs)?;
+        let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
+             VALUES (?1, 'group', 'active', ?2, ?2, ?3)
+             ON CONFLICT(chat_id) DO UPDATE SET auto_cleanup_secs = excluded.auto_cleanup_secs",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(secs_i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn set_chat_changelog_enabled(&self, chat_id: i64, enabled: bool) -> Result<()> {
+        let flag: i64 = i64::from(enabled);
+        let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, changelog_enabled)
+             VALUES (?1, 'group', 'active', ?2, ?2, ?3)
+             ON CONFLICT(chat_id) DO UPDATE SET changelog_enabled = excluded.changelog_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(flag)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_chats_needing_changelog(&self, current_version: &str) -> Result<Vec<i64>> {
+        let rows = sqlx::query_scalar::<_, i64>(
+            "SELECT chat_id
+               FROM bot_chats
+              WHERE status = 'active'
+                AND chat_type IN ('group', 'supergroup')
+                AND changelog_enabled = 1
+                AND (last_announced_version IS NULL OR last_announced_version != ?1)
+              ORDER BY last_activity_ms DESC",
+        )
+        .bind(current_version)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE bot_chats
+                SET last_announced_version = ?2
+              WHERE chat_id = ?1",
+        )
+        .bind(chat_id)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1207,5 +1293,32 @@ mod tests {
             stats.recent_campaigns[0].chat_title.as_deref(),
             Some("Tavern Crew")
         );
+
+        let def_settings = storage.get_chat_settings(-1001).await.unwrap();
+        assert_eq!(def_settings.auto_cleanup_secs, 300);
+        assert!(def_settings.changelog_enabled);
+        assert_eq!(def_settings.last_announced_version, None);
+
+        let needing = storage.list_chats_needing_changelog("0.3.0").await.unwrap();
+        assert_eq!(needing, vec![-1001]);
+
+        storage
+            .mark_chat_changelog_announced(-1001, "0.3.0")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.list_chats_needing_changelog("0.3.0").await.unwrap(),
+            Vec::<i64>::new()
+        );
+
+        storage.set_chat_cleanup_secs(-1001, 120).await.unwrap();
+        storage
+            .set_chat_changelog_enabled(-1001, false)
+            .await
+            .unwrap();
+        let updated = storage.get_chat_settings(-1001).await.unwrap();
+        assert_eq!(updated.auto_cleanup_secs, 120);
+        assert!(!updated.changelog_enabled);
+        assert_eq!(updated.last_announced_version.as_deref(), Some("0.3.0"));
     }
 }
