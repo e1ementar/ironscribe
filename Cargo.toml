@@ -72,14 +72,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Internal workspace crates
-dnd-domain = { path = "crates/dnd-domain" }
-dnd-rules = { path = "crates/dnd-rules" }
-dnd-storage = { path = "crates/dnd-storage" }
-dnd-memory = { path = "crates/dnd-memory" }
-dnd-ai = { path = "crates/dnd-ai" }
-dnd-engine = { path = "crates/dnd-engine" }
-dnd-i18n = { path = "crates/dnd-i18n" }
-dnd-telegram = { path = "crates/dnd-telegram" }
+dnd-domain = { version = "0.1.0", path = "crates/dnd-domain" }
+dnd-rules = { version = "0.1.0", path = "crates/dnd-rules" }
+dnd-storage = { version = "0.1.0", path = "crates/dnd-storage" }
+dnd-memory = { version = "0.1.0", path = "crates/dnd-memory" }
+dnd-ai = { version = "0.1.0", path = "crates/dnd-ai" }
+dnd-engine = { version = "0.1.0", path = "crates/dnd-engine" }
+dnd-i18n = { version = "0.1.0", path = "crates/dnd-i18n" }
+dnd-telegram = { version = "0.1.0", path = "crates/dnd-telegram" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
