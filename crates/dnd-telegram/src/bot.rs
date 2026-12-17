@@ -490,13 +490,97 @@ async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMa
         .collect()
 }
 
+fn find_marker_close(chars: &[char], from: usize, len: usize) -> Option<usize> {
+    let last_start = chars.len().saturating_sub(len);
+    (from..=last_start).find(|&j| {
+        if len == 1 {
+            chars[j] == '*' && j > 0 && chars[j - 1] != ' '
+        } else {
+            chars[j..j + len].iter().all(|&c| c == '*')
+        }
+    })
+}
+
+fn convert_markers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let (open_len, open_tag, close_tag) = if chars[i] == '*'
+            && chars.get(i + 1) == Some(&'*')
+            && chars.get(i + 2) == Some(&'*')
+        {
+            (3, "<b><i>", "</i></b>")
+        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
+            (2, "<b>", "</b>")
+        } else if chars[i] == '*' && chars.get(i + 1).is_some_and(|c| *c != ' ' && *c != '*') {
+            (1, "<i>", "</i>")
+        } else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        if let Some(close) = find_marker_close(&chars, i + open_len, open_len) {
+            let inner: String = chars[i + open_len..close].iter().collect();
+            out.push_str(open_tag);
+            out.push_str(&convert_markers(&inner));
+            out.push_str(close_tag);
+            i = close + open_len;
+        } else {
+            out.push_str(&"*".repeat(open_len));
+            i += open_len;
+        }
+    }
+    out
+}
+
+fn render_inline_dm(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let (text, after_open) = rest.split_at(open);
+        let after_open = &after_open[1..];
+        out.push_str(&convert_markers(&escape_html(text)));
+        if let Some(close) = after_open.find('`') {
+            let (code, tail) = after_open.split_at(close);
+            out.push_str("<code>");
+            out.push_str(&escape_html(code));
+            out.push_str("</code>");
+            rest = &tail[1..];
+        } else {
+            out.push('`');
+            out.push_str(&convert_markers(&escape_html(after_open)));
+            return out;
+        }
+    }
+    out.push_str(&convert_markers(&escape_html(rest)));
+    out
+}
+
+/// Safely render LLM DM prose into Telegram HTML: escapes `&`/`<`/`>`, drops
+/// `***`/`---` rules, converts `**bold**`, `*italic*`, and inline code.
+#[must_use]
+pub fn render_dm_html(input: &str) -> String {
+    input
+        .split('\n')
+        .map(|line| {
+            if matches!(line.trim(), "***" | "---") {
+                String::new()
+            } else {
+                render_inline_dm(line)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn format_resolution(res: &WindowResolution) -> String {
     let heading = if res.is_campaign_finished {
         "<b>Партия завершена (финал)</b>"
     } else {
         "<b>Итог окна</b>"
     };
-    let mut out = format!("{heading}\n{}\n", escape_html(&res.narration));
+    let mut out = format!("{heading}\n{}\n", render_dm_html(&res.narration));
     if !res.roll_summaries.is_empty() {
         out.push_str("\n<b>Броски</b>\n");
         for line in &res.roll_summaries {
@@ -900,7 +984,7 @@ pub async fn handle_command(
                 bot,
                 target
             );
-            send_text_html(&bot, target, &escape_html(&catchup), None).await?;
+            send_text_html(&bot, target, &render_dm_html(&catchup), None).await?;
         }
         Command::Status => {
             if let Some(window) =
@@ -1485,5 +1569,25 @@ mod tests {
             }
         }
         assert_eq!(chunk_message("", 5), Vec::<String>::new());
+    }
+
+    #[test]
+    fn render_dm_html_converts_markdown_and_escapes_html() {
+        assert_eq!(
+            render_dm_html("<script>alert(1)</script>"),
+            "&lt;script&gt;alert(1)&lt;/script&gt;"
+        );
+        assert_eq!(
+            render_dm_html("***\n**Эпилог**\n*Так завершается история.*"),
+            "\n<b>Эпилог</b>\n<i>Так завершается история.</i>"
+        );
+        assert_eq!(
+            render_dm_html("* пункт списка и `1d20+3` с **кодом**"),
+            "* пункт списка и <code>1d20+3</code> с <b>кодом</b>"
+        );
+        assert_eq!(
+            render_dm_html("незакрытый **жирный и *курсив"),
+            "незакрытый **жирный и *курсив"
+        );
     }
 }

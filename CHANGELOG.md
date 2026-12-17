@@ -4,6 +4,18 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-18
+
+### Для пользователей
+
+- Исправлено форматирование ответов мастера в Telegram: жирный текст, курсив и код отображаются аккуратно без сырых звездочек и разделителей.
+- Мастер активнее обновляет HP, состояния и предметы героев при опасных сценах и находках.
+
+### Fixed
+
+- Safe Markdown-to-Telegram-HTML renderer (`render_dm_html`) for DM narration and catch-ups, eliminating literal `**bold**`, `*italic*`, and `***` artifacts.
+- Normalized OTLP HTTP traces endpoint (`normalize_otlp_traces_endpoint` appending `/v1/traces`) with explicit exporter error logging for Tempo trace delivery.
+
 ## [0.4.0] - 2026-12-18
 
 ### Для пользователей

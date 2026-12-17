@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn parses_changelog_and_formats_recent_releases() {
         let html = format_recent_changelog(2);
-        assert!(html.contains("<b>v0.4.0</b>"));
+        assert!(html.contains("<b>v0.4.1</b>"));
         assert_eq!(html.matches("<b>v").count(), 2);
         assert!(!html.contains('📜'));
         assert!(!html.contains('✨'));

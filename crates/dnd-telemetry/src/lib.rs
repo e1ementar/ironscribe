@@ -60,6 +60,26 @@ impl Drop for TelemetryGuard {
     }
 }
 
+/// Normalize an OTLP HTTP traces endpoint: trim, strip trailing `/`, and
+/// append `/v1/traces` unless already present. Preserves optional `?query`.
+#[must_use]
+pub fn normalize_otlp_traces_endpoint(endpoint: &str) -> String {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (base, query) = match trimmed.split_once('?') {
+        Some((base, query)) => (base, format!("?{query}")),
+        None => (trimmed, String::new()),
+    };
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/v1/traces") {
+        format!("{base}{query}")
+    } else {
+        format!("{base}/v1/traces{query}")
+    }
+}
+
 /// Initialize tracing (JSON or pretty), optional OpenTelemetry OTLP exporter, and optional GlitchTip/Sentry.
 #[must_use]
 pub fn init_telemetry(cfg: &TelemetryConfig) -> TelemetryGuard {
@@ -81,11 +101,18 @@ pub fn init_telemetry(cfg: &TelemetryConfig) -> TelemetryGuard {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|endpoint| {
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
+            let endpoint = normalize_otlp_traces_endpoint(endpoint);
+            let exporter = match opentelemetry_otlp::SpanExporter::builder()
                 .with_http()
-                .with_endpoint(endpoint)
+                .with_endpoint(endpoint.as_str())
                 .build()
-                .ok()?;
+            {
+                Ok(exporter) => exporter,
+                Err(err) => {
+                    eprintln!("dnd-telemetry: OTLP exporter build failed for `{endpoint}`: {err}");
+                    return None;
+                }
+            };
             let resource = Resource::builder()
                 .with_service_name(cfg.service_name.clone())
                 .with_attribute(KeyValue::new(
@@ -816,5 +843,22 @@ mod tests {
         );
         assert_eq!(bucket_model_name("anthropic/claude-sonnet-4"), "claude");
         assert_eq!(bucket_model_name("custom/my-local-model"), "other");
+    }
+
+    #[test]
+    fn normalize_otlp_traces_endpoint_appends_traces_path() {
+        assert_eq!(
+            normalize_otlp_traces_endpoint("http://172.28.8.1:4318"),
+            "http://172.28.8.1:4318/v1/traces"
+        );
+        assert_eq!(
+            normalize_otlp_traces_endpoint("http://172.28.8.1:4318/v1/traces/"),
+            "http://172.28.8.1:4318/v1/traces"
+        );
+        assert_eq!(
+            normalize_otlp_traces_endpoint("http://172.28.8.1:4318?compression=gzip"),
+            "http://172.28.8.1:4318/v1/traces?compression=gzip"
+        );
+        assert_eq!(normalize_otlp_traces_endpoint(""), "");
     }
 }

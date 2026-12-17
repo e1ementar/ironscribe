@@ -1141,14 +1141,16 @@ impl TurnCoordinator {
         );
         if is_finale {
             out.push_str(
-                "Это ФИНАЛЬНАЯ сцена ваншота! Примени нужные change_hp/set_condition/record_epistemic_entry, \
+                "Это ФИНАЛЬНАЯ сцена ваншота! Примени нужные change_hp/set_condition/grant_item/record_epistemic_entry \
+                 (если был бой, ловушка, награда или травма, обязательно отрази это инструментами), \
                  разреши кульминацию и напиши яркий эпилог с судьбой пропавших учеников и героев. \
                  НЕ задавай в конце вопрос «Что делаете?».\n",
             );
         } else {
             out.push_str(
                 "Разреши исход через инструменты (change_hp, grant_item, set_condition, advance_scene, \
-                 record_epistemic_entry), затем закончи короткой сценой с вопросом «Что делаете?».\n",
+                 record_epistemic_entry — при бое, уроне, ловушках или находках обязательно вызывай change_hp/set_condition/grant_item), \
+                 затем закончи короткой сценой с вопросом «Что делаете?».\n",
             );
         }
         out
