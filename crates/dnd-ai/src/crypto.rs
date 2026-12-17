@@ -3,7 +3,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
 };
-use rand::RngCore;
+use rand::Rng;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -49,12 +49,12 @@ impl KeyCipher {
     pub fn encrypt(&self, plaintext: &SecretString, aad: &[u8]) -> Result<String, CryptoError> {
         let mut nonce_bytes = [0u8; 24];
         rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce = XNonce::from(nonce_bytes);
 
         let ciphertext = self
             .cipher
             .encrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: plaintext.expose_secret().as_bytes(),
                     aad,
@@ -84,11 +84,11 @@ impl KeyCipher {
             return Err(CryptoError::DecryptFailed);
         }
         let (nonce_bytes, ciphertext) = payload.split_at(24);
-        let nonce = XNonce::from_slice(nonce_bytes);
+        let nonce = XNonce::try_from(nonce_bytes).map_err(|_| CryptoError::DecryptFailed)?;
         let plaintext = self
             .cipher
             .decrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: ciphertext,
                     aad,

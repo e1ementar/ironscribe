@@ -321,7 +321,7 @@ impl ActionWindow {
         {
             return Some(captain_choice.clone());
         }
-        let idx = rand::Rng::random_range(&mut rand::rng(), 0..tied.len());
+        let idx = rand::RngExt::random_range(&mut rand::rng(), 0..tied.len());
         Some(tied[idx].to_string())
     }
 }
