@@ -1,0 +1,51 @@
+repo:
+  name: websanya/ironscribe
+  default_branch: main
+
+since: last-tag
+
+version:
+  manifest: Cargo.toml
+  field: workspace.package.version
+
+positioning: >-
+  Open-source Rust AI Dungeon Master bot for Telegram group chats and Forum Topics:
+  deterministic 5e dice engine, async turn windows, 2D PNG battlemaps, Privacy Mode ON,
+  no admin rights required, dual SQLite and PostgreSQL 19 storage.
+
+surfaces:
+  changelog:
+    file: CHANGELOG.md
+    tech_heading: "### Added"
+    users_heading: "### Для пользователей"
+    format: flat-bullets-code-links
+  readme:
+    en: README.md
+    ru: README.ru.md
+  landing:
+    generator: scripts/build-site.py
+    dir: site/
+    index_en: site/index.html
+    index_ru: site/ru/index.html
+  llms:
+    txt: site/llms.txt
+  sitemap:
+    file: site/sitemap.xml
+  mirrors:
+    en: site/index.md
+    ru: site/ru/index.md
+
+parity:
+  languages: [en, ru]
+  require_both: true
+
+checks:
+  html_validator: vnu
+  site_sync_cmd: "python3 scripts/build-site.py --check"
+  project_specific:
+    - name: release-changelog-parser
+      cmd: "cargo test -p dnd-telegram --offline releases"
+
+review:
+  model: opus-5.5
+  max_rounds: 2

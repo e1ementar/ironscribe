@@ -5,3 +5,4 @@ pub mod bot;
 pub mod cleanup;
 pub mod raw_api;
 pub mod releases;
+pub mod target;

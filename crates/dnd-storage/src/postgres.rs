@@ -40,6 +40,7 @@ impl PostgresStorage {
 struct CampaignRow {
     id: String,
     telegram_chat_id: i64,
+    telegram_thread_id: Option<i32>,
     name: String,
     settings_json: Json<CampaignSettings>,
     owner_id: i64,
@@ -55,6 +56,7 @@ impl CampaignRow {
         Ok(Campaign {
             id: CampaignId(self.id),
             telegram_chat_id: self.telegram_chat_id,
+            telegram_thread_id: self.telegram_thread_id,
             name: self.name,
             settings: self.settings_json.0,
             owner: UserId(self.owner_id),
@@ -181,19 +183,21 @@ impl Storage for PostgresStorage {
             let result = sqlx::query(
                 "UPDATE campaigns
                     SET telegram_chat_id = $2,
-                        name = $3,
-                        settings_json = $4,
-                        owner_id = $5,
-                        members_json = $6,
-                        turn = $7,
-                        version = $8,
-                        initiative_json = $9,
-                        active_character = $10,
+                        telegram_thread_id = COALESCE($3, telegram_thread_id),
+                        name = $4,
+                        settings_json = $5,
+                        owner_id = $6,
+                        members_json = $7,
+                        turn = $8,
+                        version = $9,
+                        initiative_json = $10,
+                        active_character = $11,
                         updated_at = now()
-                  WHERE id = $1 AND version = $11",
+                  WHERE id = $1 AND version = $12",
             )
             .bind(&id)
             .bind(campaign.telegram_chat_id)
+            .bind(campaign.telegram_thread_id)
             .bind(&campaign.name)
             .bind(settings)
             .bind(campaign.owner.0)
@@ -216,13 +220,14 @@ impl Storage for PostgresStorage {
         } else {
             let result = sqlx::query(
                 "INSERT INTO campaigns
-                    (id, telegram_chat_id, name, settings_json, owner_id, members_json,
+                    (id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
                      turn, version, initiative_json, active_character)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(&id)
             .bind(campaign.telegram_chat_id)
+            .bind(campaign.telegram_thread_id)
             .bind(&campaign.name)
             .bind(settings)
             .bind(campaign.owner.0)
@@ -252,7 +257,7 @@ impl Storage for PostgresStorage {
 
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>> {
         let row = sqlx::query_as::<_, CampaignRow>(
-            "SELECT id, telegram_chat_id, name, settings_json, owner_id, members_json,
+            "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
                     turn, version, initiative_json, active_character
                FROM campaigns
               WHERE id = $1",
@@ -265,7 +270,7 @@ impl Storage for PostgresStorage {
 
     async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>> {
         let row = sqlx::query_as::<_, CampaignRow>(
-            "SELECT id, telegram_chat_id, name, settings_json, owner_id, members_json,
+            "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
                     turn, version, initiative_json, active_character
                FROM campaigns
               WHERE telegram_chat_id = $1",
@@ -878,20 +883,57 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
-    async fn list_chats_needing_changelog(&self, current_version: &str) -> Result<Vec<i64>> {
-        let rows = sqlx::query_scalar::<_, i64>(
-            "SELECT chat_id
-               FROM bot_chats
-              WHERE status = 'active'
-                AND chat_type IN ('group', 'supergroup')
-                AND changelog_enabled = TRUE
-                AND (last_announced_version IS NULL OR last_announced_version != $1)
-              ORDER BY last_activity_ms DESC",
+    async fn set_campaign_thread_id(&self, id: &CampaignId, thread_id: Option<i32>) -> Result<()> {
+        sqlx::query("UPDATE campaigns SET telegram_thread_id = $1 WHERE id = $2")
+            .bind(thread_id)
+            .bind(&id.0)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_chat_changelog_thread(&self, chat_id: i64, thread_id: Option<i32>) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET changelog_thread_id = $1 WHERE chat_id = $2")
+            .bind(thread_id)
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_chats_needing_changelog(
+        &self,
+        current_version: &str,
+    ) -> Result<Vec<(i64, Option<i32>)>> {
+        let rows: Vec<(i64, Option<i32>)> = sqlx::query_as(
+            "SELECT b.chat_id,
+                    COALESCE(
+                        b.changelog_thread_id,
+                        (SELECT c.telegram_thread_id
+                           FROM campaigns c
+                          WHERE c.telegram_chat_id = b.chat_id
+                          ORDER BY c.updated_at DESC
+                          LIMIT 1)
+                    )
+               FROM bot_chats b
+              WHERE b.status = 'active'
+                AND b.chat_type IN ('group', 'supergroup')
+                AND b.changelog_enabled = TRUE
+                AND (b.last_announced_version IS NULL OR b.last_announced_version != $1)
+              ORDER BY b.last_activity_ms DESC",
         )
         .bind(current_version)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn mark_chat_left(&self, chat_id: i64) -> Result<()> {
+        sqlx::query("UPDATE bot_chats SET status = 'left' WHERE chat_id = $1")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()> {
@@ -931,6 +973,7 @@ mod tests {
         let campaign = Campaign {
             id: cid.clone(),
             telegram_chat_id: chat_id,
+            telegram_thread_id: None,
             name: "PG Тестовая кампания".into(),
             settings: CampaignSettings {
                 ruleset: RulesetKind::Srd2024,

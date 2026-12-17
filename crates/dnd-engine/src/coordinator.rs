@@ -160,6 +160,7 @@ impl TurnCoordinator {
         let campaign = Campaign {
             id: CampaignId(Uuid::new_v4().to_string()),
             telegram_chat_id: chat_id,
+            telegram_thread_id: None,
             name: self.scenario.title.clone(),
             settings: CampaignSettings {
                 ruleset: RulesetKind::Srd2024,

@@ -11,6 +11,7 @@ use crate::cleanup::{
     parse_cleanup_arg,
 };
 use crate::releases::{CURRENT_VERSION, announce_current_release, format_recent_changelog};
+use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain, send_text_html};
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
@@ -29,8 +30,7 @@ use serde_json::{Value, json};
 use teloxide::dispatching::Dispatcher;
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatId, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId,
-    ParseMode,
+    ChatId, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
 };
 use teloxide::utils::command::BotCommands;
 use tokio::sync::Mutex;
@@ -53,8 +53,10 @@ const WELCOME: &str = concat!(
 
 const GROUP_JOIN_WELCOME: &str = concat!(
     "<b>Привет! Я Ironscribe, ведущий для вашей партии в D&amp;D прямо в этом чате.</b>\n\n",
-    "Я не читаю вашу обычную переписку и не мешаю обсуждать планы. ",
+    "Я не читаю вашу обычную переписку и не мешаю обсуждать планы (включен Privacy Mode). ",
     "Включаюсь только по командам и когда вы отвечаете реплаем прямо на мое сообщение.\n\n",
+    "<b>Права администратора не нужны:</b> бот сам умеет убирать свои служебные сообщения (/cleanup). ",
+    "В группах с топиками просто запустите /new_oneshot в нужном топике (или перенесите игру командой /topic).\n\n",
     "<b>С чего начать:</b>\n",
     "1. Введите /new_oneshot, чтобы запустить стартовое приключение.\n",
     "2. Каждый участник выбирает героя кнопкой под сценой (или командой /join).\n",
@@ -90,6 +92,7 @@ const RULES_GUIDE: &str = concat!(
     "/extend (продлить время хода еще на 6 часов)\n",
     "/export (скачать историю партии файлом)\n",
     "/cleanup (настроить автоуборку служебных сообщений бота)\n",
+    "/topic (привязать игру к текущему топику форума)\n",
     "/changelog (последние обновления бота)",
 );
 
@@ -141,6 +144,8 @@ mod commands {
         ChangelogPost,
         #[command(description = "статус анонсов обновлений")]
         ChangelogStatus,
+        #[command(description = "привязать партию к текущему топику")]
+        Topic,
     }
 }
 
@@ -264,6 +269,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Changelog => CommandLabel::Changelog,
         Command::ChangelogPost => CommandLabel::ChangelogPost,
         Command::ChangelogStatus => CommandLabel::ChangelogStatus,
+        Command::Topic => CommandLabel::Topic,
     }
 }
 
@@ -283,20 +289,22 @@ fn friendly_error_message(err: &str) -> &'static str {
     }
 }
 
-async fn report_error<E: std::fmt::Display>(bot: &Bot, chat: ChatId, err: E) -> ResponseResult<()> {
+async fn report_error<E: std::fmt::Display>(
+    bot: &Bot,
+    target: ChatTarget,
+    err: E,
+) -> ResponseResult<()> {
     let raw = err.to_string();
     tracing::warn!("bot error: {raw}");
-    bot.send_message(chat, friendly_error_message(&raw))
-        .parse_mode(ParseMode::Html)
-        .await?;
+    let _ = send_text_html(bot, target, friendly_error_message(&raw), None).await;
     Ok(())
 }
 
 macro_rules! try_or_report {
-    ($res:expr, $bot:expr, $chat:expr) => {
+    ($res:expr, $bot:expr, $target:expr) => {
         match $res {
             Ok(value) => value,
-            Err(err) => return report_error(&$bot, $chat, err).await,
+            Err(err) => return report_error(&$bot, $target, err).await,
         }
     };
 }
@@ -521,11 +529,9 @@ fn format_summary(summary: &EpisodeSummary) -> String {
     out
 }
 
-async fn send_html_chunked(bot: &Bot, chat: ChatId, html: &str) -> ResponseResult<()> {
+async fn send_html_chunked(bot: &Bot, target: ChatTarget, html: &str) -> ResponseResult<()> {
     for chunk in chunk_message(html, TELEGRAM_MAX_CHARS) {
-        bot.send_message(chat, chunk)
-            .parse_mode(ParseMode::Html)
-            .await?;
+        send_text_html(bot, target, &chunk, None).await?;
     }
     Ok(())
 }
@@ -563,12 +569,12 @@ async fn build_join_keyboard(
 
 async fn send_resolution_with_buttons(
     bot: &Bot,
-    chat: ChatId,
+    target: ChatTarget,
     ctx: &BotContext,
     res: &WindowResolution,
     now: u64,
 ) -> ResponseResult<()> {
-    send_html_chunked(bot, chat, &format_resolution(res)).await?;
+    send_html_chunked(bot, target, &format_resolution(res)).await?;
     if let Some(next) = &res.next_window
         && let Some(vote) = &next.vote
     {
@@ -596,12 +602,12 @@ async fn send_resolution_with_buttons(
             }
         }
         if !rows.is_empty() {
-            bot.send_message(
-                chat,
-                format!("<b>Голосование:</b> {}", escape_html(&vote.prompt)),
+            send_text_html(
+                bot,
+                target,
+                &format!("<b>Голосование:</b> {}", escape_html(&vote.prompt)),
+                Some(InlineKeyboardMarkup::new(rows)),
             )
-            .parse_mode(ParseMode::Html)
-            .reply_markup(InlineKeyboardMarkup::new(rows))
             .await?;
         }
     }
@@ -618,7 +624,8 @@ pub async fn handle_command(
     let Some(from) = msg.from.as_ref() else {
         return Ok(());
     };
-    let chat = msg.chat.id;
+    let target = ChatTarget::from_message(&msg);
+    let chat = target.chat_id;
     let chat_id = chat.0;
     let user = to_domain_user(from.id.0);
     let storage = ctx.coordinator.storage.clone();
@@ -644,30 +651,21 @@ pub async fn handle_command(
 
     match cmd {
         Command::Start => {
-            bot.send_message(chat, WELCOME)
-                .parse_mode(ParseMode::Html)
-                .reply_markup(welcome_keyboard())
-                .await?;
+            send_text_html(&bot, target, WELCOME, Some(welcome_keyboard())).await?;
             return Ok(());
         }
         Command::Help | Command::Rules => {
-            let sent = bot
-                .send_message(chat, RULES_GUIDE)
-                .parse_mode(ParseMode::Html)
-                .await?;
+            let sent = send_text_html(&bot, target, RULES_GUIDE, None).await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
         Command::Changelog => {
-            let sent = bot
-                .send_message(chat, format_recent_changelog(3))
-                .parse_mode(ParseMode::Html)
-                .await?;
+            let sent = send_text_html(&bot, target, &format_recent_changelog(3), None).await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
         Command::ChangelogStatus => {
-            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, target);
             let state = if settings.changelog_enabled {
                 "включены"
             } else {
@@ -680,86 +678,89 @@ pub async fn handle_command(
             let text = format!(
                 "<b>Анонсы обновлений Ironscribe</b>\nСтатус в этом чате: <b>{state}</b>\nПоследняя объявленная версия: {last}\nТекущая версия бота: v{CURRENT_VERSION}\n\nПереключить: /changelog_post"
             );
-            let sent = bot
-                .send_message(chat, text)
-                .parse_mode(ParseMode::Html)
-                .await?;
+            let sent = send_text_html(&bot, target, &text, None).await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
         Command::ChangelogPost => {
             if !is_chat_admin(&bot, &msg.chat, from.id).await {
-                let sent = bot
-                    .send_message(
-                        chat,
-                        "Менять настройку анонсов может только администратор чата.",
-                    )
-                    .await?;
+                let sent = send_plain(
+                    &bot,
+                    target,
+                    "Менять настройку анонсов может только администратор чата.",
+                )
+                .await?;
                 schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             }
-            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+            let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, target);
             let next = !settings.changelog_enabled;
             try_or_report!(
                 storage.set_chat_changelog_enabled(chat_id, next).await,
                 bot,
-                chat
+                target
             );
+            if next {
+                let _ = storage
+                    .set_chat_changelog_thread(chat_id, target.thread_id_i32())
+                    .await;
+            }
             let reply = if next {
                 "Анонсы обновлений Ironscribe в этом чате включены."
             } else {
                 "Анонсы обновлений Ironscribe в этом чате выключены."
             };
-            let sent = bot.send_message(chat, reply).await?;
+            let sent = send_plain(&bot, target, reply).await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
         Command::Cleanup(arg) => {
             let trimmed = arg.trim();
             if trimmed.is_empty() {
-                let settings = try_or_report!(storage.get_chat_settings(chat_id).await, bot, chat);
+                let settings =
+                    try_or_report!(storage.get_chat_settings(chat_id).await, bot, target);
                 let text = format!(
                     "<b>Автоуборка служебных сообщений:</b> {}\n\nСцены мастера, итоги ходов, карты и сообщения игроков бот никогда не удаляет. Убираются только справка, ошибки и технические подтверждения.\n\nНастроить: <code>/cleanup 300</code> (от 10 до 3600 с) или <code>/cleanup off</code>.",
                     format_cleanup_duration(settings.auto_cleanup_secs),
                 );
-                let sent = bot
-                    .send_message(chat, text)
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+                let sent = send_text_html(&bot, target, &text, None).await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             }
             if !is_chat_admin(&bot, &msg.chat, from.id).await {
-                let sent = bot
-                    .send_message(chat, "Менять автоуборку может только администратор чата.")
-                    .await?;
+                let sent = send_plain(
+                    &bot,
+                    target,
+                    "Менять автоуборку может только администратор чата.",
+                )
+                .await?;
                 schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             }
             let Some(secs) = parse_cleanup_arg(trimmed) else {
-                let sent = bot
-                    .send_message(
-                        chat,
-                        "Укажи число от 10 до 3600 секунд (например, /cleanup 300) или /cleanup off.",
-                    )
-                    .await?;
+                let sent = send_plain(
+                    &bot,
+                    target,
+                    "Укажи число от 10 до 3600 секунд (например, /cleanup 300) или /cleanup off.",
+                )
+                .await?;
                 schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             };
             try_or_report!(
                 storage.set_chat_cleanup_secs(chat_id, secs).await,
                 bot,
-                chat
+                target
             );
-            let sent = bot
-                .send_message(
-                    chat,
-                    format!(
-                        "Автоуборка служебных сообщений: {}.",
-                        format_cleanup_duration(secs)
-                    ),
-                )
-                .await?;
+            let sent = send_plain(
+                &bot,
+                target,
+                &format!(
+                    "Автоуборка служебных сообщений: {}.",
+                    format_cleanup_duration(secs)
+                ),
+            )
+            .await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
@@ -770,8 +771,11 @@ pub async fn handle_command(
                     .start_oneshot(chat_id, user, WindowPreset::Standard12h, now)
                     .await,
                 bot,
-                chat
+                target
             );
+            let _ = storage
+                .set_campaign_thread_id(&campaign.id, target.thread_id_i32())
+                .await;
             let mut text = format!(
                 "<b>Ваншот «{}» запущен.</b>\n\n",
                 escape_html(&campaign.name),
@@ -792,12 +796,9 @@ pub async fn handle_command(
             let keyboard = try_or_report!(
                 build_join_keyboard(&ctx, &campaign.id, now).await,
                 bot,
-                chat
+                target
             );
-            bot.send_message(chat, text)
-                .parse_mode(ParseMode::Html)
-                .reply_markup(keyboard)
-                .await?;
+            send_text_html(&bot, target, &text, Some(keyboard)).await?;
             return Ok(());
         }
         Command::Join
@@ -807,24 +808,25 @@ pub async fn handle_command(
         | Command::Summary
         | Command::Map
         | Command::Extend
-        | Command::Export => {}
+        | Command::Export
+        | Command::Topic => {}
     }
 
-    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat_id).await, bot, chat)
+    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat_id).await, bot, target)
     else {
-        let sent = bot
-            .send_message(
-                chat,
-                "Кампания в этом чате не найдена. Запусти /new_oneshot.",
-            )
-            .await?;
+        let sent = send_plain(
+            &bot,
+            target,
+            "Кампания в этом чате не найдена. Запусти /new_oneshot.",
+        )
+        .await?;
         schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
         return Ok(());
     };
 
     match cmd {
         Command::Join => {
-            let existing = try_or_report!(storage.list_characters(&campaign.id).await, bot, chat);
+            let existing = try_or_report!(storage.list_characters(&campaign.id).await, bot, target);
             let archetype = match existing.len() % 4 {
                 0 => PregenArchetype::Fighter,
                 1 => PregenArchetype::Rogue,
@@ -836,29 +838,33 @@ pub async fn handle_command(
                     .join_with_pregen(&campaign.id, user, archetype)
                     .await,
                 bot,
-                chat
+                target
             );
-            bot.send_message(
-                chat,
-                format!(
+            send_text_html(
+                &bot,
+                target,
+                &format!(
                     "Готово: ты в партии за героя <b>{}</b> (HP {}, AC {}).",
                     escape_html(&sheet.name),
                     sheet.hp_max,
                     sheet.ac
                 ),
+                None,
             )
-            .parse_mode(ParseMode::Html)
             .await?;
         }
         Command::Pause => {
             try_or_report!(
                 ctx.coordinator.pause_player(&campaign.id, user).await,
                 bot,
-                chat
+                target
             );
-            let sent = bot
-                .send_message(chat, "Ты на паузе. Вернуться с догонялкой: /resume.")
-                .await?;
+            let sent = send_plain(
+                &bot,
+                target,
+                "Ты на паузе. Вернуться с догонялкой: /resume.",
+            )
+            .await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
         }
         Command::Resume => {
@@ -867,57 +873,46 @@ pub async fn handle_command(
                     .resume_player_catchup(&campaign.id, user)
                     .await,
                 bot,
-                chat
+                target
             );
-            bot.send_message(chat, escape_html(&catchup))
-                .parse_mode(ParseMode::Html)
-                .await?;
+            send_text_html(&bot, target, &escape_html(&catchup), None).await?;
         }
         Command::Status => {
             if let Some(window) =
-                try_or_report!(storage.get_open_window(&campaign.id).await, bot, chat)
+                try_or_report!(storage.get_open_window(&campaign.id).await, bot, target)
             {
                 let names = load_player_names(&ctx, &campaign.id).await;
-                let sent = bot
-                    .send_message(chat, format_scoreboard(&window, &names))
-                    .parse_mode(ParseMode::Html)
-                    .await?;
+                let sent =
+                    send_text_html(&bot, target, &format_scoreboard(&window, &names), None).await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             } else {
-                let sent = bot.send_message(chat, "Открытого окна нет.").await?;
+                let sent = send_plain(&bot, target, "Открытого окна нет.").await?;
                 schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
         Command::Summary => {
-            match try_or_report!(
+            if let Some(summary) = try_or_report!(
                 storage.get_latest_episode_summary(&campaign.id).await,
                 bot,
-                chat
+                target
             ) {
-                Some(summary) => {
-                    bot.send_message(chat, format_summary(&summary))
-                        .parse_mode(ParseMode::Html)
-                        .await?;
-                }
-                None => {
-                    bot.send_message(chat, "Сводок пока нет.").await?;
-                }
+                send_text_html(&bot, target, &format_summary(&summary), None).await?;
+            } else {
+                let sent = send_plain(&bot, target, "Сводок пока нет.").await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
         Command::Map => {
             ctx.metrics.record_map_render();
             let map = dnd_map::GridMap::starter_tavern_map();
-            let png = try_or_report!(dnd_map::render_png(&map), bot, chat);
+            let png = try_or_report!(dnd_map::render_png(&map), bot, target);
             let caption = format!(
                 "<b>Карта: {}</b> ({}x{}, 1 клетка = 5 фт)",
                 escape_html(&map.title),
                 map.width,
                 map.height
             );
-            bot.send_photo(chat, InputFile::memory(png).file_name("ironscribe-map.png"))
-                .caption(caption)
-                .parse_mode(ParseMode::Html)
-                .await?;
+            send_photo_html(&bot, target, png, "ironscribe-map.png", &caption).await?;
         }
         Command::Extend => {
             let now = now_ms();
@@ -926,23 +921,21 @@ pub async fn handle_command(
                     .extend_window_deadline(&campaign.id, user, 6 * 3_600_000, now)
                     .await,
                 bot,
-                chat
+                target
             );
             let names = load_player_names(&ctx, &campaign.id).await;
             let text = format!(
                 "Дедлайн продлен на 6 часов.\n\n{}",
                 format_scoreboard(&window, &names)
             );
-            bot.send_message(chat, text)
-                .parse_mode(ParseMode::Html)
-                .await?;
+            send_text_html(&bot, target, &text, None).await?;
         }
         Command::Export => {
-            let chars = try_or_report!(storage.list_characters(&campaign.id).await, bot, chat);
+            let chars = try_or_report!(storage.list_characters(&campaign.id).await, bot, target);
             let summary = try_or_report!(
                 storage.get_latest_episode_summary(&campaign.id).await,
                 bot,
-                chat
+                target
             );
             let mut md = format!(
                 "# {}\n\n- Ход: {}\n\n## Герои\n",
@@ -961,12 +954,40 @@ pub async fn handle_command(
                     let _ = writeln!(md, "- [{:?}] {}", entry.status, entry.text);
                 }
             }
-            bot.send_document(
-                chat,
-                InputFile::memory(md.into_bytes()).file_name("ironscribe-export.md"),
+            send_document_plain(
+                &bot,
+                target,
+                md.into_bytes(),
+                "ironscribe-export.md",
+                "Экспорт кампании в Markdown.",
             )
-            .caption("Экспорт кампании в Markdown.")
             .await?;
+        }
+        Command::Topic => {
+            if campaign.owner != user && !is_chat_admin(&bot, &msg.chat, from.id).await {
+                let sent = send_plain(
+                    &bot,
+                    target,
+                    "Переносить партию в другой топик может владелец партии или администратор чата.",
+                )
+                .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            }
+            try_or_report!(
+                storage
+                    .set_campaign_thread_id(&campaign.id, target.thread_id_i32())
+                    .await,
+                bot,
+                target
+            );
+            let reply_text = if target.thread_id.is_some() {
+                "Готово: партия привязана к этому топику. Автоматические сводки и дедлайны будут приходить сюда."
+            } else {
+                "Готово: привязка к отдельному топику снята (ответы пойдут в основной чат / General)."
+            };
+            let sent = send_plain(&bot, target, reply_text).await?;
+            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
         }
         Command::Start
         | Command::Help
@@ -992,14 +1013,19 @@ pub async fn handle_reply_action(
     let Some(reply) = msg.reply_to_message() else {
         return Ok(());
     };
-    if !reply.from.as_ref().is_some_and(|f| f.is_bot) {
+    let is_topic_root_reply = msg.is_topic_message && Some(reply.id) == msg.thread_id.map(|t| t.0);
+    if !reply.from.as_ref().is_some_and(|f| f.is_bot)
+        || reply.forum_topic_created().is_some()
+        || is_topic_root_reply
+    {
         return Ok(());
     }
     let Some(text) = msg.text() else {
         return Ok(());
     };
 
-    let chat = msg.chat.id;
+    let target = ChatTarget::from_message(&msg);
+    let chat = target.chat_id;
     let user = to_domain_user(from.id.0);
     let now = now_ms();
     let storage = &ctx.coordinator.storage;
@@ -1010,7 +1036,7 @@ pub async fn handle_reply_action(
         .upsert_bot_chat(chat.0, chat_type_str, chat_title, "active", now)
         .await;
 
-    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat.0).await, bot, chat)
+    let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat.0).await, bot, target)
     else {
         return Ok(());
     };
@@ -1028,11 +1054,11 @@ pub async fn handle_reply_action(
     {
         Ok(res) => res,
         Err(EngineError::NoOpenWindow) => {
-            bot.send_message(chat, "Сейчас нет открытого окна действия.")
-                .await?;
+            let sent = send_plain(&bot, target, "Сейчас нет открытого окна действия.").await?;
+            schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
-        Err(err) => return report_error(&bot, chat, err).await,
+        Err(err) => return report_error(&bot, target, err).await,
     };
 
     let token = short_token();
@@ -1048,7 +1074,7 @@ pub async fn handle_reply_action(
             })
             .await,
         bot,
-        chat
+        target
     );
 
     let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
@@ -1085,11 +1111,7 @@ pub async fn handle_reply_action(
     {
         return Ok(());
     }
-    let sent = bot
-        .send_message(chat, card_html)
-        .parse_mode(ParseMode::Html)
-        .reply_markup(keyboard)
-        .await?;
+    let sent = send_text_html(&bot, target, &card_html, Some(keyboard)).await?;
     let mut map = ctx.stakes_messages.lock().await;
     if map.len() >= 1024 {
         map.clear();
@@ -1109,6 +1131,11 @@ pub async fn handle_callback(
         return Ok(());
     };
 
+    let callback_target = q
+        .message
+        .as_ref()
+        .and_then(|m| m.regular_message())
+        .map(ChatTarget::from_message);
     let callback_msg_id = q
         .message
         .as_ref()
@@ -1116,11 +1143,10 @@ pub async fn handle_callback(
     if token == INFO_RULES_CALLBACK {
         bot.answer_callback_query(q.id).await?;
         if let Some(msg) = q.message {
-            let sent = bot
-                .send_message(msg.chat().id, RULES_GUIDE)
-                .parse_mode(ParseMode::Html)
-                .await?;
-            schedule_service_cleanup(&bot, &ctx, msg.chat().id, sent.id).await;
+            let target =
+                callback_target.unwrap_or_else(|| ChatTarget::from_db(msg.chat().id.0, None));
+            let sent = send_text_html(&bot, target, RULES_GUIDE, None).await?;
+            schedule_service_cleanup(&bot, &ctx, target.chat_id, sent.id).await;
         }
         return Ok(());
     }
@@ -1154,7 +1180,10 @@ pub async fn handle_callback(
     let Some(campaign) = storage.get_campaign(&cb.campaign_id).await.ok().flatten() else {
         return Ok(());
     };
-    let chat = ChatId(campaign.telegram_chat_id);
+    let target = callback_target.unwrap_or_else(|| {
+        ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id)
+    });
+    let chat = target.chat_id;
     if let Some(msg_id) = callback_msg_id {
         ctx.cleanup.cancel(chat, msg_id, &ctx.metrics).await;
     }
@@ -1168,9 +1197,12 @@ pub async fn handle_callback(
                 if let Some(msg_id) = callback_msg_id {
                     clear_inline_buttons(&bot, chat, msg_id).await;
                 }
-                let sent = bot
-                    .send_message(chat, "Эта карточка ставок относится к прошлому окну.")
-                    .await?;
+                let sent = send_plain(
+                    &bot,
+                    target,
+                    "Эта карточка ставок относится к прошлому окну.",
+                )
+                .await?;
                 schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                 return Ok(());
             }
@@ -1179,7 +1211,7 @@ pub async fn handle_callback(
                     .confirm_and_roll_now(&cb.campaign_id, user, now)
                     .await,
                 bot,
-                chat
+                target
             );
             if let Some(msg_id) = callback_msg_id {
                 clear_inline_buttons(&bot, chat, msg_id).await;
@@ -1202,7 +1234,7 @@ pub async fn handle_callback(
                 }
                 None => "Действие зафиксировано, ждем остальных.".to_string(),
             };
-            send_html_chunked(&bot, chat, &text).await?;
+            send_html_chunked(&bot, target, &text).await?;
             if let Some(res) = resolution {
                 ctx.metrics.record_window_closed(WindowCloseLabel::Early);
                 log_biz_event(
@@ -1212,7 +1244,7 @@ pub async fn handle_callback(
                     Some(&campaign.id.0),
                     "resolved",
                 );
-                send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
+                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
             }
         }
         "join_rogue" | "join_cleric" | "join_wizard" => {
@@ -1226,20 +1258,17 @@ pub async fn handle_callback(
                     .join_with_pregen(&cb.campaign_id, user, archetype)
                     .await,
                 bot,
-                chat
+                target
             );
-            bot.send_message(chat, format!("Готово: ты в партии ({label})."))
-                .await?;
+            send_plain(&bot, target, &format!("Готово: ты в партии ({label}).")).await?;
         }
         "pause" => {
             try_or_report!(
                 ctx.coordinator.pause_player(&cb.campaign_id, user).await,
                 bot,
-                chat
+                target
             );
-            let sent = bot
-                .send_message(chat, "Ты на паузе. Вернуться: /resume.")
-                .await?;
+            let sent = send_plain(&bot, target, "Ты на паузе. Вернуться: /resume.").await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
         }
         "vote" => {
@@ -1252,15 +1281,15 @@ pub async fn handle_callback(
                     .cast_vote(&cb.campaign_id, user, option_id, now)
                     .await,
                 bot,
-                chat
+                target
             );
             if let Some(res) = resolution {
                 if let Some(msg_id) = callback_msg_id {
                     clear_inline_buttons(&bot, chat, msg_id).await;
                 }
-                send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
+                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
             } else {
-                let sent = bot.send_message(chat, "Голос учтен.").await?;
+                let sent = send_plain(&bot, target, "Голос учтен.").await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
@@ -1304,7 +1333,7 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
             );
             if let Err(err) = send_resolution_with_buttons(
                 &bot,
-                ChatId(campaign.telegram_chat_id),
+                ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id),
                 &ctx,
                 res,
                 now,
@@ -1349,10 +1378,20 @@ pub async fn handle_my_chat_member(
             None,
             chat_type_str,
         );
-        bot.send_message(update.chat.id, GROUP_JOIN_WELCOME)
-            .parse_mode(ParseMode::Html)
-            .reply_markup(welcome_keyboard())
-            .await?;
+        if let Err(err) = send_text_html(
+            &bot,
+            ChatTarget::from_db(update.chat.id.0, None),
+            GROUP_JOIN_WELCOME,
+            Some(welcome_keyboard()),
+        )
+        .await
+        {
+            tracing::debug!(
+                chat_id = update.chat.id.0,
+                error = %err,
+                "could not post group-join welcome (e.g. locked General topic)"
+            );
+        }
     } else if was_present && !is_present {
         ctx.metrics
             .record_membership(MembershipEventLabel::Removed, chat_type_lbl);

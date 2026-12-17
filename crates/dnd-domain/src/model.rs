@@ -98,6 +98,8 @@ pub struct CampaignSettings {
 pub struct Campaign {
     pub id: CampaignId,
     pub telegram_chat_id: i64,
+    #[serde(default)]
+    pub telegram_thread_id: Option<i32>,
     pub name: String,
     pub settings: CampaignSettings,
     pub owner: UserId,

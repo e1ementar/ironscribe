@@ -198,7 +198,13 @@ pub trait Storage: Send + Sync {
     async fn get_chat_settings(&self, chat_id: i64) -> Result<ChatSettings>;
     async fn set_chat_cleanup_secs(&self, chat_id: i64, secs: u64) -> Result<()>;
     async fn set_chat_changelog_enabled(&self, chat_id: i64, enabled: bool) -> Result<()>;
-    async fn list_chats_needing_changelog(&self, current_version: &str) -> Result<Vec<i64>>;
+    async fn set_campaign_thread_id(&self, id: &CampaignId, thread_id: Option<i32>) -> Result<()>;
+    async fn set_chat_changelog_thread(&self, chat_id: i64, thread_id: Option<i32>) -> Result<()>;
+    async fn list_chats_needing_changelog(
+        &self,
+        current_version: &str,
+    ) -> Result<Vec<(i64, Option<i32>)>>;
+    async fn mark_chat_left(&self, chat_id: i64) -> Result<()>;
     async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()>;
 }
 

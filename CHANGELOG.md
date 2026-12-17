@@ -4,6 +4,20 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-18
+
+### Для пользователей
+
+- Поддержка топиков в группах-форумах (Forum Topics): бот отвечает, присылает карты, итоги ходов и анонсы обновлений строго в выбранный топик, не засоряя General.
+- Новая команда `/topic` переносит партию в текущий топик форума.
+- В приветственном сообщении теперь прямо указано, что права администратора боту не нужны, а Privacy Mode включен (бот не читает обычную переписку).
+
+### Added
+
+- Telegram Forum Topics (`ChatTarget`, `message_thread_id` guarded by `is_topic_message`, automatic General fallback on `TOPIC_CLOSED` / `message thread not found`, `/topic` command, and `forum_topic_created` false-reply filter).
+- Migration `0005_topics_and_backfill.sql` (SQLite and PostgreSQL 19) adding `campaigns.telegram_thread_id`, `bot_chats.changelog_thread_id`, and idempotent backfill of `bot_chats` from existing `campaigns`.
+- `.release-surfaces.yml` configuration for automated post-release documentation and SEO/GEO surface checks.
+
 ## [0.3.0] - 2026-12-18
 
 ### Для пользователей

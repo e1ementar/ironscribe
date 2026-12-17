@@ -3,10 +3,15 @@ use std::time::Duration;
 use dnd_storage::Storage;
 use dnd_telemetry::{Metrics, log_biz_event};
 use teloxide::prelude::*;
-use teloxide::types::ParseMode;
 use tracing::{info, warn};
 
 use crate::bot::escape_html;
+use crate::target::{ChatTarget, send_text_html};
+
+fn is_chat_gone(err: &teloxide::RequestError) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("forbidden") || text.contains("chat not found") || text.contains("kicked")
+}
 
 const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 const CHANGELOG_LINK: &str = "<a href=\"https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md\">Полный список изменений</a>";
@@ -197,12 +202,9 @@ pub async fn announce_current_release(
         "announcing release changelog to subscribed chats"
     );
 
-    for chat_id in chats {
-        match bot
-            .send_message(ChatId(chat_id), &text)
-            .parse_mode(ParseMode::Html)
-            .await
-        {
+    for (chat_id, thread_id) in chats {
+        let target = ChatTarget::from_db(chat_id, thread_id);
+        match send_text_html(&bot, target, &text, None).await {
             Ok(_) => {
                 if let Err(err) = storage
                     .mark_chat_changelog_announced(chat_id, CURRENT_VERSION)
@@ -215,6 +217,9 @@ pub async fn announce_current_release(
                 }
             }
             Err(err) => {
+                if is_chat_gone(&err) {
+                    let _ = storage.mark_chat_left(chat_id).await;
+                }
                 warn!(
                     chat_id,
                     version = CURRENT_VERSION,
