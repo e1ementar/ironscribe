@@ -161,6 +161,10 @@ impl TurnCoordinator {
                 EngineError::InvalidSceneTransition("scenario has no start scene".into())
             })?;
 
+        // Remember the previous campaign (if any) before inserting the new one
+        // so we only close its stale open window AFTER the new campaign persists.
+        let previous_campaign = self.storage.get_campaign_by_chat(chat_id).await?;
+
         let campaign = Campaign {
             id: CampaignId(Uuid::new_v4().to_string()),
             telegram_chat_id: chat_id,
@@ -181,6 +185,15 @@ impl TurnCoordinator {
             active_character: None,
         };
         let campaign = self.storage.upsert_campaign(&campaign).await?;
+
+        // Close any stale open window on the previous campaign AFTER the new
+        // campaign is persisted, so a failed insert never breaks the old game.
+        if let Some(previous) = previous_campaign
+            && let Some(mut stale_window) = self.storage.get_open_window(&previous.id).await?
+        {
+            stale_window.status = WindowStatus::Closed;
+            let _ = self.storage.upsert_window(&stale_window).await;
+        }
 
         let hero_id = CharacterId(Uuid::new_v4().to_string());
         let sheet = build_pregen(

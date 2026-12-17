@@ -289,7 +289,9 @@ impl Storage for SqliteStorage {
             "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
                     turn, version, initiative_json, active_character
                FROM campaigns
-              WHERE telegram_chat_id = ?1",
+              WHERE telegram_chat_id = ?1
+              ORDER BY created_at DESC, rowid DESC
+              LIMIT 1",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
@@ -1072,6 +1074,49 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_campaigns_per_chat_newest_wins_history_preserved() {
+        let storage = memory_storage().await;
+        let chat_id = -5005_i64;
+
+        let first = campaign_fixture("camp-chat-1", chat_id);
+        storage.upsert_campaign(&first).await.unwrap();
+
+        let hero = character_fixture(&first.id, "char-old-hero", 42);
+        storage.upsert_character(&hero).await.unwrap();
+        storage
+            .append_event(
+                &GameEvent::SceneChanged {
+                    campaign_id: first.id.clone(),
+                    scene: "Пещера".to_owned(),
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+
+        let second = Campaign {
+            id: CampaignId("camp-chat-2".to_owned()),
+            name: "Второй ваншот".to_owned(),
+            ..campaign_fixture("camp-chat-2", chat_id)
+        };
+        storage.upsert_campaign(&second).await.unwrap();
+
+        let latest = storage
+            .get_campaign_by_chat(chat_id)
+            .await
+            .unwrap()
+            .expect("campaign for chat");
+        assert_eq!(latest.id, second.id);
+        assert!(storage.get_campaign(&first.id).await.unwrap().is_some());
+
+        assert_eq!(storage.list_characters(&first.id).await.unwrap().len(), 1);
+        assert_eq!(
+            storage.list_events(&first.id, 0, 10).await.unwrap().len(),
+            1
         );
     }
 

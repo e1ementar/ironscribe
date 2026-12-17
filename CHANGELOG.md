@@ -4,6 +4,17 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-18
+
+### Для пользователей
+
+- В одном и том же чате или топике теперь можно запускать новые партии через `/new_oneshot` после завершения предыдущего ваншота.
+
+### Fixed
+
+- Migration `0006_multiple_campaigns_per_chat` (SQLite + PostgreSQL): removed `UNIQUE` constraint on `campaigns.telegram_chat_id`, added ordered `get_campaign_by_chat` lookup, and closed stale open windows when starting a new oneshot in the same chat.
+- Enabled `reqwest-blocking-client` on `opentelemetry-otlp` so OTLP/HTTP `BatchSpanProcessor` exports traces to Tempo cleanly (verified by local HTTP export test).
+
 ## [0.4.1] - 2026-12-18
 
 ### Для пользователей

@@ -861,4 +861,42 @@ mod tests {
         );
         assert_eq!(normalize_otlp_traces_endpoint(""), "");
     }
+
+    #[test]
+    fn otlp_http_span_exporter_delivers_traces_over_http() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use opentelemetry::trace::{Tracer, TracerProvider as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local OTLP mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept OTLP request");
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            req
+        });
+
+        let endpoint = normalize_otlp_traces_endpoint(&format!("http://{addr}"));
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_endpoint(endpoint)
+            .build()
+            .expect("build OTLP HTTP exporter with reqwest-blocking-client");
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .build();
+        let tracer = provider.tracer("ironscribe-test");
+        tracer.in_span("test_otlp_span", |_| {});
+        provider.force_flush().expect("force_flush OTLP spans");
+        let _ = provider.shutdown();
+
+        let received = server.join().expect("join OTLP mock server");
+        assert!(
+            received.starts_with("POST /v1/traces HTTP/"),
+            "unexpected OTLP request: {received}"
+        );
+    }
 }

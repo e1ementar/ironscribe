@@ -273,7 +273,9 @@ impl Storage for PostgresStorage {
             "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
                     turn, version, initiative_json, active_character
                FROM campaigns
-              WHERE telegram_chat_id = $1",
+              WHERE telegram_chat_id = $1
+              ORDER BY created_at DESC, id DESC
+              LIMIT 1",
         )
         .bind(chat_id)
         .fetch_optional(&self.pool)
