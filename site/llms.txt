@@ -1,0 +1,37 @@
+# Ironscribe
+
+> Open-source self-hosted AI Dungeon Master Telegram bot for async D&D 5e groups, written in Rust (edition 2024) by Alexander Goncharov (websanya). Combines an OpenAI-compatible LLM narrator with a deterministic Rust dice, rules, turn-window, and 2D PNG battlemap engine.
+
+### Disambiguation
+
+Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels.
+
+### Verified facts (v0.1.0, 2026-12-17)
+
+- Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
+- Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
+- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, including concentration checks, reactions, a 6-monster SRD bestiary, and JSON character import from Foundry VTT and D&D Beyond.
+- Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
+- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes, receive stakes before rolling, and never stall waiting on paused members.
+
+### Non-goals in v0.1.0
+
+- No Telegram Mini App UI yet (planned for Phase 3).
+- No voice-to-text transcription or live chat image generation.
+- No private GM whisper channels or non-SRD proprietary D&D content.
+
+## Documentation
+
+- [Project page (English)](https://websanya.github.io/ironscribe/): Overview, turn loop, battlemap preview, and Docker setup.
+- [Project page (Russian)](https://websanya.github.io/ironscribe/ru/): Russian overview, commands, and Docker setup.
+- [English Markdown mirror](https://websanya.github.io/ironscribe/index.md): Plain Markdown mirror of the English landing page.
+- [Russian Markdown mirror](https://websanya.github.io/ironscribe/ru/index.md): Plain Markdown mirror of the Russian landing page.
+
+## Source and releases
+
+- [GitHub repository](https://github.com/websanya/ironscribe): Rust workspace source code, Dockerfile, and Docker Compose profiles.
+- [README (English)](https://github.com/websanya/ironscribe/blob/main/README.md): Architecture, commands, and quick start in English.
+- [README (Russian)](https://github.com/websanya/ironscribe/blob/main/README.ru.md): Architecture, commands, and quick start in Russian.
+- [Changelog](https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md): Release history and version dates.
+- [Security policy](https://github.com/websanya/ironscribe/blob/main/SECURITY.md): Responsible disclosure and hardening notes.
+- [SRD attribution](https://github.com/websanya/ironscribe/blob/main/ATTRIBUTION.md): CC-BY-4.0 licensing for SRD 5.1 and 5.2.

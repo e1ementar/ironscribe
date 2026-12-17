@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="ru" data-asset-base="../">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="color-scheme" content="dark light">
+  <meta id="meta-theme-color" name="theme-color" content="#12100e">
+  <title>Ironscribe, открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust</title>
+  <meta name="description" content="Открытый ИИ-мастер для асинхронных партий D&amp;D 5e в группах Telegram на Rust. Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя.">
+  <link rel="canonical" href="https://websanya.github.io/ironscribe/ru/">
+  <link rel="alternate" hreflang="en" href="https://websanya.github.io/ironscribe/">
+  <link rel="alternate" hreflang="ru" href="https://websanya.github.io/ironscribe/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://websanya.github.io/ironscribe/">
+  <link rel="alternate" type="text/markdown" href="https://websanya.github.io/ironscribe/ru/index.md">
+  <link rel="me" href="https://websanya.ru/">
+  <link rel="me" href="https://github.com/websanya">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" type="image/png" sizes="48x48" href="../favicon-48x48.png">
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preload" as="image" href="../assets/hero.webp" fetchpriority="high">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ironscribe">
+  <meta property="og:title" content="Ironscribe, открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <meta property="og:description" content="Открытый ИИ-мастер для асинхронных партий D&amp;D 5e в группах Telegram на Rust. Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя.">
+  <meta property="og:url" content="https://websanya.github.io/ironscribe/ru/">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta property="og:image" content="https://websanya.github.io/ironscribe/og-image-ru.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Ironscribe открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Ironscribe, открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <meta name="twitter:description" content="Открытый ИИ-мастер для асинхронных партий D&amp;D 5e в группах Telegram на Rust. Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя.">
+  <meta name="twitter:image" content="https://websanya.github.io/ironscribe/og-image-ru.png">
+  <meta name="twitter:image:alt" content="Ironscribe открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <script src="../theme-init.js"></script>
+  <link rel="stylesheet" href="../styles.css">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Person",
+      "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117",
+      "url": "https://websanya.ru/",
+      "name": "Александр Гончаров",
+      "alternateName": [
+        "websanya",
+        "Alexander Goncharov",
+        "Вебсаня"
+      ],
+      "sameAs": [
+        "https://github.com/websanya",
+        "https://t.me/websanya",
+        "https://habr.com/ru/users/websanya/",
+        "https://contacts.usetech.ru/websanya/"
+      ]
+    },
+    {
+      "@type": [
+        "SoftwareApplication",
+        "SoftwareSourceCode"
+      ],
+      "@id": "https://websanya.github.io/ironscribe/ru/#software",
+      "name": "Ironscribe",
+      "description": "Открытый ИИ-мастер для асинхронных партий D&D 5e в группах Telegram на Rust. Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя.",
+      "url": "https://websanya.github.io/ironscribe/ru/",
+      "codeRepository": "https://github.com/websanya/ironscribe",
+      "programmingLanguage": "Rust",
+      "applicationCategory": "GameApplication",
+      "operatingSystem": "Linux, macOS, Docker",
+      "softwareVersion": "0.1.0",
+      "datePublished": "2026-12-17",
+      "dateModified": "2026-12-17",
+      "license": "https://opensource.org/license/mit",
+      "downloadUrl": "https://github.com/websanya/ironscribe/releases",
+      "installUrl": "https://websanya.github.io/ironscribe/ru/#install",
+      "softwareRequirements": "Docker or Rust 1.88+, Telegram Bot API token, OpenAI-compatible LLM API key",
+      "softwareHelp": "https://github.com/websanya/ironscribe/blob/main/README.ru.md",
+      "screenshot": [
+        "https://websanya.github.io/ironscribe/assets/hero.webp",
+        "https://websanya.github.io/ironscribe/assets/tavern-map.png"
+      ],
+      "featureList": [
+        "Детерминированные кубы на Rust",
+        "Ставки до броска",
+        "Окна хода без зависаний",
+        "2D-карты боя в PNG на Rust",
+        "Эпистемическая память партии",
+        "Импорт из Foundry и D&D Beyond"
+      ],
+      "author": {
+        "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://websanya.github.io/ironscribe/ru/#webpage",
+      "url": "https://websanya.github.io/ironscribe/ru/",
+      "name": "Ironscribe, открытый ИИ-мастер для D&D 5e в Telegram на Rust",
+      "description": "Открытый ИИ-мастер для асинхронных партий D&D 5e в группах Telegram на Rust. Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя.",
+      "inLanguage": "ru-RU",
+      "isPartOf": {
+        "@id": "https://websanya.github.io/#website"
+      },
+      "mainEntity": {
+        "@id": "https://websanya.github.io/ironscribe/ru/#software"
+      },
+      "primaryImageOfPage": {
+        "@type": "ImageObject",
+        "url": "https://websanya.github.io/ironscribe/og-image-ru.png"
+      },
+      "relatedLink": [
+        "https://websanya.ru/",
+        "https://websanya.github.io/ironscribe/"
+      ],
+      "datePublished": "2026-12-17",
+      "dateModified": "2026-12-17"
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Перейти к содержимому</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="https://websanya.github.io/ironscribe/ru/">
+        <img src="../favicon.svg" alt="" width="28" height="28">
+        <span>Ironscribe</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Возможности</a>
+        <a href="#turn-loop">Ход игры</a>
+        <a href="#install">Запуск</a>
+        <a href="#faq">Вопросы</a>
+        <a href="https://github.com/websanya/ironscribe">GitHub</a>
+      </nav>
+      <div class="header-controls">
+        <div class="lang-switch" aria-label="Language">
+          <a href="../" hreflang="en" lang="en">EN</a>
+          <a href="./" hreflang="ru" lang="ru" aria-current="page">RU</a>
+        </div>
+        <button id="theme-toggle" class="theme-btn" type="button" aria-pressed="false">Тема</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">v0.1.0 · Rust 2024 · MIT / Apache-2.0</span>
+          <h1>Честные кубы и спокойный ритм D&amp;D в чате Telegram</h1>
+          <p class="lead">Ironscribe четко разделяет роли. Языковая модель описывает сцены, а детерминированный движок на Rust считает броски CSPRNG, сроки окон хода, листы персонажей и рендерит 2D-карты боя в PNG.</p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#install">Запустить в Docker</a>
+            <a class="btn btn-secondary" href="https://github.com/websanya/ironscribe">Исходный код на GitHub</a>
+          </div>
+          <div class="meta-strip">
+          <span class="meta-pill">Rust + SQLite / Postgres 19</span>
+          <span class="meta-pill">SRD 2014 и 2024</span>
+          <span class="meta-pill">Group Privacy ВКЛ</span>
+          </div>
+        </div>
+        <figure class="hero-media">
+          <img src="../assets/hero.webp" alt="Кожаный гримуар в железном переплете, пергаментная карта, железные кубики d20 и перо на дубовом столе" width="1280" height="720" fetchpriority="high">
+        </figure>
+      </div>
+    </section>
+
+    <section id="features" class="band">
+      <div class="container">
+        <h2>Спроектирован для живых групп, а не хрупких демо</h2>
+        <p class="section-intro">Обычные ролевые боты либо отвечают на каждую реплику во флуде, либо бесконечно ждут одного занятого игрока. Здесь асинхронный ритм и проверяемая математика заложены в архитектуру.</p>
+        <div class="cards-grid">
+        <article class="card">
+          <h3>Детерминированные кубы на Rust</h3>
+          <p>Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Модель не может подкрутить результат.</p>
+        </article>
+        <article class="card">
+          <h3>Ставки до броска</h3>
+          <p>Ответьте реплаем на сцену, и бот покажет понятое намерение, проверку, DC и потолок цены провала до нажатия кнопки.</p>
+        </article>
+        <article class="card">
+          <h3>Окна хода без зависаний</h3>
+          <p>Пресеты 2ч, 12ч и 24ч, досрочное закрытие по готовности, голосования без учета молчунов и безопасная команда /pause.</p>
+        </article>
+        <article class="card">
+          <h3>2D-карты боя в PNG на Rust</h3>
+          <p>Крейт dnd-map считает дистанции 5e, линию видимости, укрытия и шаблоны AoE, а /map отправляет четкий PNG прямо в чат.</p>
+        </article>
+        <article class="card">
+          <h3>Эпистемическая память партии</h3>
+          <p>Сводки эпизодов разделяют факты, предположения и открытые вопросы и индексируются в SQLite FTS5 или Postgres 19 GIN.</p>
+        </article>
+        <article class="card">
+          <h3>Импорт из Foundry и D&amp;D Beyond</h3>
+          <p>Авто-импорт листов из формата Ironscribe, Foundry VTT dnd5e и D&amp;D Beyond JSON с лимитом 256 KiB и изоляцией тенанта.</p>
+        </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="turn-loop" class="band">
+      <div class="container">
+        <h2>Как проходит один асинхронный ход</h2>
+        <p class="section-intro">Режим Group Privacy в Telegram остается включенным. Вы спокойно обсуждаете план в чате, а действие фиксируете прямым реплаем на сообщение мастера.</p>
+        <div class="split-showcase">
+          <div class="chat-mock">
+        <div class="chat-bubble">
+          <div class="chat-sender">Ironscribe · Открытие сцены</div>
+          <div>Сцена: Таверна «Сломанное весло», вход. Ливень накрывает портовый квартал, у камина шепчутся о пропавших учениках гильдии. Что делаете?</div>
+        </div>
+        <div class="chat-bubble">
+          <div class="chat-sender">Реплай игрока -&gt; Карточка ставок (обновляется на месте при правке)</div>
+          <div>Проверка: Ловкость (Воровские инструменты), формула 1d20+3, DC 14. Цена провала: отмычка ломается со скрежетом и привлекает стражу.</div>
+        </div>
+        <div class="chat-bubble">
+          <div class="chat-sender">Ironscribe · Бросок в Rust и итог</div>
+          <div>Бросок: 1d20 [15] + 3 = 18. Защелка тихо поддается, и вы замечаете слугу с татуировкой ворона о семи перьях. Сводка эпизода #1 сохранена (/summary).</div>
+        </div>
+          </div>
+          <figure class="map-frame">
+            <img src="../assets/tavern-map.png" alt="Стартовая тактическая карта таверны 12x10 в PNG от dnd-map со стенами, дверью, столами, водой и токенами героев и гоблинов" width="508" height="428" loading="lazy">
+            <figcaption>Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="scope" class="band">
+      <div class="container">
+        <h2>Что уже работает в v0.1 и что отложено</h2>
+        <p class="section-intro">Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Область</th>
+                <th scope="col">Реализация</th>
+                <th scope="col">Проверка и границы</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th scope="row">Хранилище</th>
+            <td>SQLite (WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)</td>
+            <td>Проверено в CI на каждом коммите</td>
+          </tr>
+          <tr>
+            <th scope="row">Правила 5e</th>
+            <td>SRD 2014, SRD 2024, Rules-Lite, концентрация, реакции, бестиарий из 6 монстров</td>
+            <td>Только CC-BY-4.0 SRD</td>
+          </tr>
+          <tr>
+            <th scope="row">Провайдеры LLM</th>
+            <td>Любой OpenAI-совместимый API (OpenRouter, Google AI Studio, Ollama)</td>
+            <td>Поддержка Gemini thought_signature</td>
+          </tr>
+          <tr>
+            <th scope="row">Безопасность</th>
+            <td>Шифрование BYOK XChaCha20-Poly1305, защита от SSRF, forbid(unsafe_code)</td>
+            <td>Cargo Deny, Trivy, Hadolint</td>
+          </tr>
+          <tr>
+            <th scope="row">Нет в v0.1</th>
+            <td>Telegram Mini App, распознавание голоса, личные шепоты мастера</td>
+            <td>Отложено на Phase 3</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="band">
+      <div class="container">
+        <h2>Свой экземпляр за две минуты</h2>
+        <p class="section-intro">Внешние рантаймы не нужны. Поднимите контейнер через Docker Compose с SQLite или PostgreSQL 19 либо соберите один бинарник на Rust.</p>
+        <div class="tablist" role="tablist" aria-label="Install methods">
+          <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">Docker (SQLite)</button>
+          <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Docker (Postgres 19)</button>
+          <button id="tab-source" role="tab" type="button" aria-selected="false" aria-controls="panel-source" tabindex="-1">Из исходников</button>
+        </div>
+        <div id="panel-sqlite" role="tabpanel" aria-labelledby="tab-sqlite" class="code-card">
+          <button class="copy-btn" type="button" data-copy-target="code-sqlite" data-copied-label="Скопировано">Копировать</button>
+          <pre><code id="code-sqlite">git clone https://github.com/websanya/ironscribe.git
+cd ironscribe
+cp .env.example .env
+# Заполните TELEGRAM_BOT_TOKEN, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL_DM
+docker compose --profile sqlite up -d</code></pre>
+        </div>
+        <div id="panel-postgres" role="tabpanel" aria-labelledby="tab-postgres" class="code-card" hidden>
+          <button class="copy-btn" type="button" data-copy-target="code-postgres" data-copied-label="Скопировано">Копировать</button>
+          <pre><code id="code-postgres">git clone https://github.com/websanya/ironscribe.git
+cd ironscribe
+cp .env.example .env
+# Заполните POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN и LLM_*
+docker compose --profile postgres up -d</code></pre>
+        </div>
+        <div id="panel-source" role="tabpanel" aria-labelledby="tab-source" class="code-card" hidden>
+          <button class="copy-btn" type="button" data-copy-target="code-source" data-copied-label="Скопировано">Копировать</button>
+          <pre><code id="code-source">cargo build --release --locked -p dnd-app
+set -a &amp;&amp; source .env &amp;&amp; set +a
+./target/release/ironscribe</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="band">
+      <div class="container">
+        <h2>Частые вопросы</h2>
+        <div class="faq-list">
+        <details>
+          <summary>Читает ли бот все сообщения в нашей группе Telegram?</summary>
+          <p>Нет. Оставьте Group Privacy включенным в BotFather. Бот получает только команды, нажатия кнопок и прямые реплаи на свои сообщения.</p>
+        </details>
+        <details>
+          <summary>Может ли ИИ подкрутить кубы или сломать HP персонажа?</summary>
+          <p>Нет. Парсер и бросок кубов работают в Rust, а изменения HP и инвентаря проходят через валидируемые инструменты движка.</p>
+        </details>
+        <details>
+          <summary>Какие LLM-провайдеры подходят?</summary>
+          <p>Любой OpenAI-совместимый Chat Completions API с поддержкой tool calling (OpenRouter, Google AI Studio, OpenAI, а также локальные Ollama и vLLM с флагом LLM_ALLOW_PRIVATE_URLS=true).</p>
+        </details>
+        <details>
+          <summary>Что будет, если участник пропал на пару дней?</summary>
+          <p>Окно закроется по таймеру без штрафов и гибели персонажа. Когда участник вернется, команда /resume выдаст короткую догонялку.</p>
+        </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Ironscribe v0.1.0, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.</div>
+      <div class="footer-links">
+        <a href="https://github.com/websanya/ironscribe">GitHub</a>
+        <a href="https://github.com/websanya/ironscribe/blob/main/README.ru.md">README (RU)</a>
+        <a href="https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md">История версий</a>
+        <a href="https://websanya.github.io/ironscribe/llms.txt">llms.txt</a>
+        <a href="https://websanya.github.io/ironscribe/ru/index.md">Markdown-версия</a>
+        <a href="https://websanya.ru/">websanya.ru</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../app.js" defer></script>
+</body>
+</html>

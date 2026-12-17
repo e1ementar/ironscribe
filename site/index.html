@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en" data-asset-base="">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
+  <meta name="color-scheme" content="dark light">
+  <meta id="meta-theme-color" name="theme-color" content="#12100e">
+  <title>Ironscribe, open-source Rust AI Dungeon Master for Telegram</title>
+  <meta name="description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for async Telegram groups. Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps.">
+  <link rel="canonical" href="https://websanya.github.io/ironscribe/">
+  <link rel="alternate" hreflang="en" href="https://websanya.github.io/ironscribe/">
+  <link rel="alternate" hreflang="ru" href="https://websanya.github.io/ironscribe/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://websanya.github.io/ironscribe/">
+  <link rel="alternate" type="text/markdown" href="https://websanya.github.io/ironscribe/index.md">
+  <link rel="me" href="https://websanya.ru/">
+  <link rel="me" href="https://github.com/websanya">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" type="image/png" sizes="48x48" href="favicon-48x48.png">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <link rel="preload" as="image" href="assets/hero.webp" fetchpriority="high">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ironscribe">
+  <meta property="og:title" content="Ironscribe, open-source Rust AI Dungeon Master for Telegram">
+  <meta property="og:description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for async Telegram groups. Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps.">
+  <meta property="og:url" content="https://websanya.github.io/ironscribe/">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:image" content="https://websanya.github.io/ironscribe/og-image.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Ironscribe, open-source Rust AI Dungeon Master for Telegram">
+  <meta name="twitter:description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for async Telegram groups. Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps.">
+  <meta name="twitter:image" content="https://websanya.github.io/ironscribe/og-image.png">
+  <meta name="twitter:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
+  <script src="theme-init.js"></script>
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Person",
+      "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117",
+      "url": "https://websanya.ru/",
+      "name": "Alexander Goncharov",
+      "alternateName": [
+        "websanya",
+        "Александр Гончаров",
+        "Вебсаня"
+      ],
+      "sameAs": [
+        "https://github.com/websanya",
+        "https://t.me/websanya",
+        "https://habr.com/ru/users/websanya/",
+        "https://contacts.usetech.ru/websanya/"
+      ]
+    },
+    {
+      "@type": [
+        "SoftwareApplication",
+        "SoftwareSourceCode"
+      ],
+      "@id": "https://websanya.github.io/ironscribe/#software",
+      "name": "Ironscribe",
+      "description": "Self-hosted D&D 5e AI Dungeon Master bot in Rust for async Telegram groups. Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps.",
+      "url": "https://websanya.github.io/ironscribe/",
+      "codeRepository": "https://github.com/websanya/ironscribe",
+      "programmingLanguage": "Rust",
+      "applicationCategory": "GameApplication",
+      "operatingSystem": "Linux, macOS, Docker",
+      "softwareVersion": "0.1.0",
+      "datePublished": "2026-12-17",
+      "dateModified": "2026-12-17",
+      "license": "https://opensource.org/license/mit",
+      "downloadUrl": "https://github.com/websanya/ironscribe/releases",
+      "installUrl": "https://websanya.github.io/ironscribe/#install",
+      "softwareRequirements": "Docker or Rust 1.88+, Telegram Bot API token, OpenAI-compatible LLM API key",
+      "softwareHelp": "https://github.com/websanya/ironscribe/blob/main/README.md",
+      "screenshot": [
+        "https://websanya.github.io/ironscribe/assets/hero.webp",
+        "https://websanya.github.io/ironscribe/assets/tavern-map.png"
+      ],
+      "featureList": [
+        "Deterministic Rust dice",
+        "Stakes before you roll",
+        "Windows that never stall",
+        "Pure-Rust PNG battlemaps",
+        "Epistemic campaign memory",
+        "Foundry and D&D Beyond import"
+      ],
+      "author": {
+        "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://websanya.github.io/ironscribe/#webpage",
+      "url": "https://websanya.github.io/ironscribe/",
+      "name": "Ironscribe, open-source Rust AI Dungeon Master for Telegram",
+      "description": "Self-hosted D&D 5e AI Dungeon Master bot in Rust for async Telegram groups. Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps.",
+      "inLanguage": "en-US",
+      "isPartOf": {
+        "@id": "https://websanya.github.io/#website"
+      },
+      "mainEntity": {
+        "@id": "https://websanya.github.io/ironscribe/#software"
+      },
+      "primaryImageOfPage": {
+        "@type": "ImageObject",
+        "url": "https://websanya.github.io/ironscribe/og-image.png"
+      },
+      "relatedLink": [
+        "https://websanya.ru/",
+        "https://websanya.github.io/ironscribe/ru/"
+      ],
+      "datePublished": "2026-12-17",
+      "dateModified": "2026-12-17"
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="https://websanya.github.io/ironscribe/">
+        <img src="favicon.svg" alt="" width="28" height="28">
+        <span>Ironscribe</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#turn-loop">Turn loop</a>
+        <a href="#install">Install</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/websanya/ironscribe">GitHub</a>
+      </nav>
+      <div class="header-controls">
+        <div class="lang-switch" aria-label="Language">
+          <a href="./" hreflang="en" lang="en" aria-current="page">EN</a>
+          <a href="ru/" hreflang="ru" lang="ru">RU</a>
+        </div>
+        <button id="theme-toggle" class="theme-btn" type="button" aria-pressed="false">Theme</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <span class="eyebrow">v0.1.0 · Rust 2024 · MIT / Apache-2.0</span>
+          <h1>Honest dice and calm turn windows for Telegram D&amp;D</h1>
+          <p class="lead">Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.</p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#install">Deploy with Docker</a>
+            <a class="btn btn-secondary" href="https://github.com/websanya/ironscribe">View source on GitHub</a>
+          </div>
+          <div class="meta-strip">
+          <span class="meta-pill">Rust + SQLite / Postgres 19</span>
+          <span class="meta-pill">SRD 2014 &amp; 2024</span>
+          <span class="meta-pill">Group Privacy ON</span>
+          </div>
+        </div>
+        <figure class="hero-media">
+          <img src="assets/hero.webp" alt="Iron-bound leather grimoire, parchment map, iron d20 dice, and brass quill on a dark oak table" width="1280" height="720" fetchpriority="high">
+        </figure>
+      </div>
+    </section>
+
+    <section id="features" class="band">
+      <div class="container">
+        <h2>Built for real group chats, not fragile chat demos</h2>
+        <p class="section-intro">Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.</p>
+        <div class="cards-grid">
+        <article class="card">
+          <h3>Deterministic Rust dice</h3>
+          <p>Formulas like 2d20kh1+5 roll through a local CSPRNG with strict anti-DoS caps. The LLM never invents numbers.</p>
+        </article>
+        <article class="card">
+          <h3>Stakes before you roll</h3>
+          <p>Reply to a scene and the bot shows understood intent, check, DC, and failure cost before you lock the roll.</p>
+        </article>
+        <article class="card">
+          <h3>Windows that never stall</h3>
+          <p>Pick 2h, 12h, or 24h windows. Silence never counts as a vote, and /pause lets anyone step away safely.</p>
+        </article>
+        <article class="card">
+          <h3>Pure-Rust PNG battlemaps</h3>
+          <p>The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.</p>
+        </article>
+        <article class="card">
+          <h3>Epistemic campaign memory</h3>
+          <p>Episode summaries separate observed facts, hypotheses, and open questions, backed by SQLite FTS5 or Postgres 19 GIN.</p>
+        </article>
+        <article class="card">
+          <h3>Foundry and D&amp;D Beyond import</h3>
+          <p>Import native sheets, Foundry VTT dnd5e actors, or D&amp;D Beyond JSON with 256 KiB caps and tenant isolation.</p>
+        </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="turn-loop" class="band">
+      <div class="container">
+        <h2>How one async turn plays out</h2>
+        <p class="section-intro">Telegram Group Privacy stays enabled. Players talk freely in the group without triggering the bot, then reply directly to the scene post when ready to commit an action.</p>
+        <div class="split-showcase">
+          <div class="chat-mock">
+        <div class="chat-bubble">
+          <div class="chat-sender">Ironscribe · Opening scene</div>
+          <div>Scene: The Broken Oar Tavern entrance. Rain hammers the harbor quarter while locals whisper about missing guild apprentices. What do you do?</div>
+        </div>
+        <div class="chat-bubble">
+          <div class="chat-sender">Player reply -&gt; Stakes card (edited in place if you edit your reply)</div>
+          <div>Check: Dexterity (Thieves&#x27; Tools), Formula: 1d20+3, DC 14. Failure cost: the pick snaps loudly and alerts the tavern watch.</div>
+        </div>
+        <div class="chat-bubble">
+          <div class="chat-sender">Ironscribe · Deterministic roll &amp; resolution</div>
+          <div>Roll: 1d20 [15] + 3 = 18. You slip the latch open silently and spot a servant with a seven-feathered raven tattoo. Episode #1 summary saved (/summary).</div>
+        </div>
+          </div>
+          <figure class="map-frame">
+            <img src="assets/tavern-map.png" alt="Starter tactical 12x10 tavern battlemap rendered in PNG by dnd-map with walls, door, tables, water, and hero/goblin tokens" width="508" height="428" loading="lazy">
+            <figcaption>Real output from dnd-map (tiny-skia 0.12, 3.8 KB PNG). Built-in 3x5 bitmap labels (A-L, 1-10) need zero external font files.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="scope" class="band">
+      <div class="container">
+        <h2>What ships in v0.1 and what stays out</h2>
+        <p class="section-intro">Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Area</th>
+                <th scope="col">Implementation</th>
+                <th scope="col">Verification and scope</th>
+              </tr>
+            </thead>
+            <tbody>
+          <tr>
+            <th scope="row">Storage backends</th>
+            <td>SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)</td>
+            <td>Tested in CI on every commit</td>
+          </tr>
+          <tr>
+            <th scope="row">Rules profiles</th>
+            <td>SRD 2014, SRD 2024, Rules-Lite, concentration, reactions, 6-monster bestiary</td>
+            <td>CC-BY-4.0 SRD only</td>
+          </tr>
+          <tr>
+            <th scope="row">LLM providers</th>
+            <td>Any OpenAI-compatible API (OpenRouter, Google AI Studio, Ollama)</td>
+            <td>Preserves Gemini thought_signature</td>
+          </tr>
+          <tr>
+            <th scope="row">Security controls</th>
+            <td>XChaCha20-Poly1305 BYOK encryption, SSRF host guard, forbid(unsafe_code)</td>
+            <td>Cargo Deny, Trivy, Hadolint</td>
+          </tr>
+          <tr>
+            <th scope="row">Not in v0.1</th>
+            <td>Telegram Mini App UI, voice-to-text, private GM whispers</td>
+            <td>Deferred to Phase 3</td>
+          </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="band">
+      <div class="container">
+        <h2>Run your own instance in two minutes</h2>
+        <p class="section-intro">No external runtime dependencies. Use Docker Compose with SQLite or PostgreSQL 19, or compile the single Rust binary.</p>
+        <div class="tablist" role="tablist" aria-label="Install methods">
+          <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">Docker (SQLite)</button>
+          <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Docker (Postgres 19)</button>
+          <button id="tab-source" role="tab" type="button" aria-selected="false" aria-controls="panel-source" tabindex="-1">From source</button>
+        </div>
+        <div id="panel-sqlite" role="tabpanel" aria-labelledby="tab-sqlite" class="code-card">
+          <button class="copy-btn" type="button" data-copy-target="code-sqlite" data-copied-label="Copied">Copy</button>
+          <pre><code id="code-sqlite">git clone https://github.com/websanya/ironscribe.git
+cd ironscribe
+cp .env.example .env
+# Set TELEGRAM_BOT_TOKEN, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL_DM
+docker compose --profile sqlite up -d</code></pre>
+        </div>
+        <div id="panel-postgres" role="tabpanel" aria-labelledby="tab-postgres" class="code-card" hidden>
+          <button class="copy-btn" type="button" data-copy-target="code-postgres" data-copied-label="Copied">Copy</button>
+          <pre><code id="code-postgres">git clone https://github.com/websanya/ironscribe.git
+cd ironscribe
+cp .env.example .env
+# Set POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN, and LLM_* variables
+docker compose --profile postgres up -d</code></pre>
+        </div>
+        <div id="panel-source" role="tabpanel" aria-labelledby="tab-source" class="code-card" hidden>
+          <button class="copy-btn" type="button" data-copy-target="code-source" data-copied-label="Copied">Copy</button>
+          <pre><code id="code-source">cargo build --release --locked -p dnd-app
+set -a &amp;&amp; source .env &amp;&amp; set +a
+./target/release/ironscribe</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="band">
+      <div class="container">
+        <h2>Questions</h2>
+        <div class="faq-list">
+        <details>
+          <summary>Does Ironscribe read every message in my Telegram group?</summary>
+          <p>No. Keep BotFather Group Privacy enabled. The bot only receives slash commands, button clicks, and direct replies to its own messages.</p>
+        </details>
+        <details>
+          <summary>Can the AI fudge dice rolls or ignore character HP?</summary>
+          <p>No. Dice expressions are parsed and rolled in Rust, and HP or item changes pass through clamped engine tools.</p>
+        </details>
+        <details>
+          <summary>Which LLM providers work out of the box?</summary>
+          <p>Any OpenAI-compatible Chat Completions API with tool calling, including OpenRouter, Google AI Studio, OpenAI, and local Ollama or vLLM (with LLM_ALLOW_PRIVATE_URLS=true).</p>
+        </details>
+        <details>
+          <summary>What happens if a friend disappears for two days?</summary>
+          <p>The turn window closes on its deadline without punishing the absent hero. When they return, /resume gives a short catch-up.</p>
+        </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Ironscribe v0.1.0 by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.</div>
+      <div class="footer-links">
+        <a href="https://github.com/websanya/ironscribe">GitHub</a>
+        <a href="https://github.com/websanya/ironscribe/blob/main/README.md">README (EN)</a>
+        <a href="https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://websanya.github.io/ironscribe/llms.txt">llms.txt</a>
+        <a href="https://websanya.github.io/ironscribe/index.md">Markdown mirror</a>
+        <a href="https://websanya.ru/">websanya.ru</a>
+      </div>
+    </div>
+  </footer>
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+name: Deploy VPS (Gated CD)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "GHCR image tag to deploy (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Production VPS
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Validate release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.image_tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          RAW="${INPUT_TAG:-${RELEASE_TAG#v}}"
+          if ! [[ "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid image tag: $RAW"
+            exit 1
+          fi
+          echo "value=$RAW" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy over SSH with health check and automatic rollback
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+        run: |
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+          ssh -i "$HOME/.ssh/id_deploy" -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "DEPLOY_DIR='${DEPLOY_DIR}' IMAGE_TAG='${IMAGE_TAG}' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$DEPLOY_DIR"
+          PREV_TAG="$(grep -E '^IRONSCRIBE_IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || true)"
+          if grep -qE '^IRONSCRIBE_IMAGE_TAG=' .env 2>/dev/null; then
+            sed -i "s/^IRONSCRIBE_IMAGE_TAG=.*/IRONSCRIBE_IMAGE_TAG=${IMAGE_TAG}/" .env
+          else
+            printf '\nIRONSCRIBE_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
+          fi
+          docker compose pull
+          if ! docker compose up -d --wait; then
+            echo "Deploy failed, rolling back to ${PREV_TAG:-previous}"
+            if [ -n "$PREV_TAG" ]; then
+              sed -i "s/^IRONSCRIBE_IMAGE_TAG=.*/IRONSCRIBE_IMAGE_TAG=${PREV_TAG}/" .env
+              docker compose pull && docker compose up -d --wait
+            fi
+            exit 1
+          fi
+          REMOTE

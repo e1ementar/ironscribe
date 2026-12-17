@@ -1,0 +1,22 @@
+{
+  "name": "Ironscribe",
+  "short_name": "Ironscribe",
+  "description": "Open-source AI Dungeon Master Telegram bot in Rust with deterministic 5e dice and turn windows.",
+  "start_url": "/ironscribe/",
+  "scope": "/ironscribe/",
+  "display": "standalone",
+  "background_color": "#12100e",
+  "theme_color": "#12100e",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
