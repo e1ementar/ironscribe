@@ -44,7 +44,7 @@ jobs:
           path: dist/${{ matrix.asset }}
 
   docker-publish:
-    name: Publish Multi-Arch GHCR Image
+    name: Publish GHCR Image (linux/amd64)
     runs-on: ubuntu-latest
     permissions:
       contents: read

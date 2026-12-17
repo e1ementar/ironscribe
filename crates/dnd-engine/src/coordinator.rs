@@ -1732,5 +1732,114 @@ mod tests {
         assert!(hero.conditions.contains(&Condition::Poisoned));
         assert!(res.state_changes.iter().any(|s| s.contains("(-3)")));
         assert!(res.state_changes.iter().any(|s| s.contains("Отравлен")));
+
+        // Starting a second oneshot in the SAME chat after finale must succeed
+        // while keeping the finished campaign's history intact.
+        let (second_campaign, second_window) = coordinator
+            .start_oneshot(-999, UserId(1), WindowPreset::Standard12h, 6_000)
+            .await
+            .unwrap();
+        assert_ne!(second_campaign.id, campaign.id);
+        assert_eq!(second_window.status, WindowStatus::Open);
+        assert_eq!(
+            storage.get_campaign_by_chat(-999).await.unwrap().unwrap().id,
+            second_campaign.id
+        );
+        assert!(storage.get_campaign(&campaign.id).await.unwrap().is_some());
+    }
+
+    /// Live-LLM end-to-end smoke test (no Telegram, no Docker, no prod users).
+    /// Run via: `./scripts/smoke-llm.sh`
+    #[tokio::test]
+    #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh"]
+    async fn live_llm_oneshot_smoke() {
+        let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
+        let base_url = std::env::var("LLM_BASE_URL")
+            .unwrap_or_else(|_| "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string());
+        let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
+
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+
+        let llm = Arc::new(
+            dnd_ai::openai::OpenAiCompatibleProvider::new(dnd_ai::openai::OpenAiConfig {
+                base_url,
+                api_key: api_key.into(),
+                allow_private_urls: true,
+                timeout_secs: 60,
+                proxy_url: std::env::var("HTTP_PROXY").ok().filter(|s| !s.is_empty()),
+            })
+            .expect("build live LLM provider"),
+        );
+        let scenario = starter_oneshot_ashen_dawn();
+        let coordinator = TurnCoordinator::new(storage.clone(), llm, model, scenario);
+
+        let (campaign, first_window) = coordinator
+            .start_oneshot(-777_001, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .expect("start_oneshot");
+        println!("=== LIVE SMOKE: started {} (scene: {}) ===", campaign.name, first_window.scene_id);
+
+        let actions = [
+            "Бросаюсь на слугу с татуировкой ворона, пытаясь выхватить медальон!",
+            "Пробираюсь к дозорному и пытаюсь незаметно стащить связку ключей.",
+            "Ныряю сквозь ядовитый дым к алтарю, выхватываю печать культа и опрокидываю жаровню!",
+            "Добиваю ритуал и спасаю учеников!",
+        ];
+        let mut step = 0_usize;
+        let mut now = 2_000_u64;
+
+        loop {
+            let Some(window) = storage.get_open_window(&campaign.id).await.unwrap() else {
+                break;
+            };
+            assert!(step < 8, "too many scenes without reaching finale");
+            let res = if window.kind == WindowKind::Vote {
+                let opt = window
+                    .vote
+                    .as_ref()
+                    .and_then(|v| v.options.first())
+                    .expect("vote options")
+                    .id
+                    .clone();
+                println!("\n--- VOTE ({}) -> picking {} ---", window.scene_id, opt);
+                coordinator
+                    .cast_vote(&campaign.id, UserId(1), &opt, now)
+                    .await
+                    .expect("cast_vote")
+                    .expect("vote resolution")
+            } else {
+                let text = actions[step.min(actions.len() - 1)].to_string();
+                println!("\n--- ACTION ({}) -> {} ---", window.scene_id, text);
+                coordinator
+                    .submit_action(
+                        &campaign.id,
+                        UserId(1),
+                        text,
+                        i64::try_from(step).unwrap_or(0) + 1,
+                        now,
+                    )
+                    .await
+                    .expect("submit_action");
+                now += 1_000;
+                coordinator
+                    .confirm_and_roll_now(&campaign.id, UserId(1), now)
+                    .await
+                    .expect("confirm_and_roll_now")
+                    .1
+                    .expect("action resolution")
+            };
+            println!("Narration: {}", res.narration);
+            println!("Rolls: {:?}", res.roll_summaries);
+            println!("State changes: {:?}", res.state_changes);
+            step += 1;
+            now += 1_000;
+            if res.is_campaign_finished {
+                println!("\n=== LIVE SMOKE FINISHED CLEANLY in {step} steps ===");
+                break;
+            }
+            // Pace requests to stay safely under Gemini Free Tier 15 RPM limit.
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        }
     }
 }
