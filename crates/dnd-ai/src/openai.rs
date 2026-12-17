@@ -15,6 +15,7 @@ pub struct OpenAiConfig {
     pub api_key: SecretString,
     pub allow_private_urls: bool,
     pub timeout_secs: u64,
+    pub proxy_url: Option<String>,
 }
 
 /// Validate a base URL against SSRF in hosted mode.
@@ -180,11 +181,18 @@ struct Usage {
 impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiConfig) -> Result<Self, LlmError> {
         let base = validate_base_url(&config.base_url, config.allow_private_urls)?;
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs.max(1)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(LlmError::Http)?;
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = config
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(LlmError::Http)?);
+        }
+        let client = builder.build().map_err(LlmError::Http)?;
         Ok(Self {
             config,
             base,

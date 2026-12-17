@@ -19,6 +19,7 @@ dnd-engine.workspace = true
 dnd-rules.workspace = true
 dnd-storage.workspace = true
 dnd-telegram.workspace = true
+reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 teloxide.workspace = true

@@ -57,6 +57,14 @@ struct Cli {
     #[arg(long, env = "LLM_ALLOW_PRIVATE_URLS", default_value_t = false)]
     llm_allow_private_urls: bool,
 
+    /// Optional HTTP/HTTPS proxy URL for Telegram and LLM requests
+    #[arg(long, env = "HTTPS_PROXY")]
+    https_proxy: Option<String>,
+
+    /// Optional dedicated proxy URL for Telegram API (overrides `HTTPS_PROXY` for Telegram)
+    #[arg(long, env = "TELEGRAM_PROXY")]
+    telegram_proxy: Option<String>,
+
     /// Run database migrations and exit
     #[arg(long, default_value_t = false)]
     migrate_only: bool,
@@ -93,11 +101,20 @@ async fn main() -> Result<()> {
         .validate()
         .map_err(|errs| anyhow::anyhow!("invalid starter scenario: {errs:?}"))?;
 
+    let effective_proxy = cli
+        .telegram_proxy
+        .as_deref()
+        .or(cli.https_proxy.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let llm = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig {
         base_url: cli.llm_base_url,
         api_key: SecretString::from(llm_api_key),
         allow_private_urls: cli.llm_allow_private_urls,
         timeout_secs: 120,
+        proxy_url: effective_proxy.clone(),
     })?);
 
     let coordinator = Arc::new(TurnCoordinator::new(
@@ -107,7 +124,15 @@ async fn main() -> Result<()> {
         scenario,
     ));
 
-    let bot = Bot::new(bot_token);
+    let bot = if let Some(proxy_url) = effective_proxy.as_deref() {
+        info!("Configuring outbound HTTP proxy for Telegram and LLM clients");
+        let client = teloxide::net::default_reqwest_settings()
+            .proxy(reqwest::Proxy::all(proxy_url)?)
+            .build()?;
+        Bot::with_client(bot_token, client)
+    } else {
+        Bot::new(bot_token)
+    };
     let ctx = Arc::new(BotContext::new(coordinator));
 
     info!("Starting Telegram long polling + deadline sweeper");

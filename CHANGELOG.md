@@ -4,6 +4,13 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-17
+
+### Added
+
+- Explicit outbound proxy support (`HTTPS_PROXY` and `TELEGRAM_PROXY`) for both Telegram Bot API and OpenAI-compatible LLM clients.
+- Group-join welcome message (`my_chat_member`), plain-Russian `/rules` and `/help` guides without technical jargon, and automatic command menu registration.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
