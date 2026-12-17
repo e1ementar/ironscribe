@@ -58,9 +58,26 @@ pub struct BotContext {
     pub coordinator: Arc<TurnCoordinator>,
 }
 
+fn friendly_error_message(err: &str) -> &'static str {
+    if err.contains("llm:") || err.contains("provider") {
+        "ИИ-мастер временно не смог ответить. Попробуй еще раз чуть позже."
+    } else if err.contains("not a member") {
+        "Ты еще не в партии. Нажми кнопку героя или введи /join."
+    } else if err.contains("window is not open") || err.contains("no open") {
+        "Это окно уже закрыто или обновлено. Проверь /status."
+    } else if err.contains("paused") {
+        "Твой персонаж сейчас на паузе. Вернуться: /resume."
+    } else if err.contains("already locked") {
+        "Бросок по этому действию уже зафиксирован."
+    } else {
+        "Не удалось выполнить действие. Проверь /status и попробуй еще раз."
+    }
+}
+
 async fn report_error<E: std::fmt::Display>(bot: &Bot, chat: ChatId, err: E) -> ResponseResult<()> {
-    tracing::warn!("bot error: {err}");
-    bot.send_message(chat, format!("Ошибка: {}", escape_html(&err.to_string())))
+    let raw = err.to_string();
+    tracing::warn!("bot error: {raw}");
+    bot.send_message(chat, friendly_error_message(&raw))
         .parse_mode(ParseMode::Html)
         .await?;
     Ok(())
@@ -105,26 +122,30 @@ pub fn chunk_message(text: &str, max_chars: usize) -> Vec<String> {
     let max = max_chars.max(1);
     let mut chunks = Vec::new();
     let mut current = String::new();
-    for word in text.split_whitespace() {
-        let mut word = word;
-        while word.chars().count() > max {
-            if !current.is_empty() {
+    for line in text.split('\n') {
+        if line.chars().count() <= max {
+            let extra = usize::from(!current.is_empty());
+            if !current.is_empty() && current.chars().count() + extra + line.chars().count() > max {
                 chunks.push(std::mem::take(&mut current));
             }
-            let cut = word
-                .char_indices()
-                .nth(max)
-                .map_or(word.len(), |(idx, _)| idx);
-            chunks.push(word[..cut].to_string());
-            word = &word[cut..];
-        }
-        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > max {
-            chunks.push(std::mem::take(&mut current));
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            continue;
         }
         if !current.is_empty() {
-            current.push(' ');
+            chunks.push(std::mem::take(&mut current));
         }
-        current.push_str(word);
+        let mut rest = line;
+        while !rest.is_empty() {
+            let cut = rest
+                .char_indices()
+                .nth(max)
+                .map_or(rest.len(), |(idx, _)| idx);
+            chunks.push(rest[..cut].to_string());
+            rest = &rest[cut..];
+        }
     }
     if !current.is_empty() {
         chunks.push(current);
@@ -396,8 +417,19 @@ pub async fn handle_command(
                 chat
             );
             let mut text = format!(
-                "<b>Ваншот «{}» запущен.</b>\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
+                "<b>Ваншот «{}» запущен.</b>\n\n",
                 escape_html(&campaign.name),
+            );
+            if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
+                let _ = writeln!(
+                    text,
+                    "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
+                    escape_html(title),
+                    escape_html(seed),
+                );
+            }
+            text.push_str(
+                "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
             );
             text.push_str(&format_scoreboard(&window));
             let keyboard = try_or_report!(

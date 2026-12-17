@@ -115,6 +115,8 @@ struct WireOutgoingToolCall<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     function: WireOutgoingFunction<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_content: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -159,6 +161,8 @@ struct ResponseMessage {
 struct WireToolCall {
     id: String,
     function: WireToolCallFunction,
+    #[serde(default)]
+    extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +264,7 @@ impl LlmProvider for OpenAiCompatibleProvider {
                             name: &tc.name,
                             arguments: tc.arguments.to_string(),
                         },
+                        extra_content: tc.extra_content.as_ref(),
                     })
                     .collect(),
             })
@@ -312,6 +317,7 @@ fn parse_chat_completion(json: &serde_json::Value) -> Result<CompletionResponse,
                 id: tc.id,
                 name: tc.function.name,
                 arguments,
+                extra_content: tc.extra_content,
             }
         })
         .collect();
@@ -377,6 +383,9 @@ mod tests {
                         "function": {
                             "name": "propose_stakes",
                             "arguments": "{\"dc\": 15, \"formula\": \"1d20+5\"}"
+                        },
+                        "extra_content": {
+                            "google": { "thought_signature": "sig_test_123" }
                         }
                     }]
                 }
@@ -388,6 +397,13 @@ mod tests {
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].name, "propose_stakes");
         assert_eq!(resp.tool_calls[0].arguments["dc"], 15);
+        assert_eq!(
+            resp.tool_calls[0]
+                .extra_content
+                .as_ref()
+                .and_then(|v| v["google"]["thought_signature"].as_str()),
+            Some("sig_test_123")
+        );
         assert_eq!(resp.input_tokens, 120);
         assert_eq!(resp.output_tokens, 35);
     }

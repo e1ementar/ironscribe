@@ -97,6 +97,7 @@ mod tests {
                     id: "call_1".to_string(),
                     name: "roll_dice".to_string(),
                     arguments: serde_json::json!({"sides": 20}),
+                    extra_content: None,
                 }],
                 input_tokens: 3,
                 output_tokens: 4,

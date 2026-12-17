@@ -126,6 +126,14 @@ impl TurnCoordinator {
         Ok(self.storage.upsert_window(&window).await?)
     }
 
+    #[must_use]
+    pub fn scene_intro(&self, scene_id: &str) -> Option<(&str, &str)> {
+        self.scenario
+            .scenes
+            .get(&SceneId(scene_id.to_string()))
+            .map(|scene| (scene.title.as_str(), scene.prompt_seed.as_str()))
+    }
+
     fn scene_title(&self, scene_id: &str) -> String {
         self.scenario
             .scenes
@@ -305,7 +313,7 @@ impl TurnCoordinator {
                 },
             ],
             tools: vec![propose_stakes_tool()],
-            max_tokens: 512,
+            max_tokens: 4096,
         };
         let response = self.llm.complete(request).await?;
         let args = response
@@ -342,12 +350,16 @@ impl TurnCoordinator {
             .await?
             .ok_or(EngineError::NoOpenWindow)?;
 
-        let (formula, dc) = match window.slots.get(&user) {
+        let (formula, dc, already_locked) = match window.slots.get(&user) {
+            Some(PlayerSlotState::ActionRecorded {
+                locked_roll: Some(existing),
+                ..
+            }) => (None, None, Some(existing.clone())),
             Some(PlayerSlotState::ActionRecorded {
                 stakes: Some(stakes),
                 ..
-            }) => (stakes.formula.clone(), stakes.dc),
-            Some(PlayerSlotState::ActionRecorded { .. }) => (None, None),
+            }) => (stakes.formula.clone(), stakes.dc, None),
+            Some(PlayerSlotState::ActionRecorded { .. }) => (None, None, None),
             Some(PlayerSlotState::Paused { .. }) => {
                 return Err(EngineError::Window(WindowError::PlayerPaused));
             }
@@ -356,6 +368,14 @@ impl TurnCoordinator {
             }
             None => return Err(EngineError::Window(WindowError::SlotMissing(user))),
         };
+
+        if let Some(existing_roll) = already_locked {
+            if window.can_close_early() {
+                let resolution = self.close_and_resolve_window(campaign_id, now_ms).await?;
+                return Ok((Some(existing_roll), Some(resolution)));
+            }
+            return Err(EngineError::Window(WindowError::RollAlreadyLocked));
+        }
 
         let roll = if let Some(expr) = formula {
             let roll = expr.roll();
@@ -601,9 +621,19 @@ impl TurnCoordinator {
             .collect();
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
-        let (narration, next_scene, entries) = self
+        let (narration, next_scene, entries) = match self
             .dm_resolution_loop(&campaign, &window, &roll_summaries, prev_summary.as_ref())
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                // Roll back Closing -> Open so a transient LLM error does not wedge the campaign.
+                let mut reopened = window;
+                reopened.status = WindowStatus::Open;
+                let _ = self.storage.upsert_window(&reopened).await;
+                return Err(err);
+            }
+        };
 
         let episode_number = prev_summary.map_or(1, |s| s.episode_number + 1);
         let mut summary = EpisodeSummary::new(
@@ -742,7 +772,7 @@ impl TurnCoordinator {
                     model: self.dm_model.clone(),
                     messages: messages.clone(),
                     tools: tools.clone(),
-                    max_tokens: 1024,
+                    max_tokens: 4096,
                 })
                 .await?;
             if let Some(text) = response.text.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -1150,6 +1180,7 @@ mod tests {
             id: id.to_string(),
             name: name.to_string(),
             arguments,
+            extra_content: None,
         }
     }
 

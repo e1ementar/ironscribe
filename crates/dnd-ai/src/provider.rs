@@ -31,6 +31,10 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Opaque provider-specific metadata (e.g. Gemini `google.thought_signature`)
+    /// that must be echoed back verbatim in multi-turn tool-calling loops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

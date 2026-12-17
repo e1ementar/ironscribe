@@ -97,7 +97,7 @@ async fn main() -> Result<()> {
         base_url: cli.llm_base_url,
         api_key: SecretString::from(llm_api_key),
         allow_private_urls: cli.llm_allow_private_urls,
-        timeout_secs: 60,
+        timeout_secs: 120,
     })?);
 
     let coordinator = Arc::new(TurnCoordinator::new(
