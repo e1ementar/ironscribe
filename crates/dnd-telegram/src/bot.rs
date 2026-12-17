@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use teloxide::dispatching::Dispatcher;
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId, ParseMode,
+    ChatId, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, MessageId,
+    ParseMode,
 };
 use teloxide::utils::command::BotCommands;
 use tokio::sync::Mutex;
@@ -30,43 +31,91 @@ const SWEEP_INTERVAL_MS: u64 = 30_000;
 const TELEGRAM_MAX_CHARS: usize = 4000;
 
 const WELCOME: &str = concat!(
-    "<b>Ironscribe</b>: ИИ-мастер для D&amp;D с честной процедурой хода.\n",
-    "В группе включен privacy mode: бот не читает флуд и реагирует только на реплаи и команды.\n\n",
-    "Команды:\n",
-    "/new_oneshot - запустить стартовый ваншот\n",
-    "/join - присоединиться к партии в этом чате\n",
-    "/pause - встать на паузу\n",
-    "/resume - вернуться и получить догонялку\n",
-    "/status - табло окна и дедлайн\n",
-    "/summary - последняя сводка эпизода\n",
-    "/map - тактическая карта сцены (PNG)\n",
-    "/extend - продлить дедлайн окна (+6ч, владелец)\n",
-    "/export - экспорт кампании в Markdown\n\n",
-    "Чтобы заявить ход, ответь реплаем на сообщение бота.",
+    "<b>Привет! Я Ironscribe, ведущий для вашей игры в D&amp;D прямо в Telegram.</b>\n\n",
+    "Я не читаю обычную переписку в чате и не влезаю в обсуждения. ",
+    "Отвечаю только на команды и на реплаи прямо к моим сообщениям.\n\n",
+    "<b>Как начать:</b>\n",
+    "1. Запустите короткое приключение командой /new_oneshot.\n",
+    "2. Выберите героя кнопкой под сценой или командой /join.\n",
+    "3. Чтобы походить, ответьте реплаем на сообщение мастера.\n\n",
+    "Полные правила игры и список всех команд: /rules",
 );
+
+const GROUP_JOIN_WELCOME: &str = concat!(
+    "<b>Привет! Я Ironscribe, ведущий для вашей партии в D&amp;D прямо в этом чате.</b>\n\n",
+    "Я не читаю вашу обычную переписку и не мешаю обсуждать планы. ",
+    "Включаюсь только по командам и когда вы отвечаете реплаем прямо на мое сообщение.\n\n",
+    "<b>С чего начать:</b>\n",
+    "1. Введите /new_oneshot, чтобы запустить стартовое приключение.\n",
+    "2. Каждый участник выбирает героя кнопкой под сценой (или командой /join).\n",
+    "3. Чтобы заявить действие, ответьте реплаем на сцену и напишите, что делает ваш герой.\n\n",
+    "Подробные правила и все команды всегда доступны по кнопке ниже или через /rules.",
+);
+
+const RULES_GUIDE: &str = concat!(
+    "<b>Как играть с Ironscribe</b>\n\n",
+    "<b>1. Как проходит ход</b>\n",
+    "Мастер описывает сцену и спрашивает: «Что делаете?». ",
+    "Обсуждайте план в чате как обычно, бот не мешает. ",
+    "Когда решили, что делает ваш герой, ответьте <b>реплаем на сообщение мастера</b>.\n\n",
+    "<b>2. Ставки и честные кубики</b>\n",
+    "Сначала бот покажет, как понял ваше действие, какой кубик нужно бросить и чем грозит неудача. ",
+    "Если все верно, нажмите <b>«Ок, бросить сейчас»</b>. Кубик бросает сам бот, без подкруток. ",
+    "Если передумали до броска, просто отредактируйте свой реплай.\n\n",
+    "<b>3. Если кто-то занят</b>\n",
+    "У каждого хода есть срок (обычно 12 часов). Если все активные игроки сходили, ход закрывается раньше. ",
+    "Если кто-то не успел, история идет дальше, а герой не получает штрафов и не погибает. ",
+    "Можно написать /pause, чтобы спокойно отойти, а потом /resume (бот кратко расскажет, что произошло без вас).\n\n",
+    "<b>4. Общие решения</b>\n",
+    "Когда группе нужно выбрать один путь, бот запускает голосование кнопками. ",
+    "Те, кто сейчас молчит, не тормозят выбор.\n\n",
+    "<b>Команды в чате:</b>\n",
+    "/new_oneshot (начать стартовое приключение)\n",
+    "/join (вступить в игру и получить героя)\n",
+    "/rules (показать эти правила)\n",
+    "/status (кто уже сходил и сколько времени осталось)\n",
+    "/summary (короткая сводка прошлых событий)\n",
+    "/map (показать карту текущей сцены)\n",
+    "/pause и /resume (поставить героя на паузу и вернуться)\n",
+    "/extend (продлить время хода еще на 6 часов)\n",
+    "/export (скачать историю партии файлом)",
+);
+
+const INFO_RULES_CALLBACK: &str = "info:rules";
+
+fn welcome_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "Правила и как играть",
+        INFO_RULES_CALLBACK,
+    )]])
+}
 
 #[derive(BotCommands, Clone)]
 #[command(rename_rule = "snake_case")]
 pub enum Command {
-    #[command(description = "приветствие")]
+    #[command(description = "приветствие и быстрый старт")]
     Start,
-    #[command(description = "запустить стартовый ваншот")]
+    #[command(description = "правила игры и команды")]
+    Help,
+    #[command(description = "правила игры простым языком")]
+    Rules,
+    #[command(description = "начать стартовое приключение")]
     NewOneshot,
-    #[command(description = "присоединиться к партии")]
+    #[command(description = "вступить в игру")]
     Join,
-    #[command(description = "встать на паузу")]
+    #[command(description = "поставить героя на паузу")]
     Pause,
-    #[command(description = "вернуться и получить догонялку")]
+    #[command(description = "вернуться в игру и узнать новости")]
     Resume,
-    #[command(description = "табло окна и дедлайн")]
+    #[command(description = "кто сходил и сколько времени осталось")]
     Status,
-    #[command(description = "последняя сводка эпизода")]
+    #[command(description = "короткая сводка прошлых событий")]
     Summary,
-    #[command(description = "тактическая карта сцены")]
+    #[command(description = "карта текущей сцены")]
     Map,
-    #[command(description = "продлить дедлайн окна (+6ч)")]
+    #[command(description = "продлить время хода (+6ч)")]
     Extend,
-    #[command(description = "экспорт кампании в Markdown")]
+    #[command(description = "скачать историю партии")]
     Export,
 }
 
@@ -445,6 +494,13 @@ pub async fn handle_command(
         Command::Start => {
             bot.send_message(chat, WELCOME)
                 .parse_mode(ParseMode::Html)
+                .reply_markup(welcome_keyboard())
+                .await?;
+            return Ok(());
+        }
+        Command::Help | Command::Rules => {
+            bot.send_message(chat, RULES_GUIDE)
+                .parse_mode(ParseMode::Html)
                 .await?;
             return Ok(());
         }
@@ -646,7 +702,7 @@ pub async fn handle_command(
             .caption("Экспорт кампании в Markdown.")
             .await?;
         }
-        Command::Start | Command::NewOneshot => {}
+        Command::Start | Command::Help | Command::Rules | Command::NewOneshot => {}
     }
     Ok(())
 }
@@ -755,6 +811,16 @@ pub async fn handle_callback(
     let Some(token) = q.data.as_deref() else {
         return Ok(());
     };
+
+    if token == INFO_RULES_CALLBACK {
+        bot.answer_callback_query(q.id).await?;
+        if let Some(msg) = q.message {
+            bot.send_message(msg.chat().id, RULES_GUIDE)
+                .parse_mode(ParseMode::Html)
+                .await?;
+        }
+        return Ok(());
+    }
 
     let storage = &ctx.coordinator.storage;
     let now = now_ms();
@@ -900,10 +966,26 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
     }
 }
 
+pub async fn handle_my_chat_member(bot: Bot, update: ChatMemberUpdated) -> ResponseResult<()> {
+    let was_present = update.old_chat_member.is_present();
+    let is_present = update.new_chat_member.is_present();
+    if !was_present && is_present {
+        bot.send_message(update.chat.id, GROUP_JOIN_WELCOME)
+            .parse_mode(ParseMode::Html)
+            .reply_markup(welcome_keyboard())
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
+    if let Err(err) = bot.set_my_commands(Command::bot_commands()).await {
+        tracing::warn!("set_my_commands: {err}");
+    }
     tokio::spawn(deadline_sweeper(bot.clone(), ctx.clone()));
 
     let handler = dptree::entry()
+        .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(
             Update::filter_message()
                 .filter_command::<Command>()
