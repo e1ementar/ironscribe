@@ -640,6 +640,186 @@ impl Storage for PostgresStorage {
             .await?;
         Ok(res.rows_affected())
     }
+
+    async fn ping(&self) -> Result<()> {
+        let _: (i32,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn upsert_bot_chat(
+        &self,
+        chat_id: i64,
+        chat_type: &str,
+        title: Option<&str>,
+        status: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        let now = to_i64(now_ms)?;
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms)
+             VALUES ($1, $2, $3, $4, $5, $5)
+             ON CONFLICT(chat_id) DO UPDATE SET
+               chat_type = EXCLUDED.chat_type,
+               title = COALESCE(EXCLUDED.title, bot_chats.title),
+               status = EXCLUDED.status,
+               last_activity_ms = EXCLUDED.last_activity_ms",
+        )
+        .bind(chat_id)
+        .bind(chat_type)
+        .bind(title)
+        .bind(status)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn increment_chat_activity(
+        &self,
+        chat_id: i64,
+        turns_delta: i64,
+        rolls_delta: i64,
+        commands_delta: i64,
+        now_ms: u64,
+    ) -> Result<()> {
+        let now = to_i64(now_ms)?;
+        sqlx::query(
+            "UPDATE bot_chats
+                SET turns_count = turns_count + $2,
+                    rolls_count = rolls_count + $3,
+                    commands_count = commands_count + $4,
+                    last_activity_ms = $5
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .bind(turns_delta)
+        .bind(rolls_delta)
+        .bind(commands_delta)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn get_business_stats(&self, now_ms: u64) -> Result<crate::BusinessStats> {
+        #[derive(sqlx::FromRow)]
+        struct ChatRow {
+            chat_id: i64,
+            chat_type: String,
+            title: Option<String>,
+            status: String,
+            added_at_ms: i64,
+            last_activity_ms: i64,
+            turns_count: i64,
+            rolls_count: i64,
+            commands_count: i64,
+        }
+        #[derive(sqlx::FromRow)]
+        struct CampRow {
+            id: String,
+            telegram_chat_id: i64,
+            name: String,
+            settings_json: String,
+            members_json: String,
+            turn: i32,
+            updated_at: String,
+            chat_title: Option<String>,
+        }
+
+        let rows = sqlx::query_as::<_, ChatRow>(
+            "SELECT chat_id, chat_type, title, status, added_at_ms, last_activity_ms,
+                    turns_count, rolls_count, commands_count
+               FROM bot_chats
+              ORDER BY last_activity_ms DESC
+              LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let day_ms: u64 = 86_400_000;
+        let cutoff_24h = now_ms.saturating_sub(day_ms);
+        let cutoff_7d = now_ms.saturating_sub(7 * day_ms);
+
+        let mut stats = crate::BusinessStats::default();
+        for r in rows {
+            let added = u64::try_from(r.added_at_ms).unwrap_or(0);
+            let last = u64::try_from(r.last_activity_ms).unwrap_or(0);
+            stats.total_chats += 1;
+            if r.status == "active" {
+                stats.active_chats += 1;
+            } else {
+                stats.left_chats += 1;
+            }
+            if last >= cutoff_24h {
+                stats.chats_active_24h += 1;
+            }
+            if last >= cutoff_7d {
+                stats.chats_active_7d += 1;
+            }
+            stats.total_turns += r.turns_count;
+            stats.total_rolls += r.rolls_count;
+            stats.chats.push(crate::BotChatRecord {
+                chat_id: r.chat_id,
+                chat_type: r.chat_type,
+                title: r.title,
+                status: r.status,
+                added_at_ms: added,
+                last_activity_ms: last,
+                turns_count: r.turns_count,
+                rolls_count: r.rolls_count,
+                commands_count: r.commands_count,
+            });
+        }
+
+        stats.total_campaigns = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM campaigns")
+            .fetch_one(&self.pool)
+            .await?;
+        stats.open_windows = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM action_windows WHERE status = 'open'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        stats.total_characters = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM characters")
+            .fetch_one(&self.pool)
+            .await?;
+        stats.total_events = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM game_events")
+            .fetch_one(&self.pool)
+            .await?;
+
+        let camp_rows = sqlx::query_as::<_, CampRow>(
+            "SELECT c.id, c.telegram_chat_id, c.name, c.settings_json::text AS settings_json,
+                    c.members_json::text AS members_json, c.turn,
+                    to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at,
+                    b.title AS chat_title
+               FROM campaigns c
+               LEFT JOIN bot_chats b ON b.chat_id = c.telegram_chat_id
+              ORDER BY c.updated_at DESC
+              LIMIT 50",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for cr in camp_rows {
+            let members_count = serde_json::from_str::<
+                std::collections::BTreeMap<String, serde_json::Value>,
+            >(&cr.members_json)
+            .map_or(0, |m| m.len());
+            let ruleset =
+                serde_json::from_str::<dnd_domain::model::CampaignSettings>(&cr.settings_json)
+                    .map_or_else(|_| "Unknown".to_owned(), |s| format!("{:?}", s.ruleset));
+            stats.recent_campaigns.push(crate::CampaignStatRow {
+                id: cr.id,
+                chat_id: cr.telegram_chat_id,
+                chat_title: cr.chat_title,
+                name: cr.name,
+                turn: u32::try_from(cr.turn).unwrap_or(0),
+                members_count,
+                ruleset,
+                updated_at: cr.updated_at,
+            });
+        }
+        Ok(stats)
+    }
 }
 
 #[cfg(test)]
@@ -734,6 +914,28 @@ mod tests {
             .await
             .expect("search lore");
         assert_eq!(hits.len(), 1);
+
+        storage.ping().await.expect("pg ping");
+        storage
+            .upsert_bot_chat(
+                campaign.telegram_chat_id,
+                "supergroup",
+                Some("PG Tavern"),
+                "active",
+                10_000,
+            )
+            .await
+            .expect("upsert bot chat");
+        storage
+            .increment_chat_activity(campaign.telegram_chat_id, 1, 2, 3, 11_000)
+            .await
+            .expect("increment chat activity");
+        let stats = storage
+            .get_business_stats(12_000)
+            .await
+            .expect("business stats");
+        assert!(stats.active_chats >= 1);
+        assert!(stats.total_campaigns >= 1);
     }
 
     fn rand_chat_id() -> i32 {

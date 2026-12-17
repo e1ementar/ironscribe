@@ -9,6 +9,7 @@ members = [
     "crates/dnd-engine",
     "crates/dnd-i18n",
     "crates/dnd-map",
+    "crates/dnd-telemetry",
     "crates/dnd-telegram",
     "crates/dnd-app",
 ]
@@ -74,6 +75,13 @@ tiny-skia = "0.12"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+prometheus-client = "0.26"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-rustls", "trace"] }
+tracing-opentelemetry = "0.34"
+sentry = { version = "0.49", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
+sentry-tracing = "0.49"
 
 # Internal workspace crates
 dnd-domain = { version = "0.1.0", path = "crates/dnd-domain" }
@@ -84,6 +92,7 @@ dnd-ai = { version = "0.1.0", path = "crates/dnd-ai" }
 dnd-engine = { version = "0.1.0", path = "crates/dnd-engine" }
 dnd-i18n = { version = "0.1.0", path = "crates/dnd-i18n" }
 dnd-map = { version = "0.1.0", path = "crates/dnd-map" }
+dnd-telemetry = { version = "0.1.0", path = "crates/dnd-telemetry" }
 dnd-telegram = { version = "0.1.0", path = "crates/dnd-telegram" }
 
 [workspace.lints.rust]

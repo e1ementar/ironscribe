@@ -36,6 +36,48 @@ pub struct LoreHit {
     pub is_secret: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotChatRecord {
+    pub chat_id: i64,
+    pub chat_type: String,
+    pub title: Option<String>,
+    pub status: String,
+    pub added_at_ms: u64,
+    pub last_activity_ms: u64,
+    pub turns_count: i64,
+    pub rolls_count: i64,
+    pub commands_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignStatRow {
+    pub id: String,
+    pub chat_id: i64,
+    pub chat_title: Option<String>,
+    pub name: String,
+    pub turn: u32,
+    pub members_count: usize,
+    pub ruleset: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusinessStats {
+    pub total_chats: i64,
+    pub active_chats: i64,
+    pub left_chats: i64,
+    pub chats_active_24h: i64,
+    pub chats_active_7d: i64,
+    pub total_campaigns: i64,
+    pub open_windows: i64,
+    pub total_characters: i64,
+    pub total_events: i64,
+    pub total_turns: i64,
+    pub total_rolls: i64,
+    pub chats: Vec<BotChatRecord>,
+    pub recent_campaigns: Vec<CampaignStatRow>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -114,6 +156,24 @@ pub trait Storage: Send + Sync {
     async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()>;
     async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>>;
     async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64>;
+    async fn ping(&self) -> Result<()>;
+    async fn upsert_bot_chat(
+        &self,
+        chat_id: i64,
+        chat_type: &str,
+        title: Option<&str>,
+        status: &str,
+        now_ms: u64,
+    ) -> Result<()>;
+    async fn increment_chat_activity(
+        &self,
+        chat_id: i64,
+        turns_delta: i64,
+        rolls_delta: i64,
+        commands_delta: i64,
+        now_ms: u64,
+    ) -> Result<()>;
+    async fn get_business_stats(&self, now_ms: u64) -> Result<BusinessStats>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

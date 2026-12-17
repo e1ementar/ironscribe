@@ -1,15 +1,21 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
+use async_trait::async_trait;
 use clap::Parser;
 use dnd_ai::openai::{OpenAiCompatibleProvider, OpenAiConfig};
+use dnd_ai::provider::{
+    CompletionRequest, CompletionResponse, LlmError, LlmProvider, ProviderKind,
+};
 use dnd_domain::scenario::starter_oneshot_ashen_dawn;
 use dnd_engine::TurnCoordinator;
 use dnd_telegram::bot::{BotContext, run_polling};
+use dnd_telemetry::{Metrics, TelemetryConfig, init_telemetry, spawn_observability_server};
 use secrecy::SecretString;
 use teloxide::Bot;
-use tracing::info;
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing::{Instrument, info};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -65,21 +71,90 @@ struct Cli {
     #[arg(long, env = "TELEGRAM_PROXY")]
     telegram_proxy: Option<String>,
 
+    /// Log output format: pretty or json (use json for Alloy/Loki)
+    #[arg(long, env = "LOG_FORMAT", default_value = "pretty")]
+    log_format: String,
+
+    /// Bind address for `/metrics`, `/healthz`, and `/admin/stats`
+    #[arg(long, env = "METRICS_BIND", default_value = "0.0.0.0:9096")]
+    metrics_bind: SocketAddr,
+
+    /// Optional OpenTelemetry OTLP HTTP traces endpoint (e.g. Tempo)
+    #[arg(long, env = "OTEL_EXPORTER_OTLP_ENDPOINT")]
+    otel_endpoint: Option<String>,
+
+    /// Service name for `OTel` traces
+    #[arg(long, env = "OTEL_SERVICE_NAME", default_value = "ironscribe")]
+    otel_service_name: String,
+
+    /// Deployment environment label for `OTel` and `GlitchTip`/Sentry
+    #[arg(long, env = "DEPLOYMENT_ENVIRONMENT", default_value = "production")]
+    deployment_environment: String,
+
+    /// Optional Sentry / `GlitchTip` DSN for error tracking
+    #[arg(long, env = "SENTRY_DSN")]
+    sentry_dsn: Option<String>,
+
     /// Run database migrations and exit
     #[arg(long, default_value_t = false)]
     migrate_only: bool,
 }
 
+struct InstrumentedLlmProvider {
+    inner: OpenAiCompatibleProvider,
+    metrics: Arc<Metrics>,
+}
+
+#[async_trait]
+impl LlmProvider for InstrumentedLlmProvider {
+    fn kind(&self) -> ProviderKind {
+        self.inner.kind()
+    }
+
+    async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+        let model = request.model.clone();
+        let t0 = Instant::now();
+        let span = tracing::info_span!("llm.complete", model = %model);
+        let res = self.inner.complete(request).instrument(span).await;
+        let elapsed = t0.elapsed().as_secs_f64();
+        match &res {
+            Ok(resp) => {
+                self.metrics.record_llm(
+                    &model,
+                    true,
+                    elapsed,
+                    resp.input_tokens,
+                    resp.output_tokens,
+                );
+            }
+            Err(_) => {
+                self.metrics.record_llm(&model, false, elapsed, 0, 0);
+            }
+        }
+        res
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
-    info!(backend = %cli.database_backend, "Starting ironscribe");
+    let version = env!("CARGO_PKG_VERSION").to_owned();
+
+    let _telemetry_guard = init_telemetry(&TelemetryConfig {
+        log_format: cli.log_format.clone(),
+        otel_endpoint: cli.otel_endpoint.clone(),
+        service_name: cli.otel_service_name.clone(),
+        environment: cli.deployment_environment.clone(),
+        sentry_dsn: cli.sentry_dsn.clone(),
+        version: version.clone(),
+        db_backend: cli.database_backend.clone(),
+    });
+
+    info!(
+        backend = %cli.database_backend,
+        version = %version,
+        "Starting ironscribe"
+    );
 
     let storage = dnd_storage::connect(&cli.database_backend, &cli.database_url).await?;
     storage.migrate().await?;
@@ -88,6 +163,9 @@ async fn main() -> Result<()> {
     if cli.migrate_only {
         return Ok(());
     }
+
+    let metrics = Arc::new(Metrics::new(&version, &cli.database_backend));
+    spawn_observability_server(cli.metrics_bind, storage.clone(), metrics.clone());
 
     let bot_token = cli
         .telegram_bot_token
@@ -109,13 +187,17 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let llm = Arc::new(OpenAiCompatibleProvider::new(OpenAiConfig {
+    let raw_llm = OpenAiCompatibleProvider::new(OpenAiConfig {
         base_url: cli.llm_base_url,
         api_key: SecretString::from(llm_api_key),
         allow_private_urls: cli.llm_allow_private_urls,
         timeout_secs: 120,
         proxy_url: effective_proxy.clone(),
-    })?);
+    })?;
+    let llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
+        inner: raw_llm,
+        metrics: metrics.clone(),
+    });
 
     let coordinator = Arc::new(TurnCoordinator::new(
         storage,
@@ -133,7 +215,7 @@ async fn main() -> Result<()> {
     } else {
         Bot::new(bot_token)
     };
-    let ctx = Arc::new(BotContext::new(coordinator));
+    let ctx = Arc::new(BotContext::new(coordinator, metrics));
 
     info!("Starting Telegram long polling + deadline sweeper");
     run_polling(bot, ctx).await;

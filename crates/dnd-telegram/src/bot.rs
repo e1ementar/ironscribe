@@ -15,6 +15,10 @@ use dnd_domain::window::{
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::UiCallback;
+use dnd_telemetry::{
+    ChatTypeLabel, CommandLabel, MembershipEventLabel, Metrics, OutcomeLabel, UpdateKind,
+    WindowCloseLabel, log_biz_event,
+};
 use serde_json::{Value, json};
 use teloxide::dispatching::Dispatcher;
 use teloxide::prelude::*;
@@ -121,16 +125,58 @@ pub enum Command {
 
 pub struct BotContext {
     pub coordinator: Arc<TurnCoordinator>,
+    pub metrics: Arc<Metrics>,
     pub stakes_messages: Mutex<HashMap<(CampaignId, UserId, WindowId), MessageId>>,
 }
 
 impl BotContext {
     #[must_use]
-    pub fn new(coordinator: Arc<TurnCoordinator>) -> Self {
+    pub fn new(coordinator: Arc<TurnCoordinator>, metrics: Arc<Metrics>) -> Self {
         Self {
             coordinator,
+            metrics,
             stakes_messages: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+fn chat_meta(chat: &teloxide::types::Chat) -> (ChatTypeLabel, &'static str, Option<&str>) {
+    if chat.is_private() {
+        (ChatTypeLabel::Private, "private", chat.username())
+    } else if chat.is_supergroup() {
+        (ChatTypeLabel::Supergroup, "supergroup", chat.title())
+    } else if chat.is_group() {
+        (ChatTypeLabel::Group, "group", chat.title())
+    } else {
+        (ChatTypeLabel::Channel, "channel", chat.title())
+    }
+}
+
+fn extract_natural_d20(roll: &dnd_domain::dice::RollResult) -> Option<u8> {
+    for term in &roll.terms {
+        if let dnd_domain::dice::Term::Dice { sides: 20, .. } = term.term
+            && let Some(kept) = term.rolls.iter().find(|r| r.kept)
+        {
+            return u8::try_from(kept.value).ok();
+        }
+    }
+    None
+}
+
+const fn cmd_label(cmd: &Command) -> CommandLabel {
+    match cmd {
+        Command::Start => CommandLabel::Start,
+        Command::Help => CommandLabel::Help,
+        Command::Rules => CommandLabel::Rules,
+        Command::NewOneshot => CommandLabel::NewOneshot,
+        Command::Join => CommandLabel::Join,
+        Command::Pause => CommandLabel::Pause,
+        Command::Resume => CommandLabel::Resume,
+        Command::Status => CommandLabel::Status,
+        Command::Summary => CommandLabel::Summary,
+        Command::Map => CommandLabel::Map,
+        Command::Extend => CommandLabel::Extend,
+        Command::Export => CommandLabel::Export,
     }
 }
 
@@ -489,6 +535,25 @@ pub async fn handle_command(
     let chat_id = chat.0;
     let user = to_domain_user(from.id.0);
     let storage = ctx.coordinator.storage.clone();
+    let (chat_type_lbl, chat_type_str, chat_title) = chat_meta(&msg.chat);
+    let now_for_stats = now_ms();
+    ctx.metrics
+        .record_update(UpdateKind::Message, chat_type_lbl);
+    ctx.metrics
+        .record_command(cmd_label(&cmd), OutcomeLabel::Ok);
+    let _ = storage
+        .upsert_bot_chat(chat_id, chat_type_str, chat_title, "active", now_for_stats)
+        .await;
+    let _ = storage
+        .increment_chat_activity(chat_id, 0, 0, 1, now_for_stats)
+        .await;
+    log_biz_event(
+        "command",
+        chat_id,
+        chat_title,
+        None,
+        &format!("{:?}", cmd_label(&cmd)),
+    );
 
     match cmd {
         Command::Start => {
@@ -640,6 +705,7 @@ pub async fn handle_command(
             }
         }
         Command::Map => {
+            ctx.metrics.record_map_render();
             let map = dnd_map::GridMap::starter_tavern_map();
             let png = try_or_report!(dnd_map::render_png(&map), bot, chat);
             let caption = format!(
@@ -707,6 +773,7 @@ pub async fn handle_command(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn handle_reply_action(
     bot: Bot,
     msg: Message,
@@ -729,6 +796,12 @@ pub async fn handle_reply_action(
     let user = to_domain_user(from.id.0);
     let now = now_ms();
     let storage = &ctx.coordinator.storage;
+    let (chat_type_lbl, chat_type_str, chat_title) = chat_meta(&msg.chat);
+    ctx.metrics
+        .record_update(UpdateKind::Message, chat_type_lbl);
+    let _ = storage
+        .upsert_bot_chat(chat.0, chat_type_str, chat_title, "active", now)
+        .await;
 
     let Some(campaign) = try_or_report!(storage.get_campaign_by_chat(chat.0).await, bot, chat)
     else {
@@ -778,6 +851,23 @@ pub async fn handle_reply_action(
     let card_html = format_stakes_card(&stakes);
     let key = (campaign.id.clone(), user, window_id.clone());
     let existing_msg = { ctx.stakes_messages.lock().await.get(&key).copied() };
+    if existing_msg.is_some() {
+        ctx.metrics.record_action_edited();
+    } else {
+        ctx.metrics.record_turn_submitted();
+        let _ = storage.increment_chat_activity(chat.0, 1, 0, 0, now).await;
+    }
+    log_biz_event(
+        if existing_msg.is_some() {
+            "action_edited"
+        } else {
+            "turn_submitted"
+        },
+        chat.0,
+        chat_title,
+        Some(&campaign.id.0),
+        "player reply recorded",
+    );
     if let Some(msg_id) = existing_msg
         && bot
             .edit_message_text(chat, msg_id, &card_html)
@@ -870,12 +960,33 @@ pub async fn handle_callback(
                 bot,
                 chat
             );
-            let text = match roll {
-                Some(r) => format!("Бросок: <code>{}</code>", escape_html(&r.to_string())),
+            let text = match &roll {
+                Some(r) => {
+                    ctx.metrics.record_roll(extract_natural_d20(r));
+                    let _ = storage
+                        .increment_chat_activity(campaign.telegram_chat_id, 0, 1, 0, now)
+                        .await;
+                    log_biz_event(
+                        "dice_roll",
+                        campaign.telegram_chat_id,
+                        None,
+                        Some(&campaign.id.0),
+                        &r.to_string(),
+                    );
+                    format!("Бросок: <code>{}</code>", escape_html(&r.to_string()))
+                }
                 None => "Действие зафиксировано, ждем остальных.".to_string(),
             };
             send_html_chunked(&bot, chat, &text).await?;
             if let Some(res) = resolution {
+                ctx.metrics.record_window_closed(WindowCloseLabel::Early);
+                log_biz_event(
+                    "window_closed_early",
+                    campaign.telegram_chat_id,
+                    None,
+                    Some(&campaign.id.0),
+                    "resolved",
+                );
                 send_resolution_with_buttons(&bot, chat, &ctx, &res, now).await?;
             }
         }
@@ -908,6 +1019,7 @@ pub async fn handle_callback(
             let Some(option_id) = cb.payload.get("option_id").and_then(Value::as_str) else {
                 return Ok(());
             };
+            ctx.metrics.record_vote_cast();
             let resolution = try_or_report!(
                 ctx.coordinator
                     .cast_vote(&cb.campaign_id, user, option_id, now)
@@ -951,6 +1063,14 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
             let Ok(Some(campaign)) = storage.get_campaign(campaign_id).await else {
                 continue;
             };
+            ctx.metrics.record_window_closed(WindowCloseLabel::Timeout);
+            log_biz_event(
+                "window_closed_timeout",
+                campaign.telegram_chat_id,
+                None,
+                Some(&campaign.id.0),
+                "sweeper resolved",
+            );
             if let Err(err) = send_resolution_with_buttons(
                 &bot,
                 ChatId(campaign.telegram_chat_id),
@@ -966,14 +1086,52 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
     }
 }
 
-pub async fn handle_my_chat_member(bot: Bot, update: ChatMemberUpdated) -> ResponseResult<()> {
+pub async fn handle_my_chat_member(
+    bot: Bot,
+    update: ChatMemberUpdated,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
     let was_present = update.old_chat_member.is_present();
     let is_present = update.new_chat_member.is_present();
+    let (chat_type_lbl, chat_type_str, chat_title) = chat_meta(&update.chat);
+    let now = now_ms();
+    ctx.metrics
+        .record_update(UpdateKind::MyChatMember, chat_type_lbl.clone());
+
     if !was_present && is_present {
+        ctx.metrics
+            .record_membership(MembershipEventLabel::Added, chat_type_lbl);
+        let _ = ctx
+            .coordinator
+            .storage
+            .upsert_bot_chat(update.chat.id.0, chat_type_str, chat_title, "active", now)
+            .await;
+        log_biz_event(
+            "bot_added_to_chat",
+            update.chat.id.0,
+            chat_title,
+            None,
+            chat_type_str,
+        );
         bot.send_message(update.chat.id, GROUP_JOIN_WELCOME)
             .parse_mode(ParseMode::Html)
             .reply_markup(welcome_keyboard())
             .await?;
+    } else if was_present && !is_present {
+        ctx.metrics
+            .record_membership(MembershipEventLabel::Removed, chat_type_lbl);
+        let _ = ctx
+            .coordinator
+            .storage
+            .upsert_bot_chat(update.chat.id.0, chat_type_str, chat_title, "left", now)
+            .await;
+        log_biz_event(
+            "bot_removed_from_chat",
+            update.chat.id.0,
+            chat_title,
+            None,
+            chat_type_str,
+        );
     }
     Ok(())
 }

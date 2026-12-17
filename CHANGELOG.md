@@ -4,6 +4,15 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- Full observability crate (`dnd-telemetry`) with structured JSON/pretty logging (`LOG_FORMAT`), OpenMetrics/Prometheus `/metrics`, DB-backed `/healthz`, and loopback `/admin/stats` JSON business API on `METRICS_BIND` (`127.0.0.1:9096`).
+- OpenTelemetry OTLP/HTTP trace exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`) for Tempo/Jaeger and optional Sentry/GlitchTip error reporting (`SENTRY_DSN`).
+- Persistent Telegram chat registry (`bot_chats` migration `0003` for SQLite and PostgreSQL 19) tracking installed/active/left chats, turns, rolls, commands, and last activity, plus business-event logs (`target="ironscribe::biz"`), LLM latency/token metrics, and d20 fairness counters.
+- Provisioned Grafana dashboard template (`deploy/grafana/ironscribe-overview.json`) with KPI cards, chat/campaign tables, Loki business-event stream, and Tempo trace search.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added
