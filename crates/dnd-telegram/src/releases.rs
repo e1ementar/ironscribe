@@ -112,17 +112,17 @@ fn parse_md_link(s: &str) -> Option<(&str, &str, &str)> {
     Some((label, url, tail))
 }
 
-/// Format the latest `limit` releases for `/changelog`.
+/// Format the latest `limit` releases for `/changelog` (calm `slovobot-pro` style).
 #[must_use]
 pub fn format_recent_changelog(limit: usize) -> String {
-    let mut out = String::from("📜 <b>Последние обновления Ironscribe</b>\n");
+    let mut out = String::new();
     let mut count = 0usize;
     for (version, body) in releases() {
         let notes = extract_user_notes(body);
         if notes.is_empty() {
             continue;
         }
-        out.push_str("\n<b>v");
+        out.push_str("<b>v");
         out.push_str(&escape_html(version));
         out.push_str("</b>\n");
         for item in notes {
@@ -130,20 +130,20 @@ pub fn format_recent_changelog(limit: usize) -> String {
             push_inline_html(&mut out, item);
             out.push('\n');
         }
+        out.push('\n');
         count += 1;
         if count >= limit {
             break;
         }
     }
     if count == 0 {
-        out.push_str("\nПока нет записей об обновлениях.\n");
+        out.push_str("Пока нет записей об обновлениях.\n\n");
     }
-    out.push('\n');
     out.push_str(CHANGELOG_LINK);
     out
 }
 
-/// Format the single-release announcement for `CURRENT_VERSION`.
+/// Format the single-release announcement for `CURRENT_VERSION` (calm `slovobot-pro` style).
 /// Returns `None` if `CURRENT_VERSION` has no user-facing notes in `CHANGELOG.md`.
 #[must_use]
 pub fn format_release_announcement(version: &str) -> Option<String> {
@@ -152,10 +152,7 @@ pub fn format_release_announcement(version: &str) -> Option<String> {
     if notes.is_empty() {
         return None;
     }
-    let mut out = format!(
-        "✨ <b>Ironscribe обновился до v{}</b>\n\n",
-        escape_html(version)
-    );
+    let mut out = format!("<b>Ironscribe v{}</b>\n\n", escape_html(version));
     for item in notes {
         out.push_str("• ");
         push_inline_html(&mut out, item);
@@ -163,7 +160,6 @@ pub fn format_release_announcement(version: &str) -> Option<String> {
     }
     out.push('\n');
     out.push_str(CHANGELOG_LINK);
-    out.push_str("\n<i>Отключить анонсы в этом чате: /changelog_post</i>");
     Some(out)
 }
 
@@ -238,8 +234,11 @@ mod tests {
 
     #[test]
     fn parses_changelog_and_formats_recent_releases() {
-        let html = format_recent_changelog(3);
-        assert!(html.contains("Последние обновления Ironscribe"));
+        let html = format_recent_changelog(2);
+        assert!(html.contains("<b>v0.4.0</b>"));
+        assert_eq!(html.matches("<b>v").count(), 2);
+        assert!(!html.contains('📜'));
+        assert!(!html.contains('✨'));
         assert!(html.contains("Полный список изменений"));
     }
 

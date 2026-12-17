@@ -16,7 +16,7 @@ use dnd_domain::event::{GameEvent, TurnSnapshot};
 use dnd_domain::memory::{EpisodeSummary, EpistemicEntry, EpistemicStatus};
 use dnd_domain::model::{
     Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet, CombatMode,
-    Item, Locale, RollId, RulesetKind, TurnNumber, TurnTriggerMode, UserId,
+    Condition, Item, Locale, RollId, RulesetKind, TurnNumber, TurnTriggerMode, UserId,
 };
 use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
@@ -58,6 +58,10 @@ pub struct WindowResolution {
     pub roll_summaries: Vec<String>,
     pub next_scene_id: String,
     pub next_window: Option<ActionWindow>,
+    pub is_campaign_finished: bool,
+    pub state_changes: Vec<String>,
+    pub next_scene_title: Option<String>,
+    pub next_scene_seed: Option<String>,
     pub summary: Option<EpisodeSummary>,
 }
 
@@ -565,6 +569,12 @@ impl TurnCoordinator {
             .await?
             .ok_or(EngineError::NoOpenWindow)?;
 
+        let current_is_finale = self
+            .scenario
+            .scenes
+            .get(&SceneId(current.scene_id.clone()))
+            .is_some_and(|node| node.is_finale);
+
         // Idempotent CAS transition Open -> Closing so failed LLM calls don't strand the campaign.
         let mut window = loop {
             let mut candidate = current.clone();
@@ -665,8 +675,15 @@ impl TurnCoordinator {
             .collect();
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
+        let mut state_changes: Vec<String> = Vec::new();
         let (narration, next_scene, entries) = match self
-            .dm_resolution_loop(&campaign, &window, &roll_summaries, prev_summary.as_ref())
+            .dm_resolution_loop(
+                &campaign,
+                &window,
+                &roll_summaries,
+                prev_summary.as_ref(),
+                &mut state_changes,
+            )
             .await
         {
             Ok(res) => res,
@@ -717,9 +734,12 @@ impl TurnCoordinator {
         let mut updated_campaign = campaign.clone();
         updated_campaign.next_turn();
         let _ = self.storage.upsert_campaign(&updated_campaign).await?;
+        let is_campaign_finished = current_is_finale;
         let mut next_window = None;
-        if let Some(node) = self.scenario.scenes.get(&SceneId(next_scene_id.clone()))
-            && !node.is_finale
+        let mut next_scene_title = None;
+        let mut next_scene_seed = None;
+        if !is_campaign_finished
+            && let Some(node) = self.scenario.scenes.get(&SceneId(next_scene_id.clone()))
         {
             let requires_vote = node.edges.iter().any(|edge| edge.requires_vote);
             let slots: BTreeMap<UserId, PlayerSlotState> = campaign
@@ -756,6 +776,10 @@ impl TurnCoordinator {
             } else {
                 WindowKind::Action
             };
+            if next_scene_id != window.scene_id {
+                next_scene_title = Some(node.title.clone());
+                next_scene_seed = Some(node.prompt_seed.clone());
+            }
             next_window = Some(
                 self.open_window(
                     campaign_id,
@@ -776,6 +800,10 @@ impl TurnCoordinator {
             roll_summaries,
             next_scene_id,
             next_window,
+            is_campaign_finished,
+            state_changes,
+            next_scene_title,
+            next_scene_seed,
             summary: Some(summary),
         })
     }
@@ -787,8 +815,10 @@ impl TurnCoordinator {
         window: &ActionWindow,
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
+        state_changes: &mut Vec<String>,
     ) -> Result<(String, Option<String>, Vec<EpistemicEntry>), EngineError> {
-        let system = self.dm_system_prompt(&window.scene_id, roll_summaries, prev_summary);
+        let heroes = self.storage.list_characters(&campaign.id).await?;
+        let system = self.dm_system_prompt(&window.scene_id, roll_summaries, prev_summary, &heroes);
         let mut messages = vec![
             ChatMessage {
                 role: "system".into(),
@@ -852,10 +882,19 @@ impl TurnCoordinator {
                             ));
                             continue;
                         };
+                        let old_hp = sheet.hp_current;
                         let hp = (i64::from(sheet.hp_current) + i64::from(delta))
                             .clamp(0, i64::from(sheet.hp_max));
                         sheet.hp_current = i32::try_from(hp).unwrap_or(sheet.hp_current);
-                        self.storage.upsert_character(&sheet).await?;
+                        let new_hp = sheet.hp_current;
+                        let actual_delta = new_hp - old_hp;
+                        if actual_delta != 0 {
+                            state_changes.push(format!(
+                                "{}: HP {old_hp} -> {new_hp}/{} ({actual_delta:+})",
+                                sheet.name, sheet.hp_max
+                            ));
+                            self.storage.upsert_character(&sheet).await?;
+                        }
                         messages.push(tool_message(
                             call,
                             &json!({ "ok": true, "hp_current": sheet.hp_current }),
@@ -890,6 +929,7 @@ impl TurnCoordinator {
                             ));
                             continue;
                         };
+                        state_changes.push(format!("{}: +{name} x{quantity}", sheet.name));
                         match sheet.inventory.iter_mut().find(|item| item.name == name) {
                             Some(item) => item.quantity = item.quantity.saturating_add(quantity),
                             None => sheet.inventory.push(Item {
@@ -899,6 +939,69 @@ impl TurnCoordinator {
                             }),
                         }
                         self.storage.upsert_character(&sheet).await?;
+                        messages.push(tool_message(call, &json!({ "ok": true })));
+                    }
+                    "set_condition" => {
+                        let Ok(user) = arg_user(call) else {
+                            messages.push(tool_message(call, &json!({ "error": "invalid user" })));
+                            continue;
+                        };
+                        let Some(cond) = call
+                            .arguments
+                            .get("condition")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "condition required" }),
+                            ));
+                            continue;
+                        };
+                        let Some(active) = call.arguments.get("active").and_then(Value::as_bool)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "active required" })));
+                            continue;
+                        };
+                        let Ok(mut sheet) = self.find_character(&campaign.id, user).await else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "character not found" }),
+                            ));
+                            continue;
+                        };
+                        let Ok(parsed) = serde_json::from_value::<Condition>(Value::String(
+                            cond.to_ascii_lowercase(),
+                        )) else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "unknown condition" })));
+                            continue;
+                        };
+                        let mut changed = false;
+                        if active {
+                            if !sheet.conditions.contains(&parsed) {
+                                sheet.conditions.push(parsed);
+                                state_changes.push(format!(
+                                    "{}: +состояние {}",
+                                    sheet.name,
+                                    condition_label_ru(parsed)
+                                ));
+                                changed = true;
+                            }
+                        } else if let Some(idx) = sheet.conditions.iter().position(|c| *c == parsed)
+                        {
+                            sheet.conditions.remove(idx);
+                            state_changes.push(format!(
+                                "{}: снято состояние {}",
+                                sheet.name,
+                                condition_label_ru(parsed)
+                            ));
+                            changed = true;
+                        }
+                        if changed {
+                            self.storage.upsert_character(&sheet).await?;
+                        }
                         messages.push(tool_message(call, &json!({ "ok": true })));
                     }
                     "advance_scene" => {
@@ -974,13 +1077,16 @@ impl TurnCoordinator {
         scene_id: &str,
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
+        heroes: &[CharacterSheet],
     ) -> String {
         use std::fmt::Write;
+        let node = self.scenario.scenes.get(&SceneId(scene_id.to_string()));
+        let is_finale = node.is_some_and(|n| n.is_finale);
         let mut out = format!(
             "Ты ДМ игры Ironscribe (D&D 5e, SRD 2024, русский язык). Сценарий: «{}».\n",
             self.scenario.title
         );
-        if let Some(node) = self.scenario.scenes.get(&SceneId(scene_id.to_string())) {
+        if let Some(node) = node {
             let _ = writeln!(out, "Текущая сцена: {}. {}", node.title, node.prompt_seed);
             if !node.clues.is_empty() {
                 let _ = writeln!(out, "Улики: {}.", node.clues.join("; "));
@@ -991,6 +1097,27 @@ impl TurnCoordinator {
                     let _ = writeln!(out, "- {} -> «{}»", edge.label, edge.to.0);
                 }
             }
+        }
+        if !heroes.is_empty() {
+            out.push_str("Герои партии (используй user_id в инструментах):\n");
+            for sheet in heroes {
+                let conds = if sheet.conditions.is_empty() {
+                    "нет".to_string()
+                } else {
+                    sheet
+                        .conditions
+                        .iter()
+                        .map(|c| format!("{c:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(
+                    out,
+                    "- user_id={}: {} (HP {}/{}, AC {}, состояния: {})",
+                    sheet.owner.0, sheet.name, sheet.hp_current, sheet.hp_max, sheet.ac, conds
+                );
+            }
+            out.push('\n');
         }
         if let Some(summary) = prev_summary {
             let _ = writeln!(
@@ -1012,10 +1139,18 @@ impl TurnCoordinator {
                 roll_summaries.join("; ")
             }
         );
-        out.push_str(
-            "Разреши исход через инструменты (change_hp, grant_item, advance_scene, \
-             record_epistemic_entry), затем закончи короткой сценой с вопросом «Что делаете?».\n",
-        );
+        if is_finale {
+            out.push_str(
+                "Это ФИНАЛЬНАЯ сцена ваншота! Примени нужные change_hp/set_condition/record_epistemic_entry, \
+                 разреши кульминацию и напиши яркий эпилог с судьбой пропавших учеников и героев. \
+                 НЕ задавай в конце вопрос «Что делаете?».\n",
+            );
+        } else {
+            out.push_str(
+                "Разреши исход через инструменты (change_hp, grant_item, set_condition, advance_scene, \
+                 record_epistemic_entry), затем закончи короткой сценой с вопросом «Что делаете?».\n",
+            );
+        }
         out
     }
 
@@ -1102,10 +1237,10 @@ fn dm_tools() -> Vec<ToolDefinition> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "user": { "type": "integer" },
+                    "user_id": { "type": "integer" },
                     "delta": { "type": "integer" }
                 },
-                "required": ["user", "delta"]
+                "required": ["user_id", "delta"]
             }),
         },
         ToolDefinition {
@@ -1114,11 +1249,31 @@ fn dm_tools() -> Vec<ToolDefinition> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "user": { "type": "integer" },
+                    "user_id": { "type": "integer" },
                     "name": { "type": "string" },
                     "quantity": { "type": "integer" }
                 },
-                "required": ["user", "name"]
+                "required": ["user_id", "name"]
+            }),
+        },
+        ToolDefinition {
+            name: "set_condition".into(),
+            description: "Добавить или снять состояние персонажа игрока.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "user_id": { "type": "integer" },
+                    "condition": {
+                        "type": "string",
+                        "enum": [
+                            "Blinded", "Charmed", "Deafened", "Exhaustion", "Frightened",
+                            "Grappled", "Incapacitated", "Invisible", "Paralyzed", "Petrified",
+                            "Poisoned", "Prone", "Restrained", "Stunned", "Unconscious"
+                        ]
+                    },
+                    "active": { "type": "boolean" }
+                },
+                "required": ["user_id", "condition", "active"]
             }),
         },
         ToolDefinition {
@@ -1190,6 +1345,7 @@ fn parse_stakes(args: &Value, source_message_id: i64) -> StakesProposal {
 fn arg_user(call: &ToolCall) -> Result<UserId, EngineError> {
     call.arguments
         .get("user")
+        .or_else(|| call.arguments.get("user_id"))
         .and_then(Value::as_i64)
         .map(UserId)
         .ok_or_else(|| EngineError::InvalidToolArgs(format!("{}: user required", call.id)))
@@ -1209,6 +1365,26 @@ const fn status_label(status: EpistemicStatus) -> &'static str {
         EpistemicStatus::ObservedFact => "[Факт]",
         EpistemicStatus::Hypothesis => "[Предположение]",
         EpistemicStatus::OpenQuestion => "[Открытый вопрос]",
+    }
+}
+
+const fn condition_label_ru(cond: Condition) -> &'static str {
+    match cond {
+        Condition::Blinded => "Ослеплен",
+        Condition::Charmed => "Очарован",
+        Condition::Deafened => "Оглушен (глухота)",
+        Condition::Exhaustion => "Истощение",
+        Condition::Frightened => "Испуган",
+        Condition::Grappled => "Схвачен",
+        Condition::Incapacitated => "Недееспособен",
+        Condition::Invisible => "Невидим",
+        Condition::Paralyzed => "Парализован",
+        Condition::Petrified => "Окаменел",
+        Condition::Poisoned => "Отравлен",
+        Condition::Prone => "Сбит с ног",
+        Condition::Restrained => "Опутан",
+        Condition::Stunned => "Ошеломлен",
+        Condition::Unconscious => "Без сознания",
     }
 }
 
@@ -1364,5 +1540,182 @@ mod tests {
             open.slots.get(&UserId(2)),
             Some(PlayerSlotState::Pending)
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn full_oneshot_reaches_finale_and_finishes() {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let scenario = starter_oneshot_ashen_dawn();
+
+        // Build path from start to finale by always picking the first edge.
+        let mut path: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut cursor = scenario
+            .scenes
+            .values()
+            .find(|n| n.is_start)
+            .expect("start")
+            .id
+            .0
+            .clone();
+        while !scenario.scenes[&SceneId(cursor.clone())].is_finale {
+            let node = &scenario.scenes[&SceneId(cursor.clone())];
+            let edge = &node.edges[0];
+            let vote_opt = node
+                .edges
+                .iter()
+                .any(|e| e.requires_vote)
+                .then(|| edge.to.0.clone());
+            path.push((cursor.clone(), edge.to.0.clone(), vote_opt));
+            cursor = edge.to.0.clone();
+        }
+        let finale_id = cursor;
+
+        let mut responses = Vec::new();
+        for (_from, to, vote_opt) in &path {
+            if vote_opt.is_none() {
+                responses.push(CompletionResponse {
+                    text: None,
+                    tool_calls: vec![tool_call(
+                        "s1",
+                        "propose_stakes",
+                        json!({
+                            "understood_intent": "Двигаться вперед",
+                            "formula": "1d20+2",
+                            "dc": 10,
+                            "failure_cost": "Задержка",
+                            "safe_fallback": "Обойти"
+                        }),
+                    )],
+                    input_tokens: 10,
+                    output_tokens: 10,
+                });
+            }
+            responses.push(CompletionResponse {
+                text: None,
+                tool_calls: vec![tool_call("a1", "advance_scene", json!({ "to": to }))],
+                input_tokens: 10,
+                output_tokens: 10,
+            });
+            responses.push(CompletionResponse {
+                text: Some(format!("Переход к {to}. Что делаете?")),
+                tool_calls: vec![],
+                input_tokens: 10,
+                output_tokens: 10,
+            });
+        }
+        // Finale turn: stakes + change_hp + set_condition + epilogue.
+        responses.push(CompletionResponse {
+            text: None,
+            tool_calls: vec![tool_call(
+                "sf",
+                "propose_stakes",
+                json!({
+                    "understood_intent": "Сорвать ритуал",
+                    "formula": "1d20+4",
+                    "dc": 12,
+                    "failure_cost": "Ядовитый дым",
+                    "safe_fallback": "Отступить"
+                }),
+            )],
+            input_tokens: 10,
+            output_tokens: 10,
+        });
+        responses.push(CompletionResponse {
+            text: None,
+            tool_calls: vec![
+                tool_call("hp1", "change_hp", json!({ "user": 1, "delta": -3 })),
+                tool_call(
+                    "cond1",
+                    "set_condition",
+                    json!({ "user_id": 1, "condition": "Poisoned", "active": true }),
+                ),
+            ],
+            input_tokens: 10,
+            output_tokens: 10,
+        });
+        responses.push(CompletionResponse {
+            text: Some("Алтарь разрушен, ученики спасены. Финал.".into()),
+            tool_calls: vec![],
+            input_tokens: 10,
+            output_tokens: 10,
+        });
+
+        let llm = Arc::new(MockLlmProvider::new(responses));
+        let coordinator =
+            TurnCoordinator::new(storage.clone(), llm, "mock-dm".to_string(), scenario);
+        let (campaign, _) = coordinator
+            .start_oneshot(-999, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+
+        for (scene, target, vote_opt) in &path {
+            let open = storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(open.scene_id, *scene);
+            let res = if let Some(opt) = vote_opt {
+                coordinator
+                    .cast_vote(&campaign.id, UserId(1), opt, 2_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            } else {
+                coordinator
+                    .submit_action(&campaign.id, UserId(1), "вперед".into(), 10, 2_000)
+                    .await
+                    .unwrap();
+                coordinator
+                    .confirm_and_roll_now(&campaign.id, UserId(1), 3_000)
+                    .await
+                    .unwrap()
+                    .1
+                    .unwrap()
+            };
+            assert!(!res.is_campaign_finished);
+            assert_eq!(res.next_scene_id, *target);
+            assert!(res.next_window.is_some());
+        }
+
+        // Now finale window MUST be open and playable!
+        let open_finale = storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_finale.scene_id, finale_id);
+        coordinator
+            .submit_action(&campaign.id, UserId(1), "срываю ритуал".into(), 20, 4_000)
+            .await
+            .unwrap();
+        let (_, res) = coordinator
+            .confirm_and_roll_now(&campaign.id, UserId(1), 5_000)
+            .await
+            .unwrap();
+        let res = res.unwrap();
+        assert!(res.is_campaign_finished);
+        assert!(res.next_window.is_none());
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let hero = storage
+            .list_characters(&campaign.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.owner == UserId(1))
+            .unwrap();
+        assert_eq!(hero.hp_current, i32::from(hero.hp_max) - 3);
+        assert!(hero.conditions.contains(&Condition::Poisoned));
+        assert!(res.state_changes.iter().any(|s| s.contains("(-3)")));
+        assert!(res.state_changes.iter().any(|s| s.contains("Отравлен")));
     }
 }

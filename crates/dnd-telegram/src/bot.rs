@@ -491,11 +491,22 @@ async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMa
 }
 
 fn format_resolution(res: &WindowResolution) -> String {
-    let mut out = format!("<b>Итог окна</b>\n{}\n", escape_html(&res.narration));
+    let heading = if res.is_campaign_finished {
+        "<b>Партия завершена (финал)</b>"
+    } else {
+        "<b>Итог окна</b>"
+    };
+    let mut out = format!("{heading}\n{}\n", escape_html(&res.narration));
     if !res.roll_summaries.is_empty() {
         out.push_str("\n<b>Броски</b>\n");
         for line in &res.roll_summaries {
             let _ = writeln!(out, "- <code>{}</code>", escape_html(line));
+        }
+    }
+    if !res.state_changes.is_empty() {
+        out.push_str("\n<b>Состояние отряда</b>\n");
+        for change in &res.state_changes {
+            let _ = writeln!(out, "- {}", escape_html(change));
         }
     }
     if let Some(summary) = &res.summary {
@@ -505,7 +516,20 @@ fn format_resolution(res: &WindowResolution) -> String {
             summary.episode_number
         );
     }
-    if let Some(next) = &res.next_window {
+    if res.is_campaign_finished {
+        out.push_str(
+            "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
+        );
+    } else if let Some(next) = &res.next_window {
+        if next.kind == WindowKind::Action
+            && let Some(title) = res.next_scene_title.as_deref()
+        {
+            let _ = writeln!(out, "\n<b>Сцена: {}</b>", escape_html(title));
+            if let Some(seed) = res.next_scene_seed.as_deref() {
+                let _ = writeln!(out, "{}", escape_html(seed));
+            }
+            out.push_str("<b>Что делаете?</b> (ответьте реплаем на это сообщение)\n");
+        }
         let _ = writeln!(
             out,
             "Следующее окно ({}): до {}",
@@ -615,6 +639,7 @@ async fn send_resolution_with_buttons(
 }
 
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(skip_all, fields(chat_id = msg.chat.id.0))]
 pub async fn handle_command(
     bot: Bot,
     msg: Message,
@@ -660,7 +685,7 @@ pub async fn handle_command(
             return Ok(());
         }
         Command::Changelog => {
-            let sent = send_text_html(&bot, target, &format_recent_changelog(3), None).await?;
+            let sent = send_text_html(&bot, target, &format_recent_changelog(2), None).await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
@@ -1002,6 +1027,7 @@ pub async fn handle_command(
 }
 
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(skip_all, fields(chat_id = msg.chat.id.0))]
 pub async fn handle_reply_action(
     bot: Bot,
     msg: Message,
@@ -1121,6 +1147,7 @@ pub async fn handle_reply_action(
 }
 
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(skip_all)]
 pub async fn handle_callback(
     bot: Bot,
     q: CallbackQuery,

@@ -4,6 +4,25 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-18
+
+### Для пользователей
+
+- Стартовый ваншот теперь доигрывается до полноценного финального хода на чердаке «Кривого ключа» с эпилогом, итоговой сводкой и выгрузкой хроники через `/export`.
+- Мастер видит реальные HP, AC и состояния героев, автоматически меняет HP, предметы и состояния в ходе партии и показывает блок «Состояние отряда» в итоге каждого хода.
+- При переходе в новую сцену бот сразу показывает ее вводную и вопрос «Что делаете?».
+- Обновлен формат `/changelog` и анонсов релизов: спокойный стиль без лишних эмодзи и без предпросмотра ссылок.
+
+### Added
+
+- Playable finale window (`current_is_finale` checked before transition, `is_campaign_finished` flag, finale epilogue prompt, and party completion footer in Telegram).
+- Deterministic `set_condition` DM tool with Russian condition labels, party roster injection (`user_id`, HP, AC, conditions) into `dm_system_prompt`, and `state_changes` summary rendered in `format_resolution`.
+- `#[tracing::instrument]` spans on Telegram handlers for Tempo distributed tracing.
+
+### Changed
+
+- Disabled Telegram link previews (`LinkPreviewOptions { is_disabled: true }`) in `send_text_html` and switched `/changelog` (last 2 releases) and release announcements to the calm `slovobot-pro` format without emojis.
+
 ## [0.3.1] - 2026-12-18
 
 ### Для пользователей

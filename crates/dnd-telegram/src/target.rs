@@ -2,7 +2,8 @@
 
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatId, InlineKeyboardMarkup, InputFile, Message, MessageId, ParseMode, ThreadId, UserId,
+    ChatId, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, Message, MessageId, ParseMode,
+    ThreadId, UserId,
 };
 
 /// Destination chat plus optional Forum Topic thread id.
@@ -75,7 +76,15 @@ async fn dispatch_text(
     keyboard: Option<InlineKeyboardMarkup>,
     use_thread: bool,
 ) -> ResponseResult<Message> {
-    let mut req = bot.send_message(target.chat_id, text);
+    let mut req = bot
+        .send_message(target.chat_id, text)
+        .link_preview_options(LinkPreviewOptions {
+            is_disabled: true,
+            url: None,
+            prefer_small_media: false,
+            prefer_large_media: false,
+            show_above_text: false,
+        });
     if html {
         req = req.parse_mode(ParseMode::Html);
     }
