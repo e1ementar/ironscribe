@@ -533,10 +533,10 @@ def render_page(lang: str) -> str:
         <a href="{REPO_URL}">{html.escape(c['nav_github'])}</a>
       </nav>
       <div class="header-controls">
-        <div class="lang-switch" aria-label="Language">
+        <nav class="lang-switch" aria-label="Language">
           <a href="{en_href}" hreflang="en" lang="en"{en_current}>EN</a>
           <a href="{ru_href}" hreflang="ru" lang="ru"{ru_current}>RU</a>
-        </div>
+        </nav>
         <button id="theme-toggle" class="theme-btn" type="button" aria-pressed="false">{html.escape(c['theme_label'])}</button>
       </div>
     </div>
