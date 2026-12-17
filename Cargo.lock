@@ -632,6 +632,7 @@ dependencies = [
  "dnd-rules",
  "dnd-storage",
  "dnd-telegram",
+ "reqwest",
  "secrecy",
  "serde",
  "teloxide",
