@@ -63,7 +63,7 @@ zeroize = { version = "1", features = ["derive"] }
 base64 = "0.22"
 
 # i18n
-fluent-templates = "0.13"
+fluent-templates = "0.15"
 unic-langid = "0.9"
 
 # Config & Observability
