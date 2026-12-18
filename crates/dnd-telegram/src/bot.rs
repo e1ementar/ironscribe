@@ -568,7 +568,8 @@ fn render_inline_dm(line: &str) -> String {
 }
 
 /// Safely render LLM DM prose into Telegram HTML: escapes `&`/`<`/`>`, drops
-/// `***`/`---` rules, converts `**bold**`, `*italic*`, and inline code.
+/// `***`/`---` rules, converts `**bold**`, `*italic*`, inline code, and
+/// `#`/`##`/`###` headings into bold lines.
 #[must_use]
 pub fn render_dm_html(input: &str) -> String {
     input
@@ -576,6 +577,14 @@ pub fn render_dm_html(input: &str) -> String {
         .map(|line| {
             if matches!(line.trim(), "***" | "---") {
                 String::new()
+            } else if let Some(inner) = line
+                .trim_start()
+                .strip_prefix("### ")
+                .or_else(|| line.trim_start().strip_prefix("## "))
+                .or_else(|| line.trim_start().strip_prefix("# "))
+            {
+                let cleaned = inner.replace("**", "");
+                format!("<b>{}</b>", render_inline_dm(&cleaned))
             } else {
                 render_inline_dm(line)
             }
@@ -1603,10 +1612,7 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
             }
         };
         for res in &resolutions {
-            let Some(campaign_id) = res.summary.as_ref().map(|summary| &summary.campaign_id) else {
-                continue;
-            };
-            let Ok(Some(campaign)) = storage.get_campaign(campaign_id).await else {
+            let Ok(Some(campaign)) = storage.get_campaign(&res.campaign_id).await else {
                 continue;
             };
             ctx.metrics.record_window_closed(WindowCloseLabel::Timeout);
@@ -1798,6 +1804,19 @@ mod tests {
     }
 
     #[test]
+    fn render_dm_html_converts_heading_lines_to_bold() {
+        assert_eq!(render_dm_html("### Эпилог"), "<b>Эпилог</b>");
+        assert_eq!(
+            render_dm_html("# Итог\n## Партия\n### Эпилог & финал"),
+            "<b>Итог</b>\n<b>Партия</b>\n<b>Эпилог &amp; финал</b>"
+        );
+        assert_eq!(
+            render_dm_html("## **Важное** заголовок"),
+            "<b>Важное заголовок</b>"
+        );
+    }
+
+    #[test]
     fn transition_has_one_action_invitation_and_uses_only_the_player_intro() {
         let next = ActionWindow {
             id: WindowId("next".into()),
@@ -1814,6 +1833,7 @@ mod tests {
         };
         let mut result = WindowResolution {
             window_id: WindowId("closed".into()),
+            campaign_id: CampaignId("campaign".into()),
             narration: "Вы сворачиваете под арку.\n**Что делаете?**".into(),
             roll_summaries: Vec::new(),
             next_scene_id: next.scene_id.clone(),
