@@ -84,6 +84,13 @@ pub enum GameEvent {
         before: String,
         after: String,
     },
+    ClockAdvanced {
+        campaign_id: CampaignId,
+        clock_name: String,
+        new_value: u8,
+        max_value: u8,
+        reason: String,
+    },
 }
 
 impl GameEvent {
@@ -101,7 +108,8 @@ impl GameEvent {
             | Self::SpellSlotSpent { campaign_id, .. }
             | Self::SceneChanged { campaign_id, .. }
             | Self::DmWhisperSent { campaign_id, .. }
-            | Self::ManualOverride { campaign_id, .. } => campaign_id,
+            | Self::ManualOverride { campaign_id, .. }
+            | Self::ClockAdvanced { campaign_id, .. } => campaign_id,
         }
     }
 }

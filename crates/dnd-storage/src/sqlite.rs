@@ -7,13 +7,13 @@ use chrono::Utc;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{Campaign, CampaignId, CharacterId, CharacterSheet, TurnNumber, UserId};
-use dnd_domain::window::ActionWindow;
+use dnd_domain::window::{ActionWindow, WindowStatus};
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use crate::{
-    LoreHit, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64, window_kind_str,
-    window_status_str, window_write_error,
+    LoreHit, PendingDelivery, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64,
+    window_kind_str, window_status_str, window_write_error,
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -157,6 +157,32 @@ impl UiCallbackRow {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct PendingDeliveryRow {
+    id: String,
+    campaign_id: String,
+    chat_id: i64,
+    thread_id: Option<i32>,
+    payload_json: String,
+    attempts: i64,
+    next_attempt_at_ms: i64,
+}
+
+impl PendingDeliveryRow {
+    fn into_domain(self) -> Result<PendingDelivery> {
+        Ok(PendingDelivery {
+            id: self.id,
+            campaign_id: CampaignId(self.campaign_id),
+            chat_id: self.chat_id,
+            thread_id: self.thread_id,
+            payload_json: serde_json::from_str(&self.payload_json)?,
+            attempts: u32::try_from(self.attempts)
+                .map_err(|_| StorageError::OutOfRange(i128::from(self.attempts)))?,
+            next_attempt_at_ms: to_u64(self.next_attempt_at_ms)?,
+        })
+    }
+}
+
 fn fts_match_query(query: &str) -> String {
     query
         .split_whitespace()
@@ -269,6 +295,118 @@ impl Storage for SqliteStorage {
             campaign.version += 1;
         }
         Ok(campaign)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_oneshot(
+        &self,
+        campaign: &Campaign,
+        hero: &CharacterSheet,
+        window: &ActionWindow,
+        previous: Option<&Campaign>,
+        replaced: Option<&ActionWindow>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT id, version FROM campaigns WHERE telegram_chat_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(campaign.telegram_chat_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_ref().map(|(id, v)| (id.as_str(), *v))
+            != previous.map(|p| (p.id.0.as_str(), p.version))
+        {
+            return Err(StorageError::OneshotChanged);
+        }
+
+        if let Some(old) = replaced {
+            let mut closed = old.clone();
+            closed.status = WindowStatus::Closed;
+            closed.version += 1;
+            let result = sqlx::query(
+                "UPDATE action_windows SET status = 'closed', window_json = ?1,
+                     version = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?3 AND campaign_id = ?4
+                   AND status = 'open' AND version = ?5",
+            )
+            .bind(serde_json::to_string(&closed)?)
+            .bind(closed.version)
+            .bind(&old.id.0)
+            .bind(&old.campaign_id.0)
+            .bind(old.version)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(StorageError::OneshotChanged);
+            }
+        } else if let Some(previous) = previous {
+            let active: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM action_windows WHERE campaign_id = ?1
+                 AND status IN ('open', 'closing') LIMIT 1",
+            )
+            .bind(&previous.id.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if active.is_some() {
+                return Err(StorageError::OneshotChanged);
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO campaigns
+                (id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id,
+                 members_json, turn, version, initiative_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&campaign.id.0)
+        .bind(campaign.telegram_chat_id)
+        .bind(campaign.telegram_thread_id)
+        .bind(&campaign.name)
+        .bind(serde_json::to_string(&campaign.settings)?)
+        .bind(campaign.owner.0)
+        .bind(serde_json::to_string(&campaign.members)?)
+        .bind(i64::from(campaign.turn.0))
+        .bind(campaign.version)
+        .bind(serde_json::to_string(&campaign.initiative_order)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&hero.id.0)
+        .bind(&hero.campaign_id.0)
+        .bind(hero.owner.0)
+        .bind(serde_json::to_string(hero)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&window.id.0)
+        .bind(&window.campaign_id.0)
+        .bind(&window.scene_id)
+        .bind(window_kind_str(window.kind))
+        .bind(to_i64(window.deadline_ms)?)
+        .bind(window.version)
+        .bind(serde_json::to_string(window)?)
+        .execute(&mut *tx)
+        .await?;
+        let event = GameEvent::TurnStarted {
+            campaign_id: campaign.id.clone(),
+            turn: campaign.turn,
+            actor: hero.id.clone(),
+        };
+        sqlx::query("INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES (?1, ?2, ?3)")
+            .bind(&campaign.id.0)
+            .bind(to_i64(window.opens_at_ms)?)
+            .bind(serde_json::to_string(&event)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>> {
@@ -584,6 +722,35 @@ impl Storage for SqliteStorage {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
+    async fn get_last_closed_window(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<ActionWindow>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT window_json FROM action_windows WHERE campaign_id = ?1 AND status = 'closed'
+             ORDER BY json_extract(window_json, '$.opens_at_ms') DESC, updated_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
+        let scene_id = sqlx::query_scalar(
+            "SELECT scene_id FROM action_windows WHERE campaign_id = ?1
+              ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
+                       json_extract(window_json, '$.opens_at_ms') DESC,
+                       updated_at DESC, id DESC
+              LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(scene_id)
+    }
+
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT window_json FROM action_windows
@@ -668,6 +835,24 @@ impl Storage for SqliteStorage {
         .await?
         .map(UiCallbackRow::into_domain)
         .transpose()
+    }
+
+    async fn consume_oneshot_confirmation(
+        &self,
+        token: &str,
+        user: UserId,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM ui_callbacks WHERE token = ?1 AND user_id = ?2
+             AND expires_at_ms > ?3 AND action_kind = 'replace_oneshot'",
+        )
+        .bind(token)
+        .bind(user.0)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64> {
@@ -978,6 +1163,69 @@ impl Storage for SqliteStorage {
         .await?;
         Ok(())
     }
+
+    async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pending_deliveries
+                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&delivery.id)
+        .bind(&delivery.campaign_id.0)
+        .bind(delivery.chat_id)
+        .bind(delivery.thread_id)
+        .bind(serde_json::to_string(&delivery.payload_json)?)
+        .bind(i64::from(delivery.attempts))
+        .bind(to_i64(delivery.next_attempt_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_due_deliveries(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>> {
+        let rows = sqlx::query_as::<_, PendingDeliveryRow>(
+            "SELECT id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms
+               FROM pending_deliveries
+              WHERE next_attempt_at_ms <= ?1 AND attempts < ?2
+              ORDER BY next_attempt_at_ms ASC
+              LIMIT ?3",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(i64::from(max_attempts))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(PendingDeliveryRow::into_domain)
+            .collect()
+    }
+
+    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pending_deliveries WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET attempts = attempts + 1, next_attempt_at_ms = ?2
+              WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(to_i64(next_attempt_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1227,6 +1475,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_confirmation_requires_the_issuer_and_is_single_use() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-restart", 4005);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        let callback = UiCallback {
+            token: "restart-test".into(),
+            campaign_id: campaign.id,
+            user_id: UserId(42),
+            action_kind: "replace_oneshot".into(),
+            payload: serde_json::json!({}),
+            expires_at_ms: 2_000,
+        };
+        storage.put_ui_callback(&callback).await.unwrap();
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, UserId(7), 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 2_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 1_001)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn current_scene_survives_reopening_the_database() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+
+        let path = std::env::temp_dir().join(format!("ironscribe-{}.db", uuid::Uuid::new_v4()));
+        let path = path.to_str().unwrap();
+        let mut storage = SqliteStorage::new(path).await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let campaign = campaign_fixture("camp-map", 4100);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        assert_eq!(
+            storage.get_current_scene_id(&campaign.id).await.unwrap(),
+            None,
+        );
+
+        for (index, scene_id) in ["tavern", "west-arch", "ambush", "negotiation", "finale"]
+            .into_iter()
+            .enumerate()
+        {
+            let opens_at_ms = index as u64 * 1_000;
+            let mut window = storage
+                .upsert_window(&ActionWindow {
+                    id: WindowId(format!("map-{index}")),
+                    campaign_id: campaign.id.clone(),
+                    scene_id: scene_id.to_owned(),
+                    kind: WindowKind::Action,
+                    status: WindowStatus::Open,
+                    opens_at_ms,
+                    deadline_ms: opens_at_ms + 1_000,
+                    version: 1,
+                    scoreboard_message_id: None,
+                    slots: BTreeMap::new(),
+                    vote: None,
+                })
+                .await
+                .unwrap();
+
+            storage.pool.close().await;
+            storage = SqliteStorage::new(path).await.unwrap();
+            assert_eq!(
+                storage
+                    .get_current_scene_id(&campaign.id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(scene_id),
+            );
+            window.status = WindowStatus::Closed;
+            storage.upsert_window(&window).await.unwrap();
+        }
+
+        storage.pool.close().await;
+        storage = SqliteStorage::new(path).await.unwrap();
+        assert_eq!(
+            storage
+                .get_current_scene_id(&campaign.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("finale"),
+        );
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn windows_episode_summaries_and_ui_callbacks() {
         use dnd_domain::memory::{EpistemicEntry, EpistemicStatus};
         use dnd_domain::window::{PlayerSlotState, WindowId, WindowKind, WindowStatus};
@@ -1416,5 +1777,88 @@ mod tests {
         assert_eq!(updated.auto_cleanup_secs, 120);
         assert!(!updated.changelog_enabled);
         assert_eq!(updated.last_announced_version.as_deref(), Some("0.3.0"));
+    }
+
+    #[tokio::test]
+    async fn pending_deliveries_enqueue_retry_and_ack() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-outbox", 6006);
+        storage.upsert_campaign(&campaign).await.unwrap();
+
+        let first = PendingDelivery {
+            id: "win-42:msg-1".to_owned(),
+            campaign_id: campaign.id.clone(),
+            chat_id: 6006,
+            thread_id: Some(77),
+            payload_json: serde_json::json!({"text": "первое сообщение"}),
+            attempts: 0,
+            next_attempt_at_ms: 1_000,
+        };
+        let second = PendingDelivery {
+            id: "win-42:msg-2".to_owned(),
+            campaign_id: campaign.id.clone(),
+            chat_id: 6006,
+            thread_id: None,
+            payload_json: serde_json::json!({"text": "второе сообщение"}),
+            attempts: 0,
+            next_attempt_at_ms: 500,
+        };
+
+        // Idempotent enqueue: repeating the same id keeps exactly one row.
+        storage.enqueue_pending_delivery(&first).await.unwrap();
+        storage.enqueue_pending_delivery(&first).await.unwrap();
+        storage.enqueue_pending_delivery(&second).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_deliveries")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        // Nothing is due before the earliest deadline.
+        assert_eq!(
+            storage.list_due_deliveries(499, 5, 10).await.unwrap().len(),
+            0
+        );
+
+        // Due rows come back ordered by next_attempt_at_ms; limit is honored.
+        let due = storage.list_due_deliveries(1_000, 5, 10).await.unwrap();
+        assert_eq!(due, vec![second.clone(), first.clone()]);
+        assert_eq!(
+            storage.list_due_deliveries(1_000, 5, 1).await.unwrap(),
+            vec![second.clone()]
+        );
+
+        // Failure bumps attempts and reschedules the delivery.
+        storage
+            .mark_delivery_failed("win-42:msg-1", 2_500)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.list_due_deliveries(2_499, 5, 10).await.unwrap(),
+            vec![second]
+        );
+        let due = storage.list_due_deliveries(2_500, 5, 10).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[1].id, "win-42:msg-1");
+        assert_eq!(due[1].attempts, 1);
+        assert_eq!(due[1].next_attempt_at_ms, 2_500);
+
+        // max_attempts cutoff filters the exhausted row out.
+        let due = storage.list_due_deliveries(2_500, 1, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "win-42:msg-2");
+
+        // Success ack removes the row for good (second ack is a no-op).
+        storage
+            .mark_delivery_succeeded("win-42:msg-1")
+            .await
+            .unwrap();
+        storage
+            .mark_delivery_succeeded("win-42:msg-1")
+            .await
+            .unwrap();
+        let remaining = storage.list_due_deliveries(5_000, 5, 10).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "win-42:msg-2");
     }
 }

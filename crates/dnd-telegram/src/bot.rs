@@ -15,13 +15,15 @@ use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::UserId;
+use dnd_domain::model::{Campaign, CampaignRole, UserId};
+use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
-    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset,
+    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
 };
-use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
+use dnd_engine::coordinator::{EngineError, SubmitOutcome, TurnCoordinator, WindowResolution};
+use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
-use dnd_storage::UiCallback;
+use dnd_storage::{PendingDelivery, UiCallback};
 use dnd_telemetry::{
     ChatTypeLabel, CommandLabel, MembershipEventLabel, Metrics, OutcomeLabel, UpdateKind,
     WindowCloseLabel, log_biz_event,
@@ -37,8 +39,16 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+const ONESHOT_CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
+const CANCEL_ONESHOT_PREFIX: &str = "cancel-oneshot:";
 const SWEEP_INTERVAL_MS: u64 = 30_000;
 const TELEGRAM_MAX_CHARS: usize = 4000;
+const MAX_DELIVERY_ATTEMPTS: u32 = 10;
+const DELIVERY_RETRY_BASE_MS: u64 = 30_000;
+
+fn delivery_retry_delay_ms(attempts: u32) -> u64 {
+    DELIVERY_RETRY_BASE_MS.saturating_mul(1_u64 << attempts.min(5))
+}
 
 const WELCOME: &str = concat!(
     "<b>Привет! Я Ironscribe, ведущий для вашей игры в D&amp;D прямо в Telegram.</b>\n\n",
@@ -280,10 +290,16 @@ fn friendly_error_message(err: &str) -> &'static str {
         "Ты еще не в партии. Нажми кнопку героя или введи /join."
     } else if err.contains("window is not open") || err.contains("no open") {
         "Это окно уже закрыто или обновлено. Проверь /status."
+    } else if err.contains("current oneshot changed") {
+        "Партия или окно уже изменились. Проверь /status."
+    } else if err.contains("oneshot is still resolving") {
+        "Текущее окно ещё подводит итог. Дождись ответа мастера."
+    } else if err.contains("only a campaign DM") {
+        "Заменить текущую партию может только её ведущий."
     } else if err.contains("paused") {
         "Твой персонаж сейчас на паузе. Вернуться: /resume."
     } else if err.contains("already locked") {
-        "Бросок по этому действию уже зафиксирован."
+        "Бросок по этому действию уже зафиксирован. Посмотри /status, кого еще ждет окно (или дождись доставки итога)."
     } else {
         "Не удалось выполнить действие. Проверь /status и попробуй еще раз."
     }
@@ -558,7 +574,8 @@ fn render_inline_dm(line: &str) -> String {
 }
 
 /// Safely render LLM DM prose into Telegram HTML: escapes `&`/`<`/`>`, drops
-/// `***`/`---` rules, converts `**bold**`, `*italic*`, and inline code.
+/// `***`/`---` rules, converts `**bold**`, `*italic*`, inline code, and
+/// `#`/`##`/`###` headings into bold lines.
 #[must_use]
 pub fn render_dm_html(input: &str) -> String {
     input
@@ -566,6 +583,14 @@ pub fn render_dm_html(input: &str) -> String {
         .map(|line| {
             if matches!(line.trim(), "***" | "---") {
                 String::new()
+            } else if let Some(inner) = line
+                .trim_start()
+                .strip_prefix("### ")
+                .or_else(|| line.trim_start().strip_prefix("## "))
+                .or_else(|| line.trim_start().strip_prefix("# "))
+            {
+                let cleaned = inner.replace("**", "");
+                format!("<b>{}</b>", render_inline_dm(&cleaned))
             } else {
                 render_inline_dm(line)
             }
@@ -574,13 +599,38 @@ pub fn render_dm_html(input: &str) -> String {
         .join("\n")
 }
 
+fn without_turn_invitation(narration: &str) -> &str {
+    let narration = narration.trim_end();
+    ["Что делаете?", "Что делаешь?", "Что делаете дальше?"]
+        .into_iter()
+        .find_map(|prompt| {
+            let prefix = narration.strip_suffix(prompt).or_else(|| {
+                narration
+                    .strip_suffix("**")?
+                    .strip_suffix(prompt)?
+                    .strip_suffix("**")
+            })?;
+            let text = prefix.trim_end();
+            // Keep questions spoken by NPCs, such as a line ending in a quotation mark.
+            (text.is_empty() || prefix.ends_with('\n') || text.ends_with(['.', '!', '?']))
+                .then_some(text)
+        })
+        .unwrap_or(narration)
+}
+
 fn format_resolution(res: &WindowResolution) -> String {
     let heading = if res.is_campaign_finished {
         "<b>Партия завершена (финал)</b>"
     } else {
         "<b>Итог окна</b>"
     };
-    let mut out = format!("{heading}\n{}\n", render_dm_html(&res.narration));
+    let mut out = format!(
+        "{heading}\n{}\n",
+        render_dm_html(without_turn_invitation(&res.narration))
+    );
+    if let Some(intro) = res.next_scene_intro.as_deref() {
+        let _ = writeln!(out, "\n{}", escape_html(intro));
+    }
     if !res.roll_summaries.is_empty() {
         out.push_str("\n<b>Броски</b>\n");
         for line in &res.roll_summaries {
@@ -605,21 +655,15 @@ fn format_resolution(res: &WindowResolution) -> String {
             "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
         );
     } else if let Some(next) = &res.next_window {
-        if next.kind == WindowKind::Action
-            && let Some(title) = res.next_scene_title.as_deref()
-        {
-            let _ = writeln!(out, "\n<b>Сцена: {}</b>", escape_html(title));
-            if let Some(seed) = res.next_scene_seed.as_deref() {
-                let _ = writeln!(out, "{}", escape_html(seed));
-            }
-            out.push_str("<b>Что делаете?</b> (ответьте реплаем на это сообщение)\n");
-        }
         let _ = writeln!(
             out,
             "Следующее окно ({}): до {}",
             kind_label(next.kind),
             fmt_msk(next.deadline_ms)
         );
+        if next.kind == WindowKind::Action {
+            out.push_str("\n<b>Что делаете?</b> (ответьте реплаем на это сообщение)");
+        }
     }
     out
 }
@@ -673,6 +717,103 @@ async fn build_join_keyboard(
         row.push(InlineKeyboardButton::callback(label, token));
     }
     Ok(InlineKeyboardMarkup::new(vec![row]))
+}
+
+async fn send_started_oneshot(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    now: u64,
+) -> ResponseResult<()> {
+    let mut text = format!(
+        "<b>Ваншот «{}» запущен.</b>\n\n",
+        escape_html(&campaign.name)
+    );
+    if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
+        let _ = writeln!(
+            text,
+            "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
+            escape_html(title),
+            escape_html(seed),
+        );
+    }
+    text.push_str(
+        "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
+    );
+    let names = load_player_names(ctx, &campaign.id).await;
+    text.push_str(&format_scoreboard(window, &names));
+    let keyboard = match build_join_keyboard(ctx, &campaign.id, now).await {
+        Ok(keyboard) => keyboard,
+        Err(err) => return report_error(bot, target, err).await,
+    };
+    send_text_html(bot, target, &text, Some(keyboard)).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_active_oneshot(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    user: UserId,
+    now: u64,
+) -> ResponseResult<()> {
+    let mut text = format!(
+        "<b>Уже идёт партия «{}».</b>\n",
+        escape_html(&campaign.name)
+    );
+    if campaign.telegram_thread_id == target.thread_id_i32() {
+        if let Some((title, _)) = ctx.coordinator.scene_intro(&window.scene_id) {
+            let _ = writeln!(text, "Сцена: {}.", escape_html(title));
+        }
+        text.push_str(
+            "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние окна: /status.\n",
+        );
+    } else {
+        text.push_str("Чтобы продолжить, вернитесь в топик, в котором идёт игра.\n");
+    }
+    if window.status == WindowStatus::Closing {
+        text.push_str("Мастер подводит итог текущего окна.");
+    } else {
+        let _ = writeln!(
+            text,
+            "Дедлайн текущего окна: {}.",
+            fmt_msk(window.deadline_ms)
+        );
+    }
+
+    let keyboard = if window.status == WindowStatus::Open
+        && campaign.role_of(user).is_some_and(CampaignRole::is_dm)
+    {
+        let token = short_token();
+        let confirmation = UiCallback {
+            token: token.clone(),
+            campaign_id: campaign.id.clone(),
+            user_id: user,
+            action_kind: "replace_oneshot".into(),
+            payload: json!({ "window_id": window.id.0, "thread_id": target.thread_id_i32() }),
+            expires_at_ms: now + ONESHOT_CONFIRM_TTL_MS,
+        };
+        if let Err(err) = ctx.coordinator.storage.put_ui_callback(&confirmation).await {
+            return report_error(bot, target, err).await;
+        }
+        text.push_str("\nНачать новую партию? Текущее окно закроется, история сохранится.");
+        Some(InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("Начать новую партию", token.clone()),
+            InlineKeyboardButton::callback(
+                "Оставить текущую",
+                format!("{CANCEL_ONESHOT_PREFIX}{token}"),
+            ),
+        ]]))
+    } else {
+        None
+    };
+    send_text_html(bot, target, &text, keyboard).await?;
+    Ok(())
 }
 
 async fn send_resolution_with_buttons(
@@ -875,39 +1016,25 @@ pub async fn handle_command(
         }
         Command::NewOneshot => {
             let now = now_ms();
-            let (campaign, window) = try_or_report!(
-                ctx.coordinator
-                    .start_oneshot(chat_id, user, WindowPreset::Standard12h, now)
-                    .await,
-                bot,
-                target
-            );
-            let _ = storage
-                .set_campaign_thread_id(&campaign.id, target.thread_id_i32())
-                .await;
-            let mut text = format!(
-                "<b>Ваншот «{}» запущен.</b>\n\n",
-                escape_html(&campaign.name),
-            );
-            if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
-                let _ = writeln!(
-                    text,
-                    "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
-                    escape_html(title),
-                    escape_html(seed),
-                );
+            match ctx
+                .coordinator
+                .start_oneshot(
+                    chat_id,
+                    target.thread_id_i32(),
+                    user,
+                    WindowPreset::Standard12h,
+                    now,
+                )
+                .await
+            {
+                Ok((campaign, window)) => {
+                    send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
+                }
+                Err(EngineError::ActiveOneshot { campaign, window }) => {
+                    send_active_oneshot(&bot, target, &ctx, &campaign, &window, user, now).await?;
+                }
+                Err(err) => return report_error(&bot, target, err).await,
             }
-            text.push_str(
-                "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
-            );
-            let names = load_player_names(&ctx, &campaign.id).await;
-            text.push_str(&format_scoreboard(&window, &names));
-            let keyboard = try_or_report!(
-                build_join_keyboard(&ctx, &campaign.id, now).await,
-                bot,
-                target
-            );
-            send_text_html(&bot, target, &text, Some(keyboard)).await?;
             return Ok(());
         }
         Command::Join
@@ -1012,8 +1139,20 @@ pub async fn handle_command(
             }
         }
         Command::Map => {
+            let scene_id = try_or_report!(
+                storage.get_current_scene_id(&campaign.id).await,
+                bot,
+                target
+            );
+            let map = match scene_map(&ctx.coordinator.scenario, scene_id) {
+                Ok(map) => map,
+                Err(text) => {
+                    let sent = send_plain(&bot, target, &text).await?;
+                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    return Ok(());
+                }
+            };
             ctx.metrics.record_map_render();
-            let map = dnd_map::GridMap::starter_tavern_map();
             let png = try_or_report!(dnd_map::render_png(&map), bot, target);
             let caption = format!(
                 "<b>Карта: {}</b> ({}x{}, 1 клетка = 5 фт)",
@@ -1162,7 +1301,11 @@ pub async fn handle_reply_action(
         )
         .await
     {
-        Ok(res) => res,
+        Ok(SubmitOutcome::ActionRecorded { window_id, stakes }) => (window_id, stakes),
+        Ok(SubmitOutcome::QuestionAnswered { answer }) => {
+            send_text_html(&bot, target, &render_dm_html(&answer), None).await?;
+            return Ok(());
+        }
         Err(EngineError::NoOpenWindow) => {
             let sent = send_plain(&bot, target, "Сейчас нет открытого окна действия.").await?;
             schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
@@ -1187,8 +1330,13 @@ pub async fn handle_reply_action(
         target
     );
 
+    let confirm_label = if stakes.formula.is_some() {
+        "Ок, бросить сейчас"
+    } else {
+        "Ок, подтвердить действие"
+    };
     let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-        "Ок, бросить сейчас",
+        confirm_label,
         token,
     )]]);
     let card_html = format_stakes_card(&stakes);
@@ -1238,9 +1386,11 @@ pub async fn handle_callback(
     ctx: Arc<BotContext>,
 ) -> ResponseResult<()> {
     let user = to_domain_user(q.from.id.0);
-    let Some(token) = q.data.as_deref() else {
+    let Some(data) = q.data.as_deref() else {
         return Ok(());
     };
+    let cancel_token = data.strip_prefix(CANCEL_ONESHOT_PREFIX);
+    let token = cancel_token.unwrap_or(data);
 
     let callback_target = q
         .message
@@ -1251,7 +1401,7 @@ pub async fn handle_callback(
         .message
         .as_ref()
         .map(teloxide::types::MaybeInaccessibleMessage::id);
-    if token == INFO_RULES_CALLBACK {
+    if cancel_token.is_none() && token == INFO_RULES_CALLBACK {
         bot.answer_callback_query(q.id).await?;
         if let Some(msg) = q.message {
             let target =
@@ -1299,7 +1449,56 @@ pub async fn handle_callback(
         ctx.cleanup.cancel(chat, msg_id, &ctx.metrics).await;
     }
 
+    if cancel_token.is_some() && cb.action_kind != "replace_oneshot" {
+        return Ok(());
+    }
     match cb.action_kind.as_str() {
+        "replace_oneshot" => {
+            let Some(callback_target) = callback_target else {
+                return Ok(());
+            };
+            let requested_thread = cb.payload.get("thread_id").and_then(Value::as_i64);
+            let Some(window_id) = cb.payload.get("window_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            if cb.user_id != user
+                || callback_target.chat_id.0 != campaign.telegram_chat_id
+                || callback_target.thread_id_i32().map(i64::from) != requested_thread
+            {
+                return Ok(());
+            }
+            if !try_or_report!(
+                storage.consume_oneshot_confirmation(token, user, now).await,
+                bot,
+                target
+            ) {
+                send_plain(&bot, target, "Подтверждение уже использовано или устарело.").await?;
+                return Ok(());
+            }
+            if let Some(msg_id) = callback_msg_id {
+                clear_inline_buttons(&bot, chat, msg_id).await;
+            }
+            if cancel_token.is_some() {
+                send_plain(&bot, target, "Текущая партия продолжается.").await?;
+                return Ok(());
+            }
+            let window_id = WindowId(window_id.to_owned());
+            let (campaign, window) = try_or_report!(
+                ctx.coordinator
+                    .replace_oneshot(
+                        chat.0,
+                        target.thread_id_i32(),
+                        user,
+                        &cb.campaign_id,
+                        &window_id,
+                        now,
+                    )
+                    .await,
+                bot,
+                target
+            );
+            send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
+        }
         "roll_now" => {
             if let Some(expected_window_id) = cb.payload.get("window_id").and_then(Value::as_str)
                 && let Ok(Some(open)) = storage.get_open_window(&cb.campaign_id).await
@@ -1355,7 +1554,7 @@ pub async fn handle_callback(
                     Some(&campaign.id.0),
                     "resolved",
                 );
-                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
+                deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             }
         }
         "join_rogue" | "join_cleric" | "join_wizard" => {
@@ -1398,7 +1597,7 @@ pub async fn handle_callback(
                 if let Some(msg_id) = callback_msg_id {
                     clear_inline_buttons(&bot, chat, msg_id).await;
                 }
-                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
+                deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             } else {
                 let sent = send_plain(&bot, target, "Голос учтен.").await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
@@ -1407,6 +1606,106 @@ pub async fn handle_callback(
         other => tracing::warn!("unknown callback action: {other}"),
     }
     Ok(())
+}
+
+async fn deliver_resolution_with_outbox(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &Arc<BotContext>,
+    res: &WindowResolution,
+    now: u64,
+) {
+    let storage = &ctx.coordinator.storage;
+    let payload_json = match serde_json::to_value(res) {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(window_id = %res.window_id.0, "serialize resolution for outbox: {err}");
+            let _ = send_resolution_with_buttons(bot, target, ctx, res, now).await;
+            return;
+        }
+    };
+    let delivery = PendingDelivery {
+        id: res.window_id.0.clone(),
+        campaign_id: res.campaign_id.clone(),
+        chat_id: target.chat_id.0,
+        thread_id: target.thread_id_i32(),
+        payload_json,
+        attempts: 0,
+        // Lease the row for one retry interval so deadline_sweeper cannot race
+        // with the in-flight delivery and send a duplicate.
+        next_attempt_at_ms: now.saturating_add(delivery_retry_delay_ms(0)),
+    };
+    if let Err(err) = storage.enqueue_pending_delivery(&delivery).await {
+        tracing::warn!(window_id = %res.window_id.0, "enqueue_pending_delivery: {err}");
+    }
+    match send_resolution_with_buttons(bot, target, ctx, res, now).await {
+        Ok(()) => {
+            if let Err(err) = storage.mark_delivery_succeeded(&res.window_id.0).await {
+                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                chat_id = target.chat_id.0,
+                window_id = %res.window_id.0,
+                "resolution delivery failed, queued for retry: {err}"
+            );
+            let next_at = now.saturating_add(delivery_retry_delay_ms(0));
+            if let Err(mark_err) = storage
+                .mark_delivery_failed(&res.window_id.0, next_at)
+                .await
+            {
+                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+            }
+        }
+    }
+}
+
+async fn retry_pending_deliveries(bot: &Bot, ctx: &Arc<BotContext>, now: u64) {
+    let storage = &ctx.coordinator.storage;
+    let due = match storage
+        .list_due_deliveries(now, MAX_DELIVERY_ATTEMPTS, 20)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("list_due_deliveries: {err}");
+            return;
+        }
+    };
+    for delivery in due {
+        let Ok(res) = serde_json::from_value::<WindowResolution>(delivery.payload_json) else {
+            tracing::warn!(delivery_id = %delivery.id, "dropping corrupt pending delivery");
+            let _ = storage.mark_delivery_succeeded(&delivery.id).await;
+            continue;
+        };
+        let target = ChatTarget::from_db(delivery.chat_id, delivery.thread_id);
+        match send_resolution_with_buttons(bot, target, ctx, &res, now).await {
+            Ok(()) => {
+                if let Err(err) = storage.mark_delivery_succeeded(&delivery.id).await {
+                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
+                }
+                tracing::info!(
+                    chat_id = delivery.chat_id,
+                    delivery_id = %delivery.id,
+                    attempts = delivery.attempts + 1,
+                    "delivered queued resolution from outbox"
+                );
+            }
+            Err(err) => {
+                let next_at = now.saturating_add(delivery_retry_delay_ms(delivery.attempts));
+                if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await {
+                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                }
+                tracing::warn!(
+                    chat_id = delivery.chat_id,
+                    delivery_id = %delivery.id,
+                    attempts = delivery.attempts + 1,
+                    "outbox retry failed: {err}"
+                );
+            }
+        }
+    }
 }
 
 async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
@@ -1420,6 +1719,7 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
         {
             tracing::debug!("pruned ui callbacks: {pruned}");
         }
+        retry_pending_deliveries(&bot, &ctx, now).await;
         let resolutions = match ctx.coordinator.sweep_expired_windows(now).await {
             Ok(resolutions) => resolutions,
             Err(err) => {
@@ -1428,10 +1728,7 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
             }
         };
         for res in &resolutions {
-            let Some(campaign_id) = res.summary.as_ref().map(|summary| &summary.campaign_id) else {
-                continue;
-            };
-            let Ok(Some(campaign)) = storage.get_campaign(campaign_id).await else {
+            let Ok(Some(campaign)) = storage.get_campaign(&res.campaign_id).await else {
                 continue;
             };
             ctx.metrics.record_window_closed(WindowCloseLabel::Timeout);
@@ -1442,17 +1739,14 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
                 Some(&campaign.id.0),
                 "sweeper resolved",
             );
-            if let Err(err) = send_resolution_with_buttons(
+            deliver_resolution_with_outbox(
                 &bot,
                 ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id),
                 &ctx,
                 res,
                 now,
             )
-            .await
-            {
-                tracing::warn!("sweep notify chat {}: {err}", campaign.telegram_chat_id);
-            }
+            .await;
         }
     }
 }
@@ -1551,9 +1845,40 @@ pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
         .await;
 }
 
+fn scene_map(scenario: &ScenarioGraph, scene_id: Option<String>) -> Result<GridMap, String> {
+    let Some(scene) = scene_id.and_then(|id| scenario.scenes.get(&SceneId(id))) else {
+        return Err("Не удалось определить текущую сцену. Карта недоступна.".to_owned());
+    };
+
+    match (scenario.id.as_str(), scene.id.0.as_str()) {
+        ("ashen-dawn", "tavern") => Ok(GridMap::starter_tavern_plan()),
+        _ => Err("Для текущей сцены карта не подготовлена.".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_map_shows_only_the_current_scene() {
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let map = scene_map(&scenario, Some("tavern".to_owned())).unwrap();
+        assert_eq!((map.width, map.height), (12, 10));
+        assert_eq!(map.tokens(), []);
+
+        for id in ["west-arch", "ambush", "negotiation", "finale"] {
+            let msg = scene_map(&scenario, Some(id.to_owned())).unwrap_err();
+            assert_eq!(msg, "Для текущей сцены карта не подготовлена.");
+            assert!(!msg.contains("Засада"));
+        }
+        for id in [None, Some("unknown".to_owned())] {
+            assert_eq!(
+                scene_map(&scenario, id).unwrap_err(),
+                "Не удалось определить текущую сцену. Карта недоступна.",
+            );
+        }
+    }
 
     #[test]
     fn escape_html_escapes_required_chars() {
@@ -1588,6 +1913,70 @@ mod tests {
         assert_eq!(
             render_dm_html("незакрытый **жирный и *курсив"),
             "незакрытый **жирный и *курсив"
+        );
+    }
+
+    #[test]
+    fn render_dm_html_converts_heading_lines_to_bold() {
+        assert_eq!(render_dm_html("### Эпилог"), "<b>Эпилог</b>");
+        assert_eq!(
+            render_dm_html("# Итог\n## Партия\n### Эпилог & финал"),
+            "<b>Итог</b>\n<b>Партия</b>\n<b>Эпилог &amp; финал</b>"
+        );
+        assert_eq!(
+            render_dm_html("## **Важное** заголовок"),
+            "<b>Важное заголовок</b>"
+        );
+    }
+
+    #[test]
+    fn transition_has_one_action_invitation_and_uses_only_the_player_intro() {
+        let next = ActionWindow {
+            id: WindowId("next".into()),
+            campaign_id: CampaignId("campaign".into()),
+            scene_id: "ambush".into(),
+            kind: WindowKind::Action,
+            status: dnd_domain::window::WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: std::collections::BTreeMap::new(),
+            vote: None,
+        };
+        let mut result = WindowResolution {
+            window_id: WindowId("closed".into()),
+            campaign_id: CampaignId("campaign".into()),
+            narration: "Вы сворачиваете под арку.\n**Что делаете?**".into(),
+            roll_summaries: Vec::new(),
+            next_scene_id: next.scene_id.clone(),
+            next_window: Some(next),
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: Some("Впереди ниша & лестница.".into()),
+            summary: None,
+        };
+        let text = format_resolution(&result);
+        assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди ниша &amp; лестница."));
+        assert_eq!(text.matches("Что делаете?").count(), 1);
+        assert!(!text.contains("Засада"));
+
+        result.next_window.as_mut().unwrap().kind = WindowKind::Vote;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+
+        result.next_window = None;
+        result.next_scene_intro = None;
+        result.is_campaign_finished = true;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+    }
+
+    #[test]
+    fn action_invitation_cleanup_keeps_npc_dialogue() {
+        let line = "Дозорный спрашивает: «Что делаете?»";
+        assert_eq!(without_turn_invitation(line), line);
+        assert_eq!(
+            without_turn_invitation("Дозорный опускает копьё. Что делаешь?"),
+            "Дозорный опускает копьё.",
         );
     }
 }
