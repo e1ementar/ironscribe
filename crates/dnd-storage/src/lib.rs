@@ -99,6 +99,22 @@ impl Default for ChatSettings {
     }
 }
 
+/// An outgoing message queued for delivery to a chat (outbox row).
+///
+/// `id` is the window-scoped dedup key: enqueueing the same id twice is a
+/// no-op. Rows are retried by the outbox sweeper until `mark_delivery_succeeded`
+/// removes them; `mark_delivery_failed` bumps `attempts` and reschedules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDelivery {
+    pub id: String,
+    pub campaign_id: CampaignId,
+    pub chat_id: i64,
+    pub thread_id: Option<i32>,
+    pub payload_json: serde_json::Value,
+    pub attempts: u32,
+    pub next_attempt_at_ms: u64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("database error: {0}")]
@@ -230,6 +246,15 @@ pub trait Storage: Send + Sync {
     ) -> Result<Vec<(i64, Option<i32>)>>;
     async fn mark_chat_left(&self, chat_id: i64) -> Result<()>;
     async fn mark_chat_changelog_announced(&self, chat_id: i64, version: &str) -> Result<()>;
+    async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()>;
+    async fn list_due_deliveries(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>>;
+    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()>;
+    async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

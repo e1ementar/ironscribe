@@ -18,7 +18,7 @@ use dnd_domain::model::{
     Ability, Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet,
     CombatMode, Condition, Item, Locale, RollId, RulesetKind, TurnNumber, TurnTriggerMode, UserId,
 };
-use dnd_domain::scenario::{ScenarioGraph, SceneId};
+use dnd_domain::scenario::{FrontClock, ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, TieBreaker, VoteOption, VoteWindowState,
     WindowError, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -153,6 +153,40 @@ impl TurnCoordinator {
             .scenes
             .get(&SceneId(scene_id.to_string()))
             .map_or_else(|| "Новая сцена".to_string(), |node| node.title.clone())
+    }
+
+    async fn current_clock_state(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<(FrontClock, u8)>, EngineError> {
+        let mut clock = self.scenario.front.clone();
+        if clock.max == 0 {
+            return Ok(None);
+        }
+        let mut recorded = clock.current;
+        let mut after_seq = 0_u64;
+        loop {
+            let page = self
+                .storage
+                .list_events(campaign_id, after_seq, 500)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            for item in &page {
+                if let GameEvent::ClockAdvanced { new_value, .. } = &item.event {
+                    recorded = recorded.max(*new_value);
+                }
+            }
+            let last_seq = page.last().map_or(after_seq, |item| item.seq);
+            if page.len() < 500 || last_seq <= after_seq {
+                break;
+            }
+            after_seq = last_seq;
+        }
+        let current = recorded.min(clock.max);
+        clock.current = current;
+        Ok(Some((clock, current)))
     }
 
     pub async fn start_oneshot(
@@ -827,30 +861,35 @@ impl TurnCoordinator {
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
         let mut state_changes: Vec<String> = Vec::new();
-        let (narration, next_scene, entries, finale_finished) = if window.kind == WindowKind::Vote {
-            let (narration, next_scene, entries) = self.resolve_route_vote(&campaign, &window);
-            (narration, next_scene, entries, false)
-        } else {
-            match self
-                .dm_resolution_loop(
-                    &campaign,
-                    &window,
-                    &roll_summaries,
-                    prev_summary.as_ref(),
-                    &mut state_changes,
-                )
-                .await
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    // Roll back Closing -> Open so a transient LLM error does not wedge the campaign.
-                    let mut reopened = window;
-                    reopened.status = WindowStatus::Open;
-                    let _ = self.storage.upsert_window(&reopened).await;
-                    return Err(err);
+        let (narration, next_scene, entries, finale_finished, pending_clock_event) =
+            if window.kind == WindowKind::Vote {
+                let (narration, next_scene, entries) = self.resolve_route_vote(&campaign, &window);
+                (narration, next_scene, entries, false, None)
+            } else {
+                match self
+                    .dm_resolution_loop(
+                        &campaign,
+                        &window,
+                        &roll_summaries,
+                        prev_summary.as_ref(),
+                        &mut state_changes,
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        // Roll back Closing -> Open so a transient LLM error does not wedge the campaign.
+                        let mut reopened = window;
+                        reopened.status = WindowStatus::Open;
+                        let _ = self.storage.upsert_window(&reopened).await;
+                        return Err(err);
+                    }
                 }
-            }
-        };
+            };
+
+        if let Some(clock_event) = pending_clock_event {
+            self.storage.append_event(&clock_event, now_ms).await?;
+        }
 
         let episode_number = prev_summary.as_ref().map_or(1, |s| s.episode_number + 1);
         let prior_entries = prev_summary.map(|s| s.entries).unwrap_or_default();
@@ -1008,9 +1047,26 @@ impl TurnCoordinator {
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
         state_changes: &mut Vec<String>,
-    ) -> Result<(String, Option<String>, Vec<EpistemicEntry>, bool), EngineError> {
+    ) -> Result<
+        (
+            String,
+            Option<String>,
+            Vec<EpistemicEntry>,
+            bool,
+            Option<GameEvent>,
+        ),
+        EngineError,
+    > {
+        use std::fmt::Write;
         let heroes = self.storage.list_characters(&campaign.id).await?;
-        let system = self.dm_system_prompt(&window.scene_id, roll_summaries, prev_summary, &heroes);
+        let clock_state = self.current_clock_state(&campaign.id).await?;
+        let system = self.dm_system_prompt(
+            &window.scene_id,
+            roll_summaries,
+            prev_summary,
+            &heroes,
+            clock_state.as_ref(),
+        );
         let mut messages = vec![
             ChatMessage {
                 role: "system".into(),
@@ -1034,6 +1090,12 @@ impl TurnCoordinator {
         if current_is_finale {
             tools.push(finish_campaign_tool());
         }
+        if let Some((clock, current)) = &clock_state
+            && *current < clock.max
+        {
+            tools.push(advance_clock_tool());
+        }
+        let mut clock_event: Option<GameEvent> = None;
 
         let mut narration = String::new();
         let mut next_scene: Option<String> = None;
@@ -1270,6 +1332,79 @@ impl TurnCoordinator {
                         ));
                         messages.push(tool_message(call, &json!({ "ok": true })));
                     }
+                    "advance_clock" => {
+                        let Some(reason) = call
+                            .arguments
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "reason required" })));
+                            continue;
+                        };
+                        if clock_event.is_some() {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "front clock already advanced this turn" }),
+                            ));
+                            continue;
+                        }
+                        let Some((clock, current)) = &clock_state else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "scenario has no front clock" }),
+                            ));
+                            continue;
+                        };
+                        if *current >= clock.max {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "front clock is already at max" }),
+                            ));
+                            continue;
+                        }
+                        let prev = *current;
+                        let next = prev.saturating_add(1).min(clock.max);
+                        let step = clock
+                            .escalation_steps
+                            .get(usize::from(next.saturating_sub(1)))
+                            .map(String::as_str);
+                        let mut change =
+                            format!("Часы «{}»: {prev} -> {next}/{}", clock.name, clock.max);
+                        if let Some(step) = step {
+                            let _ = write!(change, " ({step})");
+                        }
+                        state_changes.push(change);
+                        clock_event = Some(GameEvent::ClockAdvanced {
+                            campaign_id: campaign.id.clone(),
+                            clock_name: clock.name.clone(),
+                            new_value: next,
+                            max_value: clock.max,
+                            reason: reason.clone(),
+                        });
+                        let mut fact = format!(
+                            "Часы «{}»: {prev} -> {next}/{}. Причина: {reason}",
+                            clock.name, clock.max
+                        );
+                        if let Some(step) = step {
+                            let _ = write!(fact, " Эскалация: {step}.");
+                        }
+                        entries.push(EpistemicEntry::new(
+                            Uuid::new_v4().to_string(),
+                            campaign.id.clone(),
+                            EpistemicStatus::ObservedFact,
+                            fact,
+                            campaign.turn,
+                        ));
+                        if current_is_finale && next >= clock.max {
+                            finale_finished = true;
+                        }
+                        messages.push(tool_message(
+                            call,
+                            &json!({ "ok": true, "clock": next, "max": clock.max }),
+                        ));
+                    }
                     "finish_campaign" => {
                         if !current_is_finale {
                             messages.push(tool_message(
@@ -1319,15 +1454,17 @@ impl TurnCoordinator {
                 }
             }
         }
-        Ok((narration, next_scene, entries, finale_finished))
+        Ok((narration, next_scene, entries, finale_finished, clock_event))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn dm_system_prompt(
         &self,
         scene_id: &str,
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
         heroes: &[CharacterSheet],
+        clock: Option<&(FrontClock, u8)>,
     ) -> String {
         use std::fmt::Write;
         let node = self.scenario.scenes.get(&SceneId(scene_id.to_string()));
@@ -1349,6 +1486,27 @@ impl TurnCoordinator {
                 for edge in node.edges.iter().filter(|edge| !edge.requires_vote) {
                     let _ = writeln!(out, "- {} -> «{}»", edge.label, edge.to.0);
                 }
+            }
+        }
+        if let Some((clock, current)) = clock {
+            if *current >= clock.max {
+                let _ = writeln!(
+                    out,
+                    "Часы угрозы «{}»: {}/{} (максимум достигнут, эскалация на пике).",
+                    clock.name, current, clock.max,
+                );
+            } else {
+                let next_step = clock
+                    .escalation_steps
+                    .get(usize::from(*current))
+                    .map_or("нет", String::as_str);
+                let _ = writeln!(
+                    out,
+                    "Часы угрозы «{}»: {}/{}. Следующий этап эскалации: {next_step}. \
+                     Если герои провалили скрытность, подняли шум, потеряли время или не остановили \
+                     ритуал, вызови advance_clock(reason) (не более 1 раза за ход).",
+                    clock.name, current, clock.max,
+                );
             }
         }
         if !heroes.is_empty() {
@@ -1606,6 +1764,21 @@ fn merge_summary_entries(
         merged.drain(..merged.len() - MAX_SUMMARY_ENTRIES);
     }
     merged
+}
+
+fn advance_clock_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "advance_clock".into(),
+        description:
+            "Продвинуть часы угрозы ритуала на один этап эскалации (не более 1 раза за ход).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string" }
+            },
+            "required": ["reason"]
+        }),
+    }
 }
 
 fn finish_campaign_tool() -> ToolDefinition {
@@ -2745,5 +2918,169 @@ mod tests {
             // Pace requests to stay safely under Gemini Free Tier 15 RPM limit.
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
         }
+    }
+
+    async fn clock_events(storage: &SqliteStorage, campaign_id: &CampaignId) -> Vec<(u8, u8)> {
+        storage
+            .list_events(campaign_id, 0, 500)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|recorded| match recorded.event {
+                GameEvent::ClockAdvanced {
+                    new_value,
+                    max_value,
+                    ..
+                } => Some((new_value, max_value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ritual_clock_advances_once_per_turn_and_persists_across_turns() {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let clock = starter_oneshot_ashen_dawn().front;
+        let name = clock.name.clone();
+        let max = clock.max;
+        assert!(max >= 3);
+        let mut responses: Vec<CompletionResponse> = Vec::new();
+        for turn in 1..=max {
+            responses.push(resp_tools(vec![tool_call(
+                &format!("p{turn}"),
+                "propose_stakes",
+                json!({
+                    "understood_intent": "Действие героя",
+                    "formula": "1d20+2",
+                    "dc": 10,
+                    "failure_cost": "Шум выдает героев патрулю",
+                    "safe_fallback": "Остаться в тени"
+                }),
+            )]));
+            let mut calls = vec![tool_call(
+                &format!("clk{turn}"),
+                "advance_clock",
+                json!({ "reason": "Герои подняли шум" }),
+            )];
+            if turn == 2 {
+                calls.push(tool_call(
+                    "clk-dup",
+                    "advance_clock",
+                    json!({ "reason": "Повторный тик в том же ходу" }),
+                ));
+            }
+            responses.push(resp_tools(calls));
+            responses.push(resp_text("Патруль слышит шум и сворачивает к героям."));
+        }
+        let llm = Arc::new(MockLlmProvider::new(responses));
+        let coordinator = TurnCoordinator::new(
+            storage.clone(),
+            llm.clone(),
+            "mock".to_string(),
+            starter_oneshot_ashen_dawn(),
+        );
+        let (campaign, _) = coordinator
+            .start_oneshot(-1327, None, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+
+        let (clock, current) = coordinator
+            .current_clock_state(&campaign.id)
+            .await
+            .unwrap()
+            .expect("starter scenario has a front clock");
+        assert_eq!(clock.name, name);
+        assert_eq!(current, 0);
+        assert_eq!(clock_events(&storage, &campaign.id).await, []);
+
+        coordinator
+            .submit_action(&campaign.id, UserId(1), "тихо иду к арке".into(), 11, 2_000)
+            .await
+            .unwrap();
+        let resolution = coordinator
+            .confirm_and_roll_now(&campaign.id, UserId(1), 3_000)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(
+            resolution
+                .state_changes
+                .iter()
+                .any(|change| change.starts_with(&format!("Часы «{name}»: 0 -> 1/{max}")))
+        );
+        assert_eq!(clock_events(&storage, &campaign.id).await, vec![(1, max)]);
+
+        coordinator
+            .submit_action(
+                &campaign.id,
+                UserId(1),
+                "крадусь за патрулем".into(),
+                12,
+                4_000,
+            )
+            .await
+            .unwrap();
+        coordinator
+            .confirm_and_roll_now(&campaign.id, UserId(1), 5_000)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(
+            clock_events(&storage, &campaign.id).await,
+            vec![(1, max), (2, max)]
+        );
+        assert!(llm.recorded_requests().iter().any(|request| {
+            request.messages.iter().any(|message| {
+                message.role == "system"
+                    && message
+                        .content
+                        .contains(&format!("Часы угрозы «{name}»: 1/{max}"))
+            })
+        }));
+
+        let mut finale_window = coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        finale_window.scene_id = "finale".to_string();
+        coordinator
+            .storage
+            .upsert_window(&finale_window)
+            .await
+            .unwrap();
+
+        for turn in 3..=max {
+            coordinator
+                .submit_action(
+                    &campaign.id,
+                    UserId(1),
+                    "продолжаю внутри финала".into(),
+                    i64::from(turn) + 10,
+                    6_000 + u64::from(turn) * 1_000,
+                )
+                .await
+                .unwrap();
+            let resolution = coordinator
+                .confirm_and_roll_now(&campaign.id, UserId(1), 7_000 + u64::from(turn) * 1_000)
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            if turn < max {
+                assert!(!resolution.is_campaign_finished);
+            } else {
+                assert!(resolution.is_campaign_finished);
+                assert!(resolution.next_window.is_none());
+            }
+        }
+        let expected: Vec<(u8, u8)> = (1..=max).map(|value| (value, max)).collect();
+        assert_eq!(clock_events(&storage, &campaign.id).await, expected);
+        assert_eq!(llm.remaining(), 0);
     }
 }

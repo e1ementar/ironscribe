@@ -12,8 +12,8 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 use crate::{
-    LoreHit, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64, window_kind_str,
-    window_status_str, window_write_error,
+    LoreHit, PendingDelivery, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64,
+    window_kind_str, window_status_str, window_write_error,
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -153,6 +153,32 @@ impl UiCallbackRow {
             action_kind: self.action_kind,
             payload: serde_json::from_str(&self.payload_json)?,
             expires_at_ms: to_u64(self.expires_at_ms)?,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingDeliveryRow {
+    id: String,
+    campaign_id: String,
+    chat_id: i64,
+    thread_id: Option<i32>,
+    payload_json: String,
+    attempts: i64,
+    next_attempt_at_ms: i64,
+}
+
+impl PendingDeliveryRow {
+    fn into_domain(self) -> Result<PendingDelivery> {
+        Ok(PendingDelivery {
+            id: self.id,
+            campaign_id: CampaignId(self.campaign_id),
+            chat_id: self.chat_id,
+            thread_id: self.thread_id,
+            payload_json: serde_json::from_str(&self.payload_json)?,
+            attempts: u32::try_from(self.attempts)
+                .map_err(|_| StorageError::OutOfRange(i128::from(self.attempts)))?,
+            next_attempt_at_ms: to_u64(self.next_attempt_at_ms)?,
         })
     }
 }
@@ -1137,6 +1163,69 @@ impl Storage for SqliteStorage {
         .await?;
         Ok(())
     }
+
+    async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pending_deliveries
+                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&delivery.id)
+        .bind(&delivery.campaign_id.0)
+        .bind(delivery.chat_id)
+        .bind(delivery.thread_id)
+        .bind(serde_json::to_string(&delivery.payload_json)?)
+        .bind(i64::from(delivery.attempts))
+        .bind(to_i64(delivery.next_attempt_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_due_deliveries(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>> {
+        let rows = sqlx::query_as::<_, PendingDeliveryRow>(
+            "SELECT id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms
+               FROM pending_deliveries
+              WHERE next_attempt_at_ms <= ?1 AND attempts < ?2
+              ORDER BY next_attempt_at_ms ASC
+              LIMIT ?3",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(i64::from(max_attempts))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(PendingDeliveryRow::into_domain)
+            .collect()
+    }
+
+    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pending_deliveries WHERE id = ?1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET attempts = attempts + 1, next_attempt_at_ms = ?2
+              WHERE id = ?1",
+        )
+        .bind(id)
+        .bind(to_i64(next_attempt_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1688,5 +1777,88 @@ mod tests {
         assert_eq!(updated.auto_cleanup_secs, 120);
         assert!(!updated.changelog_enabled);
         assert_eq!(updated.last_announced_version.as_deref(), Some("0.3.0"));
+    }
+
+    #[tokio::test]
+    async fn pending_deliveries_enqueue_retry_and_ack() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-outbox", 6006);
+        storage.upsert_campaign(&campaign).await.unwrap();
+
+        let first = PendingDelivery {
+            id: "win-42:msg-1".to_owned(),
+            campaign_id: campaign.id.clone(),
+            chat_id: 6006,
+            thread_id: Some(77),
+            payload_json: serde_json::json!({"text": "первое сообщение"}),
+            attempts: 0,
+            next_attempt_at_ms: 1_000,
+        };
+        let second = PendingDelivery {
+            id: "win-42:msg-2".to_owned(),
+            campaign_id: campaign.id.clone(),
+            chat_id: 6006,
+            thread_id: None,
+            payload_json: serde_json::json!({"text": "второе сообщение"}),
+            attempts: 0,
+            next_attempt_at_ms: 500,
+        };
+
+        // Idempotent enqueue: repeating the same id keeps exactly one row.
+        storage.enqueue_pending_delivery(&first).await.unwrap();
+        storage.enqueue_pending_delivery(&first).await.unwrap();
+        storage.enqueue_pending_delivery(&second).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_deliveries")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+
+        // Nothing is due before the earliest deadline.
+        assert_eq!(
+            storage.list_due_deliveries(499, 5, 10).await.unwrap().len(),
+            0
+        );
+
+        // Due rows come back ordered by next_attempt_at_ms; limit is honored.
+        let due = storage.list_due_deliveries(1_000, 5, 10).await.unwrap();
+        assert_eq!(due, vec![second.clone(), first.clone()]);
+        assert_eq!(
+            storage.list_due_deliveries(1_000, 5, 1).await.unwrap(),
+            vec![second.clone()]
+        );
+
+        // Failure bumps attempts and reschedules the delivery.
+        storage
+            .mark_delivery_failed("win-42:msg-1", 2_500)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.list_due_deliveries(2_499, 5, 10).await.unwrap(),
+            vec![second]
+        );
+        let due = storage.list_due_deliveries(2_500, 5, 10).await.unwrap();
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[1].id, "win-42:msg-1");
+        assert_eq!(due[1].attempts, 1);
+        assert_eq!(due[1].next_attempt_at_ms, 2_500);
+
+        // max_attempts cutoff filters the exhausted row out.
+        let due = storage.list_due_deliveries(2_500, 1, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "win-42:msg-2");
+
+        // Success ack removes the row for good (second ack is a no-op).
+        storage
+            .mark_delivery_succeeded("win-42:msg-1")
+            .await
+            .unwrap();
+        storage
+            .mark_delivery_succeeded("win-42:msg-1")
+            .await
+            .unwrap();
+        let remaining = storage.list_due_deliveries(5_000, 5, 10).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "win-42:msg-2");
     }
 }

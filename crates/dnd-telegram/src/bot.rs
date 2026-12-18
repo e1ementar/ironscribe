@@ -23,7 +23,7 @@ use dnd_domain::window::{
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
 use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
-use dnd_storage::UiCallback;
+use dnd_storage::{PendingDelivery, UiCallback};
 use dnd_telemetry::{
     ChatTypeLabel, CommandLabel, MembershipEventLabel, Metrics, OutcomeLabel, UpdateKind,
     WindowCloseLabel, log_biz_event,
@@ -43,6 +43,12 @@ const ONESHOT_CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
 const CANCEL_ONESHOT_PREFIX: &str = "cancel-oneshot:";
 const SWEEP_INTERVAL_MS: u64 = 30_000;
 const TELEGRAM_MAX_CHARS: usize = 4000;
+const MAX_DELIVERY_ATTEMPTS: u32 = 10;
+const DELIVERY_RETRY_BASE_MS: u64 = 30_000;
+
+fn delivery_retry_delay_ms(attempts: u32) -> u64 {
+    DELIVERY_RETRY_BASE_MS.saturating_mul(1_u64 << attempts.min(5))
+}
 
 const WELCOME: &str = concat!(
     "<b>Привет! Я Ironscribe, ведущий для вашей игры в D&amp;D прямо в Telegram.</b>\n\n",
@@ -293,7 +299,7 @@ fn friendly_error_message(err: &str) -> &'static str {
     } else if err.contains("paused") {
         "Твой персонаж сейчас на паузе. Вернуться: /resume."
     } else if err.contains("already locked") {
-        "Бросок по этому действию уже зафиксирован."
+        "Бросок по этому действию уже зафиксирован. Посмотри /status, кого еще ждет окно (или дождись доставки итога)."
     } else {
         "Не удалось выполнить действие. Проверь /status и попробуй еще раз."
     }
@@ -1539,7 +1545,7 @@ pub async fn handle_callback(
                     Some(&campaign.id.0),
                     "resolved",
                 );
-                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
+                deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             }
         }
         "join_rogue" | "join_cleric" | "join_wizard" => {
@@ -1582,7 +1588,7 @@ pub async fn handle_callback(
                 if let Some(msg_id) = callback_msg_id {
                     clear_inline_buttons(&bot, chat, msg_id).await;
                 }
-                send_resolution_with_buttons(&bot, target, &ctx, &res, now).await?;
+                deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             } else {
                 let sent = send_plain(&bot, target, "Голос учтен.").await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
@@ -1591,6 +1597,106 @@ pub async fn handle_callback(
         other => tracing::warn!("unknown callback action: {other}"),
     }
     Ok(())
+}
+
+async fn deliver_resolution_with_outbox(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &Arc<BotContext>,
+    res: &WindowResolution,
+    now: u64,
+) {
+    let storage = &ctx.coordinator.storage;
+    let payload_json = match serde_json::to_value(res) {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(window_id = %res.window_id.0, "serialize resolution for outbox: {err}");
+            let _ = send_resolution_with_buttons(bot, target, ctx, res, now).await;
+            return;
+        }
+    };
+    let delivery = PendingDelivery {
+        id: res.window_id.0.clone(),
+        campaign_id: res.campaign_id.clone(),
+        chat_id: target.chat_id.0,
+        thread_id: target.thread_id_i32(),
+        payload_json,
+        attempts: 0,
+        // Lease the row for one retry interval so deadline_sweeper cannot race
+        // with the in-flight delivery and send a duplicate.
+        next_attempt_at_ms: now.saturating_add(delivery_retry_delay_ms(0)),
+    };
+    if let Err(err) = storage.enqueue_pending_delivery(&delivery).await {
+        tracing::warn!(window_id = %res.window_id.0, "enqueue_pending_delivery: {err}");
+    }
+    match send_resolution_with_buttons(bot, target, ctx, res, now).await {
+        Ok(()) => {
+            if let Err(err) = storage.mark_delivery_succeeded(&res.window_id.0).await {
+                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                chat_id = target.chat_id.0,
+                window_id = %res.window_id.0,
+                "resolution delivery failed, queued for retry: {err}"
+            );
+            let next_at = now.saturating_add(delivery_retry_delay_ms(0));
+            if let Err(mark_err) = storage
+                .mark_delivery_failed(&res.window_id.0, next_at)
+                .await
+            {
+                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+            }
+        }
+    }
+}
+
+async fn retry_pending_deliveries(bot: &Bot, ctx: &Arc<BotContext>, now: u64) {
+    let storage = &ctx.coordinator.storage;
+    let due = match storage
+        .list_due_deliveries(now, MAX_DELIVERY_ATTEMPTS, 20)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("list_due_deliveries: {err}");
+            return;
+        }
+    };
+    for delivery in due {
+        let Ok(res) = serde_json::from_value::<WindowResolution>(delivery.payload_json) else {
+            tracing::warn!(delivery_id = %delivery.id, "dropping corrupt pending delivery");
+            let _ = storage.mark_delivery_succeeded(&delivery.id).await;
+            continue;
+        };
+        let target = ChatTarget::from_db(delivery.chat_id, delivery.thread_id);
+        match send_resolution_with_buttons(bot, target, ctx, &res, now).await {
+            Ok(()) => {
+                if let Err(err) = storage.mark_delivery_succeeded(&delivery.id).await {
+                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
+                }
+                tracing::info!(
+                    chat_id = delivery.chat_id,
+                    delivery_id = %delivery.id,
+                    attempts = delivery.attempts + 1,
+                    "delivered queued resolution from outbox"
+                );
+            }
+            Err(err) => {
+                let next_at = now.saturating_add(delivery_retry_delay_ms(delivery.attempts));
+                if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await {
+                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                }
+                tracing::warn!(
+                    chat_id = delivery.chat_id,
+                    delivery_id = %delivery.id,
+                    attempts = delivery.attempts + 1,
+                    "outbox retry failed: {err}"
+                );
+            }
+        }
+    }
 }
 
 async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
@@ -1604,6 +1710,7 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
         {
             tracing::debug!("pruned ui callbacks: {pruned}");
         }
+        retry_pending_deliveries(&bot, &ctx, now).await;
         let resolutions = match ctx.coordinator.sweep_expired_windows(now).await {
             Ok(resolutions) => resolutions,
             Err(err) => {
@@ -1623,17 +1730,14 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
                 Some(&campaign.id.0),
                 "sweeper resolved",
             );
-            if let Err(err) = send_resolution_with_buttons(
+            deliver_resolution_with_outbox(
                 &bot,
                 ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id),
                 &ctx,
                 res,
                 now,
             )
-            .await
-            {
-                tracing::warn!("sweep notify chat {}: {err}", campaign.telegram_chat_id);
-            }
+            .await;
         }
     }
 }

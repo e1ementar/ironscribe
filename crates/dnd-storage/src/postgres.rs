@@ -16,8 +16,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
 
 use crate::{
-    LoreHit, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64, window_kind_str,
-    window_status_str, window_write_error,
+    LoreHit, PendingDelivery, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64,
+    window_kind_str, window_status_str, window_write_error,
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
@@ -144,6 +144,32 @@ impl UiCallbackRow {
             action_kind: self.action_kind,
             payload: self.payload_json.0,
             expires_at_ms: to_u64(self.expires_at_ms)?,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingDeliveryRow {
+    id: String,
+    campaign_id: String,
+    chat_id: i64,
+    thread_id: Option<i32>,
+    payload_json: Json<serde_json::Value>,
+    attempts: i32,
+    next_attempt_at_ms: i64,
+}
+
+impl PendingDeliveryRow {
+    fn into_domain(self) -> Result<PendingDelivery> {
+        Ok(PendingDelivery {
+            id: self.id,
+            campaign_id: CampaignId(self.campaign_id),
+            chat_id: self.chat_id,
+            thread_id: self.thread_id,
+            payload_json: self.payload_json.0,
+            attempts: u32::try_from(self.attempts)
+                .map_err(|_| StorageError::OutOfRange(i128::from(self.attempts)))?,
+            next_attempt_at_ms: to_u64(self.next_attempt_at_ms)?,
         })
     }
 }
@@ -1109,6 +1135,69 @@ impl Storage for PostgresStorage {
         )
         .bind(chat_id)
         .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO pending_deliveries
+                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&delivery.id)
+        .bind(&delivery.campaign_id.0)
+        .bind(delivery.chat_id)
+        .bind(delivery.thread_id)
+        .bind(Json(&delivery.payload_json))
+        .bind(to_i32(delivery.attempts)?)
+        .bind(to_i64(delivery.next_attempt_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_due_deliveries(
+        &self,
+        now_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>> {
+        let rows = sqlx::query_as::<_, PendingDeliveryRow>(
+            "SELECT id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms
+               FROM pending_deliveries
+              WHERE next_attempt_at_ms <= $1 AND attempts < $2
+              ORDER BY next_attempt_at_ms ASC
+              LIMIT $3",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(to_i32(max_attempts)?)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(PendingDeliveryRow::into_domain)
+            .collect()
+    }
+
+    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pending_deliveries WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET attempts = attempts + 1, next_attempt_at_ms = $2
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(to_i64(next_attempt_at_ms)?)
         .execute(&self.pool)
         .await?;
         Ok(())
