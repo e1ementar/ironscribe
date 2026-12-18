@@ -69,8 +69,7 @@ pub struct WindowResolution {
     pub next_window: Option<ActionWindow>,
     pub is_campaign_finished: bool,
     pub state_changes: Vec<String>,
-    pub next_scene_title: Option<String>,
-    pub next_scene_seed: Option<String>,
+    pub next_scene_intro: Option<String>,
     pub summary: Option<EpisodeSummary>,
 }
 
@@ -144,7 +143,7 @@ impl TurnCoordinator {
         self.scenario
             .scenes
             .get(&SceneId(scene_id.to_string()))
-            .map(|scene| (scene.title.as_str(), scene.prompt_seed.as_str()))
+            .map(|scene| (scene.title.as_str(), scene.player_intro.as_str()))
     }
 
     fn scene_title(&self, scene_id: &str) -> String {
@@ -171,13 +170,15 @@ impl TurnCoordinator {
                 });
             }
             // Resolution closes the old window before opening its successor.
-            // A closed non-finale must not be mistaken for a finished campaign.
+            // A closed non-finale must not be mistaken for a finished campaign,
+            // unless its deadline passed >5 minutes ago (crash recovery escape hatch).
             if let Some(window) = self.storage.get_last_closed_window(&campaign.id).await?
                 && !self
                     .scenario
                     .scenes
                     .get(&SceneId(window.scene_id))
                     .is_some_and(|scene| scene.is_finale)
+                && now_ms <= window.deadline_ms.saturating_add(5 * 60 * 1_000)
             {
                 return Err(EngineError::OneshotResolving);
             }
@@ -196,8 +197,7 @@ impl TurnCoordinator {
         if matches!(
             &result,
             Err(EngineError::Storage(StorageError::OneshotChanged))
-        )
-            && let Some(campaign) = self.storage.get_campaign_by_chat(chat_id).await?
+        ) && let Some(campaign) = self.storage.get_campaign_by_chat(chat_id).await?
             && let Some(window) = self.storage.get_open_window(&campaign.id).await?
         {
             return Err(EngineError::ActiveOneshot {
@@ -686,12 +686,6 @@ impl TurnCoordinator {
             }
         };
 
-        let vote_winner = if window.kind == WindowKind::Vote {
-            window.resolve_vote(campaign.owner)
-        } else {
-            None
-        };
-
         // Auto-roll any recorded, unlocked actions with a formula.
         let to_roll: Vec<(UserId, DiceExpression, Option<u8>)> = window
             .slots
@@ -770,23 +764,27 @@ impl TurnCoordinator {
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
         let mut state_changes: Vec<String> = Vec::new();
-        let (narration, next_scene, entries) = match self
-            .dm_resolution_loop(
-                &campaign,
-                &window,
-                &roll_summaries,
-                prev_summary.as_ref(),
-                &mut state_changes,
-            )
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                // Roll back Closing -> Open so a transient LLM error does not wedge the campaign.
-                let mut reopened = window;
-                reopened.status = WindowStatus::Open;
-                let _ = self.storage.upsert_window(&reopened).await;
-                return Err(err);
+        let (narration, next_scene, entries) = if window.kind == WindowKind::Vote {
+            self.resolve_route_vote(&campaign, &window)
+        } else {
+            match self
+                .dm_resolution_loop(
+                    &campaign,
+                    &window,
+                    &roll_summaries,
+                    prev_summary.as_ref(),
+                    &mut state_changes,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    // Roll back Closing -> Open so a transient LLM error does not wedge the campaign.
+                    let mut reopened = window;
+                    reopened.status = WindowStatus::Open;
+                    let _ = self.storage.upsert_window(&reopened).await;
+                    return Err(err);
+                }
             }
         };
 
@@ -816,9 +814,7 @@ impl TurnCoordinator {
             })
             .await?;
 
-        let next_scene_id = vote_winner
-            .or(next_scene)
-            .unwrap_or_else(|| window.scene_id.clone());
+        let next_scene_id = next_scene.unwrap_or_else(|| window.scene_id.clone());
 
         // Finalize window status as Closed after LLM resolution succeeded.
         let mut finalized_window = window;
@@ -830,8 +826,7 @@ impl TurnCoordinator {
         let _ = self.storage.upsert_campaign(&updated_campaign).await?;
         let is_campaign_finished = current_is_finale;
         let mut next_window = None;
-        let mut next_scene_title = None;
-        let mut next_scene_seed = None;
+        let mut next_scene_intro = None;
         if !is_campaign_finished
             && let Some(node) = self.scenario.scenes.get(&SceneId(next_scene_id.clone()))
         {
@@ -870,9 +865,8 @@ impl TurnCoordinator {
             } else {
                 WindowKind::Action
             };
-            if next_scene_id != window.scene_id {
-                next_scene_title = Some(node.title.clone());
-                next_scene_seed = Some(node.prompt_seed.clone());
+            if next_scene_id != window.scene_id && !node.player_intro.is_empty() {
+                next_scene_intro = Some(node.player_intro.clone());
             }
             next_window = Some(
                 self.open_window(
@@ -896,10 +890,46 @@ impl TurnCoordinator {
             next_window,
             is_campaign_finished,
             state_changes,
-            next_scene_title,
-            next_scene_seed,
+            next_scene_intro,
             summary: Some(summary),
         })
+    }
+
+    fn resolve_route_vote(
+        &self,
+        campaign: &Campaign,
+        window: &ActionWindow,
+    ) -> (String, Option<String>, Vec<EpistemicEntry>) {
+        // The tally, not the narrator, determines which scene the party enters.
+        let route = window.resolve_vote(campaign.owner).and_then(|winner| {
+            self.scenario
+                .scenes
+                .get(&SceneId(window.scene_id.clone()))?
+                .edges
+                .iter()
+                .find(|edge| edge.requires_vote && edge.to.0 == winner)
+        });
+        let (narration, destination, entries) = route.map_or_else(
+            || {
+                (
+                    "Маршрут пока не выбран. Вы остаетесь на месте.".to_owned(),
+                    None,
+                    Vec::new(),
+                )
+            },
+            |edge| {
+                let text = format!("Выбран маршрут «{}».", edge.label);
+                let entry = EpistemicEntry::new(
+                    Uuid::new_v4().to_string(),
+                    campaign.id.clone(),
+                    EpistemicStatus::ObservedFact,
+                    text.clone(),
+                    campaign.turn,
+                );
+                (text, Some(edge.to.0.clone()), vec![entry])
+            },
+        );
+        (narration, destination, entries)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1109,15 +1139,22 @@ impl TurnCoordinator {
                             continue;
                         };
                         let from = SceneId(window.scene_id.clone());
-                        let allowed = self
-                            .scenario
-                            .scenes
-                            .get(&from)
-                            .is_some_and(|node| node.edges.iter().any(|edge| edge.to.0 == to));
+                        let allowed = self.scenario.scenes.get(&from).is_some_and(|node| {
+                            node.edges
+                                .iter()
+                                .any(|edge| !edge.requires_vote && edge.to.0 == to)
+                        });
                         if !allowed {
                             messages.push(tool_message(
                                 call,
                                 &json!({ "error": format!("edge {} -> {} is not allowed", window.scene_id, to) }),
+                            ));
+                            continue;
+                        }
+                        if next_scene.as_ref().is_some_and(|chosen| chosen != &to) {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "a transition is already recorded for this window" }),
                             ));
                             continue;
                         }
@@ -1182,12 +1219,15 @@ impl TurnCoordinator {
         );
         if let Some(node) = node {
             let _ = writeln!(out, "Текущая сцена: {}. {}", node.title, node.prompt_seed);
+            out.push_str(
+                "Заметки сцены предназначены мастеру. Открывай детали, когда герои могут их заметить.\n",
+            );
             if !node.clues.is_empty() {
                 let _ = writeln!(out, "Улики: {}.", node.clues.join("; "));
             }
             if !node.edges.is_empty() {
                 out.push_str("Разрешенные выходы из сцены:\n");
-                for edge in &node.edges {
+                for edge in node.edges.iter().filter(|edge| !edge.requires_vote) {
                     let _ = writeln!(out, "- {} -> «{}»", edge.label, edge.to.0);
                 }
             }
@@ -1244,7 +1284,8 @@ impl TurnCoordinator {
             out.push_str(
                 "Разреши исход через инструменты (change_hp, grant_item, set_condition, advance_scene, \
                  record_epistemic_entry — при бое, уроне, ловушках или находках обязательно вызывай change_hp/set_condition/grant_item), \
-                 затем закончи короткой сценой с вопросом «Что делаете?».\n",
+                 опиши исход в текущей сцене. После advance_scene начало следующей сцены добавит игра. \
+                 Не добавляй приглашение к следующему ходу: его покажет интерфейс.\n",
             );
         }
         out
@@ -1576,7 +1617,11 @@ mod tests {
             Err(EngineError::OneshotResolving)
         ));
         assert_eq!(
-            coordinator.storage.get_open_window(&campaign.id).await.unwrap(),
+            coordinator
+                .storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap(),
             Some(saved),
         );
     }
@@ -1606,7 +1651,11 @@ mod tests {
             Err(EngineError::Storage(StorageError::OutOfRange(_)))
         ));
         assert_eq!(
-            coordinator.storage.get_campaign_by_chat(chat).await.unwrap(),
+            coordinator
+                .storage
+                .get_campaign_by_chat(chat)
+                .await
+                .unwrap(),
             Some(old.clone()),
         );
         assert_eq!(
@@ -1628,10 +1677,39 @@ mod tests {
         ));
         assert_ne!(new.id, old.id);
         assert_eq!(new.telegram_thread_id, Some(12));
-        assert_eq!(coordinator.storage.get_campaign_by_chat(chat).await.unwrap(), Some(new));
-        assert!(coordinator.storage.get_open_window(&old.id).await.unwrap().is_none());
-        assert!(coordinator.storage.get_campaign(&old.id).await.unwrap().is_some());
-        assert!(!coordinator.storage.list_events(&old.id, 0, 10).await.unwrap().is_empty());
+        assert_eq!(
+            coordinator
+                .storage
+                .get_campaign_by_chat(chat)
+                .await
+                .unwrap(),
+            Some(new)
+        );
+        assert!(
+            coordinator
+                .storage
+                .get_open_window(&old.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            coordinator
+                .storage
+                .get_campaign(&old.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_ne!(
+            coordinator
+                .storage
+                .list_events(&old.id, 0, 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1785,24 +1863,25 @@ mod tests {
 
         let mut responses = Vec::new();
         for (_from, to, vote_opt) in &path {
-            if vote_opt.is_none() {
-                responses.push(CompletionResponse {
-                    text: None,
-                    tool_calls: vec![tool_call(
-                        "s1",
-                        "propose_stakes",
-                        json!({
-                            "understood_intent": "Двигаться вперед",
-                            "formula": "1d20+2",
-                            "dc": 10,
-                            "failure_cost": "Задержка",
-                            "safe_fallback": "Обойти"
-                        }),
-                    )],
-                    input_tokens: 10,
-                    output_tokens: 10,
-                });
+            if vote_opt.is_some() {
+                continue;
             }
+            responses.push(CompletionResponse {
+                text: None,
+                tool_calls: vec![tool_call(
+                    "s1",
+                    "propose_stakes",
+                    json!({
+                        "understood_intent": "Двигаться вперед",
+                        "formula": "1d20+2",
+                        "dc": 10,
+                        "failure_cost": "Задержка",
+                        "safe_fallback": "Обойти"
+                    }),
+                )],
+                input_tokens: 10,
+                output_tokens: 10,
+            });
             responses.push(CompletionResponse {
                 text: None,
                 tool_calls: vec![tool_call("a1", "advance_scene", json!({ "to": to }))],
@@ -1938,10 +2017,202 @@ mod tests {
         assert_ne!(second_campaign.id, campaign.id);
         assert_eq!(second_window.status, WindowStatus::Open);
         assert_eq!(
-            storage.get_campaign_by_chat(-999).await.unwrap().unwrap().id,
+            storage
+                .get_campaign_by_chat(-999)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             second_campaign.id
         );
         assert!(storage.get_campaign(&campaign.id).await.unwrap().is_some());
+    }
+
+    async fn oneshot_at_route_vote(
+        llm: Arc<MockLlmProvider>,
+        multiple_players: bool,
+    ) -> (TurnCoordinator, Campaign) {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let coordinator = TurnCoordinator::new(
+            storage.clone(),
+            llm,
+            "mock".to_owned(),
+            starter_oneshot_ashen_dawn(),
+        );
+        let owner = UserId(1);
+        let mut members = BTreeMap::from([(owner, CampaignRole::Owner)]);
+        if multiple_players {
+            members.insert(UserId(2), CampaignRole::Player);
+        }
+        let slots = members
+            .keys()
+            .map(|&user| (user, PlayerSlotState::Pending))
+            .collect();
+        let campaign = Campaign {
+            id: CampaignId("route-vote".into()),
+            telegram_chat_id: -311,
+            telegram_thread_id: None,
+            name: "Проверка развилки".into(),
+            settings: CampaignSettings {
+                ruleset: RulesetKind::Srd2024,
+                combat_mode: CombatMode::TheaterOfTheMind,
+                turn_trigger: TurnTriggerMode::Explicit,
+                locale: Locale::Ru,
+                show_en_terms_hint: false,
+            },
+            owner,
+            members,
+            turn: TurnNumber(1),
+            version: 1,
+            initiative_order: Vec::new(),
+            active_character: None,
+        };
+        storage.upsert_campaign(&campaign).await.unwrap();
+        let vote = VoteWindowState {
+            prompt: "Куда двигаться?".into(),
+            options: coordinator.scenario.scenes[&SceneId("west-arch".into())]
+                .edges
+                .iter()
+                .map(|edge| VoteOption {
+                    id: edge.to.0.clone(),
+                    label: edge.label.clone(),
+                })
+                .collect(),
+            votes: BTreeMap::new(),
+            tie_breaker: TieBreaker::CaptainThenRandom,
+            extended_once: false,
+        };
+        coordinator
+            .open_window(
+                &campaign.id,
+                "west-arch".into(),
+                WindowKind::Vote,
+                slots,
+                Some(vote),
+                1_000,
+                60_000,
+            )
+            .await
+            .unwrap();
+        (coordinator, campaign)
+    }
+
+    #[tokio::test]
+    async fn route_vote_uses_the_players_choice_without_asking_the_model() {
+        for (route, other_route, tie) in [
+            ("ambush", "negotiation", false),
+            ("negotiation", "ambush", false),
+            ("negotiation", "ambush", true),
+        ] {
+            let llm = Arc::new(MockLlmProvider::new(vec![resp_tools(vec![tool_call(
+                "conflicting",
+                "advance_scene",
+                json!({ "to": other_route }),
+            )])]));
+            let (coordinator, campaign) = oneshot_at_route_vote(llm.clone(), tie).await;
+            if tie {
+                assert!(
+                    coordinator
+                        .cast_vote(&campaign.id, UserId(2), other_route, 1_500)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let result = coordinator
+                .cast_vote(&campaign.id, UserId(1), route, 2_000)
+                .await
+                .unwrap()
+                .unwrap();
+            let edge = coordinator.scenario.scenes[&SceneId("west-arch".into())]
+                .edges
+                .iter()
+                .find(|edge| edge.to.0 == route)
+                .unwrap();
+            let scene = &coordinator.scenario.scenes[&SceneId(route.into())];
+
+            assert_eq!(result.next_scene_id, route);
+            let next = result.next_window.unwrap();
+            assert_eq!(next.kind, WindowKind::Action);
+            assert_eq!(next.scene_id, route);
+            assert_eq!(
+                result.next_scene_intro.as_deref(),
+                Some(scene.player_intro.as_str()),
+            );
+            assert!(!scene.player_intro.contains(scene.prompt_seed.as_str()));
+            assert!(result.narration.contains(&edge.label));
+            let summary = coordinator
+                .storage
+                .get_latest_episode_summary(&campaign.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(summary.entries[0].text, result.narration);
+            assert!(llm.recorded_requests().is_empty());
+            assert_eq!(llm.remaining(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn action_narration_cannot_bypass_a_required_route_vote() {
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![tool_call(
+                "bypass",
+                "advance_scene",
+                json!({ "to": "ambush" }),
+            )]),
+            resp_text("Вы ещё у арки."),
+        ]));
+        let (coordinator, campaign) = oneshot_at_route_vote(llm.clone(), false).await;
+        let mut window = coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        window.kind = WindowKind::Action;
+        window.vote = None;
+        coordinator.storage.upsert_window(&window).await.unwrap();
+
+        let result = coordinator
+            .close_and_resolve_window(&campaign.id, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(result.next_scene_id, "west-arch");
+        assert!(result.next_scene_intro.is_none());
+        assert_eq!(result.next_window.unwrap().kind, WindowKind::Vote);
+        let requests = llm.recorded_requests();
+        assert!(requests[1].messages.iter().any(|message| {
+            message.role == "tool"
+                && message
+                    .content
+                    .contains("edge west-arch -> ambush is not allowed")
+        }));
+    }
+
+    #[tokio::test]
+    async fn empty_route_vote_keeps_the_party_at_the_fork() {
+        let llm = Arc::new(MockLlmProvider::new(Vec::new()));
+        let (coordinator, campaign) = oneshot_at_route_vote(llm.clone(), false).await;
+        let deadline = coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .deadline_ms;
+        let mut results = coordinator.sweep_expired_windows(deadline).await.unwrap();
+        assert_eq!(results.len(), 1);
+        let result = results.pop().unwrap();
+        assert_eq!(result.next_scene_id, "west-arch");
+        assert!(result.next_scene_intro.is_none());
+        assert!(result.narration.contains("Маршрут пока не выбран"));
+        let next = result.next_window.unwrap();
+        assert_eq!(next.scene_id, "west-arch");
+        assert_eq!(next.kind, WindowKind::Vote);
+        assert!(next.vote.unwrap().votes.is_empty());
+        assert!(llm.recorded_requests().is_empty());
     }
 
     /// Live-LLM end-to-end smoke test (no Telegram, no Docker, no prod users).
@@ -1950,9 +2221,11 @@ mod tests {
     #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh"]
     async fn live_llm_oneshot_smoke() {
         let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
-        let base_url = std::env::var("LLM_BASE_URL")
-            .unwrap_or_else(|_| "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string());
-        let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
+        let base_url = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| {
+            "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string()
+        });
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
 
         let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
         storage.migrate().await.unwrap();
@@ -1974,7 +2247,10 @@ mod tests {
             .start_oneshot(-777_001, None, UserId(1), WindowPreset::Standard12h, 1_000)
             .await
             .expect("start_oneshot");
-        println!("=== LIVE SMOKE: started {} (scene: {}) ===", campaign.name, first_window.scene_id);
+        println!(
+            "=== LIVE SMOKE: started {} (scene: {}) ===",
+            campaign.name, first_window.scene_id
+        );
 
         let actions = [
             "Бросаюсь на слугу с татуировкой ворона, пытаясь выхватить медальон!",

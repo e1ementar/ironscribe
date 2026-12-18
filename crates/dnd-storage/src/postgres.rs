@@ -10,7 +10,7 @@ use dnd_domain::model::{
     Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet, TurnNumber,
     UserId,
 };
-use dnd_domain::window::ActionWindow;
+use dnd_domain::window::{ActionWindow, WindowStatus};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
@@ -350,6 +350,7 @@ impl Storage for PostgresStorage {
         )
         .bind(&window.id.0)
         .bind(&window.campaign_id.0)
+        .bind(&window.scene_id)
         .bind(window_kind_str(window.kind))
         .bind(to_i64(window.deadline_ms)?)
         .bind(window.version)
@@ -361,14 +362,12 @@ impl Storage for PostgresStorage {
             turn: campaign.turn,
             actor: hero.id.clone(),
         };
-        sqlx::query(
-            "INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES ($1, $2, $3)",
-        )
-        .bind(&campaign.id.0)
-        .bind(to_i64(window.opens_at_ms)?)
-        .bind(Json(serde_json::to_value(&event)?))
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES ($1, $2, $3)")
+            .bind(&campaign.id.0)
+            .bind(to_i64(window.opens_at_ms)?)
+            .bind(Json(serde_json::to_value(&event)?))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -687,6 +686,19 @@ impl Storage for PostgresStorage {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|Json(window)| window))
+    }
+
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
+        let scene_id = sqlx::query_scalar(
+            "SELECT scene_id FROM action_windows WHERE campaign_id = $1
+              ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
+                       CAST(window_json->>'opens_at_ms' AS NUMERIC) DESC, updated_at DESC, id DESC
+              LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(scene_id)
     }
 
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {

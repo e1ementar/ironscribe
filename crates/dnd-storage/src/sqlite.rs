@@ -7,7 +7,7 @@ use chrono::Utc;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{Campaign, CampaignId, CharacterId, CharacterSheet, TurnNumber, UserId};
-use dnd_domain::window::ActionWindow;
+use dnd_domain::window::{ActionWindow, WindowStatus};
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -361,6 +361,7 @@ impl Storage for SqliteStorage {
         )
         .bind(&window.id.0)
         .bind(&window.campaign_id.0)
+        .bind(&window.scene_id)
         .bind(window_kind_str(window.kind))
         .bind(to_i64(window.deadline_ms)?)
         .bind(window.version)
@@ -372,14 +373,12 @@ impl Storage for SqliteStorage {
             turn: campaign.turn,
             actor: hero.id.clone(),
         };
-        sqlx::query(
-            "INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES (?1, ?2, ?3)",
-        )
-        .bind(&campaign.id.0)
-        .bind(to_i64(window.opens_at_ms)?)
-        .bind(serde_json::to_string(&event)?)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES (?1, ?2, ?3)")
+            .bind(&campaign.id.0)
+            .bind(to_i64(window.opens_at_ms)?)
+            .bind(serde_json::to_string(&event)?)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -710,6 +709,20 @@ impl Storage for SqliteStorage {
         .fetch_optional(&self.pool)
         .await?;
         row.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
+        let scene_id = sqlx::query_scalar(
+            "SELECT scene_id FROM action_windows WHERE campaign_id = ?1
+              ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
+                       json_extract(window_json, '$.opens_at_ms') DESC,
+                       updated_at DESC, id DESC
+              LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(scene_id)
     }
 
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
@@ -1410,6 +1423,79 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn current_scene_survives_reopening_the_database() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+
+        let path = std::env::temp_dir().join(format!("ironscribe-{}.db", uuid::Uuid::new_v4()));
+        let path = path.to_str().unwrap();
+        let mut storage = SqliteStorage::new(path).await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let campaign = campaign_fixture("camp-map", 4100);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        assert_eq!(
+            storage.get_current_scene_id(&campaign.id).await.unwrap(),
+            None,
+        );
+
+        for (index, scene_id) in ["tavern", "west-arch", "ambush", "negotiation", "finale"]
+            .into_iter()
+            .enumerate()
+        {
+            let opens_at_ms = index as u64 * 1_000;
+            let mut window = storage
+                .upsert_window(&ActionWindow {
+                    id: WindowId(format!("map-{index}")),
+                    campaign_id: campaign.id.clone(),
+                    scene_id: scene_id.to_owned(),
+                    kind: WindowKind::Action,
+                    status: WindowStatus::Open,
+                    opens_at_ms,
+                    deadline_ms: opens_at_ms + 1_000,
+                    version: 1,
+                    scoreboard_message_id: None,
+                    slots: BTreeMap::new(),
+                    vote: None,
+                })
+                .await
+                .unwrap();
+
+            storage.pool.close().await;
+            storage = SqliteStorage::new(path).await.unwrap();
+            assert_eq!(
+                storage
+                    .get_current_scene_id(&campaign.id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(scene_id),
+            );
+            window.status = WindowStatus::Closed;
+            storage.upsert_window(&window).await.unwrap();
+        }
+
+        storage.pool.close().await;
+        storage = SqliteStorage::new(path).await.unwrap();
+        assert_eq!(
+            storage
+                .get_current_scene_id(&campaign.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("finale"),
+        );
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        storage.pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

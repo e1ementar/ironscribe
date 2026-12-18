@@ -184,6 +184,8 @@ pub trait Storage: Send + Sync {
         &self,
         campaign_id: &CampaignId,
     ) -> Result<Option<ActionWindow>>;
+    /// Scene of the active window, or the latest completed window if play has stopped.
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>>;
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>>;
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()>;
     async fn get_latest_episode_summary(

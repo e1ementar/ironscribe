@@ -16,10 +16,12 @@ use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
 use dnd_domain::model::{Campaign, CampaignRole, UserId};
+use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
 };
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
+use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::UiCallback;
 use dnd_telemetry::{
@@ -582,13 +584,38 @@ pub fn render_dm_html(input: &str) -> String {
         .join("\n")
 }
 
+fn without_turn_invitation(narration: &str) -> &str {
+    let narration = narration.trim_end();
+    ["Что делаете?", "Что делаешь?", "Что делаете дальше?"]
+        .into_iter()
+        .find_map(|prompt| {
+            let prefix = narration.strip_suffix(prompt).or_else(|| {
+                narration
+                    .strip_suffix("**")?
+                    .strip_suffix(prompt)?
+                    .strip_suffix("**")
+            })?;
+            let text = prefix.trim_end();
+            // Keep questions spoken by NPCs, such as a line ending in a quotation mark.
+            (text.is_empty() || prefix.ends_with('\n') || text.ends_with(['.', '!', '?']))
+                .then_some(text)
+        })
+        .unwrap_or(narration)
+}
+
 fn format_resolution(res: &WindowResolution) -> String {
     let heading = if res.is_campaign_finished {
         "<b>Партия завершена (финал)</b>"
     } else {
         "<b>Итог окна</b>"
     };
-    let mut out = format!("{heading}\n{}\n", render_dm_html(&res.narration));
+    let mut out = format!(
+        "{heading}\n{}\n",
+        render_dm_html(without_turn_invitation(&res.narration))
+    );
+    if let Some(intro) = res.next_scene_intro.as_deref() {
+        let _ = writeln!(out, "\n{}", escape_html(intro));
+    }
     if !res.roll_summaries.is_empty() {
         out.push_str("\n<b>Броски</b>\n");
         for line in &res.roll_summaries {
@@ -613,21 +640,15 @@ fn format_resolution(res: &WindowResolution) -> String {
             "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
         );
     } else if let Some(next) = &res.next_window {
-        if next.kind == WindowKind::Action
-            && let Some(title) = res.next_scene_title.as_deref()
-        {
-            let _ = writeln!(out, "\n<b>Сцена: {}</b>", escape_html(title));
-            if let Some(seed) = res.next_scene_seed.as_deref() {
-                let _ = writeln!(out, "{}", escape_html(seed));
-            }
-            out.push_str("<b>Что делаете?</b> (ответьте реплаем на это сообщение)\n");
-        }
         let _ = writeln!(
             out,
             "Следующее окно ({}): до {}",
             kind_label(next.kind),
             fmt_msk(next.deadline_ms)
         );
+        if next.kind == WindowKind::Action {
+            out.push_str("\n<b>Что делаете?</b> (ответьте реплаем на это сообщение)");
+        }
     }
     out
 }
@@ -691,7 +712,10 @@ async fn send_started_oneshot(
     window: &ActionWindow,
     now: u64,
 ) -> ResponseResult<()> {
-    let mut text = format!("<b>Ваншот «{}» запущен.</b>\n\n", escape_html(&campaign.name));
+    let mut text = format!(
+        "<b>Ваншот «{}» запущен.</b>\n\n",
+        escape_html(&campaign.name)
+    );
     if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
         let _ = writeln!(
             text,
@@ -723,7 +747,10 @@ async fn send_active_oneshot(
     user: UserId,
     now: u64,
 ) -> ResponseResult<()> {
-    let mut text = format!("<b>Уже идёт партия «{}».</b>\n", escape_html(&campaign.name));
+    let mut text = format!(
+        "<b>Уже идёт партия «{}».</b>\n",
+        escape_html(&campaign.name)
+    );
     if campaign.telegram_thread_id == target.thread_id_i32() {
         if let Some((title, _)) = ctx.coordinator.scene_intro(&window.scene_id) {
             let _ = writeln!(text, "Сцена: {}.", escape_html(title));
@@ -737,7 +764,11 @@ async fn send_active_oneshot(
     if window.status == WindowStatus::Closing {
         text.push_str("Мастер подводит итог текущего окна.");
     } else {
-        let _ = writeln!(text, "Дедлайн текущего окна: {}.", fmt_msk(window.deadline_ms));
+        let _ = writeln!(
+            text,
+            "Дедлайн текущего окна: {}.",
+            fmt_msk(window.deadline_ms)
+        );
     }
 
     let keyboard = if window.status == WindowStatus::Open
@@ -985,8 +1016,7 @@ pub async fn handle_command(
                     send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
                 }
                 Err(EngineError::ActiveOneshot { campaign, window }) => {
-                    send_active_oneshot(&bot, target, &ctx, &campaign, &window, user, now)
-                        .await?;
+                    send_active_oneshot(&bot, target, &ctx, &campaign, &window, user, now).await?;
                 }
                 Err(err) => return report_error(&bot, target, err).await,
             }
@@ -1094,8 +1124,20 @@ pub async fn handle_command(
             }
         }
         Command::Map => {
+            let scene_id = try_or_report!(
+                storage.get_current_scene_id(&campaign.id).await,
+                bot,
+                target
+            );
+            let map = match scene_map(&ctx.coordinator.scenario, scene_id) {
+                Ok(map) => map,
+                Err(text) => {
+                    let sent = send_plain(&bot, target, &text).await?;
+                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    return Ok(());
+                }
+            };
             ctx.metrics.record_map_render();
-            let map = dnd_map::GridMap::starter_tavern_map();
             let png = try_or_report!(dnd_map::render_png(&map), bot, target);
             let caption = format!(
                 "<b>Карта: {}</b> ({}x{}, 1 клетка = 5 фт)",
@@ -1684,9 +1726,40 @@ pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
         .await;
 }
 
+fn scene_map(scenario: &ScenarioGraph, scene_id: Option<String>) -> Result<GridMap, String> {
+    let Some(scene) = scene_id.and_then(|id| scenario.scenes.get(&SceneId(id))) else {
+        return Err("Не удалось определить текущую сцену. Карта недоступна.".to_owned());
+    };
+
+    match (scenario.id.as_str(), scene.id.0.as_str()) {
+        ("ashen-dawn", "tavern") => Ok(GridMap::starter_tavern_plan()),
+        _ => Err("Для текущей сцены карта не подготовлена.".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_map_shows_only_the_current_scene() {
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let map = scene_map(&scenario, Some("tavern".to_owned())).unwrap();
+        assert_eq!((map.width, map.height), (12, 10));
+        assert_eq!(map.tokens(), []);
+
+        for id in ["west-arch", "ambush", "negotiation", "finale"] {
+            let msg = scene_map(&scenario, Some(id.to_owned())).unwrap_err();
+            assert_eq!(msg, "Для текущей сцены карта не подготовлена.");
+            assert!(!msg.contains("Засада"));
+        }
+        for id in [None, Some("unknown".to_owned())] {
+            assert_eq!(
+                scene_map(&scenario, id).unwrap_err(),
+                "Не удалось определить текущую сцену. Карта недоступна.",
+            );
+        }
+    }
 
     #[test]
     fn escape_html_escapes_required_chars() {
@@ -1721,6 +1794,56 @@ mod tests {
         assert_eq!(
             render_dm_html("незакрытый **жирный и *курсив"),
             "незакрытый **жирный и *курсив"
+        );
+    }
+
+    #[test]
+    fn transition_has_one_action_invitation_and_uses_only_the_player_intro() {
+        let next = ActionWindow {
+            id: WindowId("next".into()),
+            campaign_id: CampaignId("campaign".into()),
+            scene_id: "ambush".into(),
+            kind: WindowKind::Action,
+            status: dnd_domain::window::WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: std::collections::BTreeMap::new(),
+            vote: None,
+        };
+        let mut result = WindowResolution {
+            window_id: WindowId("closed".into()),
+            narration: "Вы сворачиваете под арку.\n**Что делаете?**".into(),
+            roll_summaries: Vec::new(),
+            next_scene_id: next.scene_id.clone(),
+            next_window: Some(next),
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: Some("Впереди ниша & лестница.".into()),
+            summary: None,
+        };
+        let text = format_resolution(&result);
+        assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди ниша &amp; лестница."));
+        assert_eq!(text.matches("Что делаете?").count(), 1);
+        assert!(!text.contains("Засада"));
+
+        result.next_window.as_mut().unwrap().kind = WindowKind::Vote;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+
+        result.next_window = None;
+        result.next_scene_intro = None;
+        result.is_campaign_finished = true;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+    }
+
+    #[test]
+    fn action_invitation_cleanup_keeps_npc_dialogue() {
+        let line = "Дозорный спрашивает: «Что делаете?»";
+        assert_eq!(without_turn_invitation(line), line);
+        assert_eq!(
+            without_turn_invitation("Дозорный опускает копьё. Что делаешь?"),
+            "Дозорный опускает копьё.",
         );
     }
 }
