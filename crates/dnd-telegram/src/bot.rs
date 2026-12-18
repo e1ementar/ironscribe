@@ -15,10 +15,10 @@ use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::UserId;
+use dnd_domain::model::{Campaign, CampaignRole, UserId};
 use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
-    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset,
+    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
 };
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
 use dnd_map::GridMap;
@@ -39,6 +39,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+const ONESHOT_CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
+const CANCEL_ONESHOT_PREFIX: &str = "cancel-oneshot:";
 const SWEEP_INTERVAL_MS: u64 = 30_000;
 const TELEGRAM_MAX_CHARS: usize = 4000;
 
@@ -282,6 +284,12 @@ fn friendly_error_message(err: &str) -> &'static str {
         "Ты еще не в партии. Нажми кнопку героя или введи /join."
     } else if err.contains("window is not open") || err.contains("no open") {
         "Это окно уже закрыто или обновлено. Проверь /status."
+    } else if err.contains("current oneshot changed") {
+        "Партия или окно уже изменились. Проверь /status."
+    } else if err.contains("oneshot is still resolving") {
+        "Текущее окно ещё подводит итог. Дождись ответа мастера."
+    } else if err.contains("only a campaign DM") {
+        "Заменить текущую партию может только её ведущий."
     } else if err.contains("paused") {
         "Твой персонаж сейчас на паузе. Вернуться: /resume."
     } else if err.contains("already locked") {
@@ -696,6 +704,103 @@ async fn build_join_keyboard(
     Ok(InlineKeyboardMarkup::new(vec![row]))
 }
 
+async fn send_started_oneshot(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    now: u64,
+) -> ResponseResult<()> {
+    let mut text = format!(
+        "<b>Ваншот «{}» запущен.</b>\n\n",
+        escape_html(&campaign.name)
+    );
+    if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
+        let _ = writeln!(
+            text,
+            "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
+            escape_html(title),
+            escape_html(seed),
+        );
+    }
+    text.push_str(
+        "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
+    );
+    let names = load_player_names(ctx, &campaign.id).await;
+    text.push_str(&format_scoreboard(window, &names));
+    let keyboard = match build_join_keyboard(ctx, &campaign.id, now).await {
+        Ok(keyboard) => keyboard,
+        Err(err) => return report_error(bot, target, err).await,
+    };
+    send_text_html(bot, target, &text, Some(keyboard)).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_active_oneshot(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    user: UserId,
+    now: u64,
+) -> ResponseResult<()> {
+    let mut text = format!(
+        "<b>Уже идёт партия «{}».</b>\n",
+        escape_html(&campaign.name)
+    );
+    if campaign.telegram_thread_id == target.thread_id_i32() {
+        if let Some((title, _)) = ctx.coordinator.scene_intro(&window.scene_id) {
+            let _ = writeln!(text, "Сцена: {}.", escape_html(title));
+        }
+        text.push_str(
+            "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние окна: /status.\n",
+        );
+    } else {
+        text.push_str("Чтобы продолжить, вернитесь в топик, в котором идёт игра.\n");
+    }
+    if window.status == WindowStatus::Closing {
+        text.push_str("Мастер подводит итог текущего окна.");
+    } else {
+        let _ = writeln!(
+            text,
+            "Дедлайн текущего окна: {}.",
+            fmt_msk(window.deadline_ms)
+        );
+    }
+
+    let keyboard = if window.status == WindowStatus::Open
+        && campaign.role_of(user).is_some_and(CampaignRole::is_dm)
+    {
+        let token = short_token();
+        let confirmation = UiCallback {
+            token: token.clone(),
+            campaign_id: campaign.id.clone(),
+            user_id: user,
+            action_kind: "replace_oneshot".into(),
+            payload: json!({ "window_id": window.id.0, "thread_id": target.thread_id_i32() }),
+            expires_at_ms: now + ONESHOT_CONFIRM_TTL_MS,
+        };
+        if let Err(err) = ctx.coordinator.storage.put_ui_callback(&confirmation).await {
+            return report_error(bot, target, err).await;
+        }
+        text.push_str("\nНачать новую партию? Текущее окно закроется, история сохранится.");
+        Some(InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("Начать новую партию", token.clone()),
+            InlineKeyboardButton::callback(
+                "Оставить текущую",
+                format!("{CANCEL_ONESHOT_PREFIX}{token}"),
+            ),
+        ]]))
+    } else {
+        None
+    };
+    send_text_html(bot, target, &text, keyboard).await?;
+    Ok(())
+}
+
 async fn send_resolution_with_buttons(
     bot: &Bot,
     target: ChatTarget,
@@ -896,39 +1001,25 @@ pub async fn handle_command(
         }
         Command::NewOneshot => {
             let now = now_ms();
-            let (campaign, window) = try_or_report!(
-                ctx.coordinator
-                    .start_oneshot(chat_id, user, WindowPreset::Standard12h, now)
-                    .await,
-                bot,
-                target
-            );
-            let _ = storage
-                .set_campaign_thread_id(&campaign.id, target.thread_id_i32())
-                .await;
-            let mut text = format!(
-                "<b>Ваншот «{}» запущен.</b>\n\n",
-                escape_html(&campaign.name),
-            );
-            if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
-                let _ = writeln!(
-                    text,
-                    "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
-                    escape_html(title),
-                    escape_html(seed),
-                );
+            match ctx
+                .coordinator
+                .start_oneshot(
+                    chat_id,
+                    target.thread_id_i32(),
+                    user,
+                    WindowPreset::Standard12h,
+                    now,
+                )
+                .await
+            {
+                Ok((campaign, window)) => {
+                    send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
+                }
+                Err(EngineError::ActiveOneshot { campaign, window }) => {
+                    send_active_oneshot(&bot, target, &ctx, &campaign, &window, user, now).await?;
+                }
+                Err(err) => return report_error(&bot, target, err).await,
             }
-            text.push_str(
-                "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
-            );
-            let names = load_player_names(&ctx, &campaign.id).await;
-            text.push_str(&format_scoreboard(&window, &names));
-            let keyboard = try_or_report!(
-                build_join_keyboard(&ctx, &campaign.id, now).await,
-                bot,
-                target
-            );
-            send_text_html(&bot, target, &text, Some(keyboard)).await?;
             return Ok(());
         }
         Command::Join
@@ -1271,9 +1362,11 @@ pub async fn handle_callback(
     ctx: Arc<BotContext>,
 ) -> ResponseResult<()> {
     let user = to_domain_user(q.from.id.0);
-    let Some(token) = q.data.as_deref() else {
+    let Some(data) = q.data.as_deref() else {
         return Ok(());
     };
+    let cancel_token = data.strip_prefix(CANCEL_ONESHOT_PREFIX);
+    let token = cancel_token.unwrap_or(data);
 
     let callback_target = q
         .message
@@ -1284,7 +1377,7 @@ pub async fn handle_callback(
         .message
         .as_ref()
         .map(teloxide::types::MaybeInaccessibleMessage::id);
-    if token == INFO_RULES_CALLBACK {
+    if cancel_token.is_none() && token == INFO_RULES_CALLBACK {
         bot.answer_callback_query(q.id).await?;
         if let Some(msg) = q.message {
             let target =
@@ -1332,7 +1425,56 @@ pub async fn handle_callback(
         ctx.cleanup.cancel(chat, msg_id, &ctx.metrics).await;
     }
 
+    if cancel_token.is_some() && cb.action_kind != "replace_oneshot" {
+        return Ok(());
+    }
     match cb.action_kind.as_str() {
+        "replace_oneshot" => {
+            let Some(callback_target) = callback_target else {
+                return Ok(());
+            };
+            let requested_thread = cb.payload.get("thread_id").and_then(Value::as_i64);
+            let Some(window_id) = cb.payload.get("window_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            if cb.user_id != user
+                || callback_target.chat_id.0 != campaign.telegram_chat_id
+                || callback_target.thread_id_i32().map(i64::from) != requested_thread
+            {
+                return Ok(());
+            }
+            if !try_or_report!(
+                storage.consume_oneshot_confirmation(token, user, now).await,
+                bot,
+                target
+            ) {
+                send_plain(&bot, target, "Подтверждение уже использовано или устарело.").await?;
+                return Ok(());
+            }
+            if let Some(msg_id) = callback_msg_id {
+                clear_inline_buttons(&bot, chat, msg_id).await;
+            }
+            if cancel_token.is_some() {
+                send_plain(&bot, target, "Текущая партия продолжается.").await?;
+                return Ok(());
+            }
+            let window_id = WindowId(window_id.to_owned());
+            let (campaign, window) = try_or_report!(
+                ctx.coordinator
+                    .replace_oneshot(
+                        chat.0,
+                        target.thread_id_i32(),
+                        user,
+                        &cb.campaign_id,
+                        &window_id,
+                        now,
+                    )
+                    .await,
+                bot,
+                target
+            );
+            send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
+        }
         "roll_now" => {
             if let Some(expected_window_id) = cb.payload.get("window_id").and_then(Value::as_str)
                 && let Ok(Some(open)) = storage.get_open_window(&cb.campaign_id).await

@@ -128,6 +128,9 @@ pub enum StorageError {
     #[error("campaign {0} already has an open window")]
     WindowAlreadyOpen(String),
 
+    #[error("the current oneshot changed; check the current party before trying again")]
+    OneshotChanged,
+
     #[error("value {0} out of range for storage")]
     OutOfRange(i128),
 
@@ -139,6 +142,15 @@ pub enum StorageError {
 pub trait Storage: Send + Sync {
     async fn migrate(&self) -> Result<()>;
     async fn upsert_campaign(&self, campaign: &Campaign) -> Result<Campaign>;
+    /// Persist the whole startup before making the new campaign visible.
+    async fn create_oneshot(
+        &self,
+        campaign: &Campaign,
+        hero: &CharacterSheet,
+        window: &ActionWindow,
+        previous: Option<&Campaign>,
+        replaced: Option<&ActionWindow>,
+    ) -> Result<()>;
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>>;
     async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>>;
     async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()>;
@@ -168,9 +180,12 @@ pub trait Storage: Send + Sync {
     ) -> Result<Vec<LoreHit>>;
     async fn upsert_window(&self, window: &ActionWindow) -> Result<ActionWindow>;
     async fn get_open_window(&self, campaign_id: &CampaignId) -> Result<Option<ActionWindow>>;
+    async fn get_last_closed_window(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<ActionWindow>>;
     /// Scene of the active window, or the latest completed window if play has stopped.
     async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>>;
-
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>>;
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()>;
     async fn get_latest_episode_summary(
@@ -179,6 +194,12 @@ pub trait Storage: Send + Sync {
     ) -> Result<Option<EpisodeSummary>>;
     async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()>;
     async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>>;
+    async fn consume_oneshot_confirmation(
+        &self,
+        token: &str,
+        user: UserId,
+        now_ms: u64,
+    ) -> Result<bool>;
     async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64>;
     async fn ping(&self) -> Result<()>;
     async fn upsert_bot_chat(

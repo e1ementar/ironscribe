@@ -7,7 +7,7 @@ use chrono::Utc;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{Campaign, CampaignId, CharacterId, CharacterSheet, TurnNumber, UserId};
-use dnd_domain::window::ActionWindow;
+use dnd_domain::window::{ActionWindow, WindowStatus};
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
@@ -269,6 +269,118 @@ impl Storage for SqliteStorage {
             campaign.version += 1;
         }
         Ok(campaign)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_oneshot(
+        &self,
+        campaign: &Campaign,
+        hero: &CharacterSheet,
+        window: &ActionWindow,
+        previous: Option<&Campaign>,
+        replaced: Option<&ActionWindow>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT id, version FROM campaigns WHERE telegram_chat_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        )
+        .bind(campaign.telegram_chat_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_ref().map(|(id, v)| (id.as_str(), *v))
+            != previous.map(|p| (p.id.0.as_str(), p.version))
+        {
+            return Err(StorageError::OneshotChanged);
+        }
+
+        if let Some(old) = replaced {
+            let mut closed = old.clone();
+            closed.status = WindowStatus::Closed;
+            closed.version += 1;
+            let result = sqlx::query(
+                "UPDATE action_windows SET status = 'closed', window_json = ?1,
+                     version = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?3 AND campaign_id = ?4
+                   AND status = 'open' AND version = ?5",
+            )
+            .bind(serde_json::to_string(&closed)?)
+            .bind(closed.version)
+            .bind(&old.id.0)
+            .bind(&old.campaign_id.0)
+            .bind(old.version)
+            .execute(&mut *tx)
+            .await?;
+            if result.rows_affected() != 1 {
+                return Err(StorageError::OneshotChanged);
+            }
+        } else if let Some(previous) = previous {
+            let active: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM action_windows WHERE campaign_id = ?1
+                 AND status IN ('open', 'closing') LIMIT 1",
+            )
+            .bind(&previous.id.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if active.is_some() {
+                return Err(StorageError::OneshotChanged);
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO campaigns
+                (id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id,
+                 members_json, turn, version, initiative_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&campaign.id.0)
+        .bind(campaign.telegram_chat_id)
+        .bind(campaign.telegram_thread_id)
+        .bind(&campaign.name)
+        .bind(serde_json::to_string(&campaign.settings)?)
+        .bind(campaign.owner.0)
+        .bind(serde_json::to_string(&campaign.members)?)
+        .bind(i64::from(campaign.turn.0))
+        .bind(campaign.version)
+        .bind(serde_json::to_string(&campaign.initiative_order)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&hero.id.0)
+        .bind(&hero.campaign_id.0)
+        .bind(hero.owner.0)
+        .bind(serde_json::to_string(hero)?)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(&window.id.0)
+        .bind(&window.campaign_id.0)
+        .bind(&window.scene_id)
+        .bind(window_kind_str(window.kind))
+        .bind(to_i64(window.deadline_ms)?)
+        .bind(window.version)
+        .bind(serde_json::to_string(window)?)
+        .execute(&mut *tx)
+        .await?;
+        let event = GameEvent::TurnStarted {
+            campaign_id: campaign.id.clone(),
+            turn: campaign.turn,
+            actor: hero.id.clone(),
+        };
+        sqlx::query("INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES (?1, ?2, ?3)")
+            .bind(&campaign.id.0)
+            .bind(to_i64(window.opens_at_ms)?)
+            .bind(serde_json::to_string(&event)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>> {
@@ -584,6 +696,21 @@ impl Storage for SqliteStorage {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
+    async fn get_last_closed_window(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<ActionWindow>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT window_json FROM action_windows WHERE campaign_id = ?1 AND status = 'closed'
+             ORDER BY json_extract(window_json, '$.opens_at_ms') DESC, updated_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
     async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
         let scene_id = sqlx::query_scalar(
             "SELECT scene_id FROM action_windows WHERE campaign_id = ?1
@@ -682,6 +809,24 @@ impl Storage for SqliteStorage {
         .await?
         .map(UiCallbackRow::into_domain)
         .transpose()
+    }
+
+    async fn consume_oneshot_confirmation(
+        &self,
+        token: &str,
+        user: UserId,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM ui_callbacks WHERE token = ?1 AND user_id = ?2
+             AND expires_at_ms > ?3 AND action_kind = 'replace_oneshot'",
+        )
+        .bind(token)
+        .bind(user.0)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64> {
@@ -1238,6 +1383,46 @@ mod tests {
         let body_only = storage.search_lore(&cid, "джунглях", true).await.unwrap();
         assert_eq!(body_only.len(), 1);
         assert_eq!(body_only[0].title, "Тропический дракон");
+    }
+
+    #[tokio::test]
+    async fn restart_confirmation_requires_the_issuer_and_is_single_use() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-restart", 4005);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        let callback = UiCallback {
+            token: "restart-test".into(),
+            campaign_id: campaign.id,
+            user_id: UserId(42),
+            action_kind: "replace_oneshot".into(),
+            payload: serde_json::json!({}),
+            expires_at_ms: 2_000,
+        };
+        storage.put_ui_callback(&callback).await.unwrap();
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, UserId(7), 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 2_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 1_000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .consume_oneshot_confirmation(&callback.token, callback.user_id, 1_001)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
