@@ -574,13 +574,38 @@ pub fn render_dm_html(input: &str) -> String {
         .join("\n")
 }
 
+fn without_turn_invitation(narration: &str) -> &str {
+    let narration = narration.trim_end();
+    ["Что делаете?", "Что делаешь?", "Что делаете дальше?"]
+        .into_iter()
+        .find_map(|prompt| {
+            let prefix = narration.strip_suffix(prompt).or_else(|| {
+                narration
+                    .strip_suffix("**")?
+                    .strip_suffix(prompt)?
+                    .strip_suffix("**")
+            })?;
+            let text = prefix.trim_end();
+            // Keep questions spoken by NPCs, such as a line ending in a quotation mark.
+            (text.is_empty() || prefix.ends_with('\n') || text.ends_with(['.', '!', '?']))
+                .then_some(text)
+        })
+        .unwrap_or(narration)
+}
+
 fn format_resolution(res: &WindowResolution) -> String {
     let heading = if res.is_campaign_finished {
         "<b>Партия завершена (финал)</b>"
     } else {
         "<b>Итог окна</b>"
     };
-    let mut out = format!("{heading}\n{}\n", render_dm_html(&res.narration));
+    let mut out = format!(
+        "{heading}\n{}\n",
+        render_dm_html(without_turn_invitation(&res.narration))
+    );
+    if let Some(intro) = res.next_scene_intro.as_deref() {
+        let _ = writeln!(out, "\n{}", escape_html(intro));
+    }
     if !res.roll_summaries.is_empty() {
         out.push_str("\n<b>Броски</b>\n");
         for line in &res.roll_summaries {
@@ -605,21 +630,15 @@ fn format_resolution(res: &WindowResolution) -> String {
             "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
         );
     } else if let Some(next) = &res.next_window {
-        if next.kind == WindowKind::Action
-            && let Some(title) = res.next_scene_title.as_deref()
-        {
-            let _ = writeln!(out, "\n<b>Сцена: {}</b>", escape_html(title));
-            if let Some(seed) = res.next_scene_seed.as_deref() {
-                let _ = writeln!(out, "{}", escape_html(seed));
-            }
-            out.push_str("<b>Что делаете?</b> (ответьте реплаем на это сообщение)\n");
-        }
         let _ = writeln!(
             out,
             "Следующее окно ({}): до {}",
             kind_label(next.kind),
             fmt_msk(next.deadline_ms)
         );
+        if next.kind == WindowKind::Action {
+            out.push_str("\n<b>Что делаете?</b> (ответьте реплаем на это сообщение)");
+        }
     }
     out
 }
@@ -1588,6 +1607,56 @@ mod tests {
         assert_eq!(
             render_dm_html("незакрытый **жирный и *курсив"),
             "незакрытый **жирный и *курсив"
+        );
+    }
+
+    #[test]
+    fn transition_has_one_action_invitation_and_uses_only_the_player_intro() {
+        let next = ActionWindow {
+            id: WindowId("next".into()),
+            campaign_id: CampaignId("campaign".into()),
+            scene_id: "ambush".into(),
+            kind: WindowKind::Action,
+            status: dnd_domain::window::WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: Default::default(),
+            vote: None,
+        };
+        let mut result = WindowResolution {
+            window_id: WindowId("closed".into()),
+            narration: "Вы сворачиваете под арку.\n**Что делаете?**".into(),
+            roll_summaries: Vec::new(),
+            next_scene_id: next.scene_id.clone(),
+            next_window: Some(next),
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: Some("Впереди ниша & лестница.".into()),
+            summary: None,
+        };
+        let text = format_resolution(&result);
+        assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди ниша &amp; лестница."));
+        assert_eq!(text.matches("Что делаете?").count(), 1);
+        assert!(!text.contains("Засада"));
+
+        result.next_window.as_mut().unwrap().kind = WindowKind::Vote;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+
+        result.next_window = None;
+        result.next_scene_intro = None;
+        result.is_campaign_finished = true;
+        assert!(!format_resolution(&result).contains("Что делаете?"));
+    }
+
+    #[test]
+    fn action_invitation_cleanup_keeps_npc_dialogue() {
+        let line = "Дозорный спрашивает: «Что делаете?»";
+        assert_eq!(without_turn_invitation(line), line);
+        assert_eq!(
+            without_turn_invitation("Дозорный опускает копьё. Что делаешь?"),
+            "Дозорный опускает копьё.",
         );
     }
 }
