@@ -1240,6 +1240,47 @@ mod tests {
             .expect("chat settings 2");
         assert_eq!(s2.auto_cleanup_secs, 180);
         assert_eq!(s2.last_announced_version.as_deref(), Some("0.3.0"));
+
+        let mut next = campaign.clone();
+        next.id = CampaignId(format!("pg-camp-{}", uuid::Uuid::new_v4()));
+        let mut next_window = w2;
+        next_window.campaign_id = next.id.clone();
+        let hero = CharacterSheet::new(
+            CharacterId(format!("pg-hero-{}", uuid::Uuid::new_v4())),
+            next.id.clone(),
+            next.owner,
+            "Новый герой",
+            10,
+            12,
+        );
+        let mut invalid_window = next_window.clone();
+        invalid_window.deadline_ms = u64::MAX;
+        assert!(matches!(
+            storage
+                .create_oneshot(&next, &hero, &invalid_window, Some(&saved), Some(&w1))
+                .await,
+            Err(StorageError::OutOfRange(_))
+        ));
+        assert_eq!(
+            storage.get_open_window(&cid).await.unwrap(),
+            Some(w1.clone()),
+        );
+        assert!(storage.get_campaign(&next.id).await.unwrap().is_none());
+
+        storage
+            .create_oneshot(&next, &hero, &next_window, Some(&saved), Some(&w1))
+            .await
+            .expect("replace campaign");
+        assert_eq!(
+            storage.get_campaign_by_chat(chat_id).await.unwrap(),
+            Some(next.clone()),
+        );
+        assert_eq!(
+            storage.get_open_window(&next.id).await.unwrap(),
+            Some(next_window),
+        );
+        assert!(storage.get_open_window(&cid).await.unwrap().is_none());
+        assert_eq!(storage.get_campaign(&cid).await.unwrap(), Some(saved));
     }
 
     fn rand_chat_id() -> i32 {
