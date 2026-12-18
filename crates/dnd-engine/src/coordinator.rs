@@ -1742,7 +1742,12 @@ mod tests {
         assert_ne!(second_campaign.id, campaign.id);
         assert_eq!(second_window.status, WindowStatus::Open);
         assert_eq!(
-            storage.get_campaign_by_chat(-999).await.unwrap().unwrap().id,
+            storage
+                .get_campaign_by_chat(-999)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             second_campaign.id
         );
         assert!(storage.get_campaign(&campaign.id).await.unwrap().is_some());
@@ -1754,9 +1759,11 @@ mod tests {
     #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh"]
     async fn live_llm_oneshot_smoke() {
         let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
-        let base_url = std::env::var("LLM_BASE_URL")
-            .unwrap_or_else(|_| "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string());
-        let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
+        let base_url = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| {
+            "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string()
+        });
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
 
         let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
         storage.migrate().await.unwrap();
@@ -1778,7 +1785,10 @@ mod tests {
             .start_oneshot(-777_001, UserId(1), WindowPreset::Standard12h, 1_000)
             .await
             .expect("start_oneshot");
-        println!("=== LIVE SMOKE: started {} (scene: {}) ===", campaign.name, first_window.scene_id);
+        println!(
+            "=== LIVE SMOKE: started {} (scene: {}) ===",
+            campaign.name, first_window.scene_id
+        );
 
         let actions = [
             "Бросаюсь на слугу с татуировкой ворона, пытаясь выхватить медальон!",
