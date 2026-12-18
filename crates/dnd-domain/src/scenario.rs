@@ -23,6 +23,9 @@ pub struct SceneNode {
     pub is_start: bool,
     pub is_finale: bool,
     pub required: bool,
+    /// The observable opening shown to players when they enter this scene.
+    #[serde(default)]
+    pub player_intro: String,
     pub prompt_seed: String,
     pub clues: Vec<String>,
     pub edges: Vec<SceneEdge>,
@@ -157,6 +160,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: true,
             is_finale: false,
             required: true,
+            player_intro: "За окном ливень. У камина спорят о пропавших учениках гильдии.".into(),
             prompt_seed: "Ливень накрывает портовый квартал: герои заходят в таверну, где у камина обсуждают пропавших учеников гильдии.".into(),
             clues: vec![
                 "У слуги татуировка ворона с седьмым пером".into(),
@@ -178,6 +182,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: true,
+            player_intro: "Под западной аркой развилка. Слева тёмный ход, справа мост.".into(),
             prompt_seed: "Западная арка уводит в два места: темный ход под стеной и мост к стражникам банды «Ржавых ключей».".into(),
             clues: vec![
                 "У моста дежурит дозорный из банды «Ржавых ключей»".into(),
@@ -206,6 +211,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: false,
+            player_intro: "Ход под стеной сужается. Впереди виднеется ниша.".into(),
             prompt_seed: "В нише под стеной героев поджидают трое бандитов с веревками и крючьями."
                 .into(),
             clues: vec![
@@ -228,6 +234,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: false,
+            player_intro: "У моста стоит дозорный. Он поворачивается к вам.".into(),
             prompt_seed: "Дозорный «Ржавых ключей» предлагает проводника к чердаку в обмен на услугу.".into(),
             clues: vec![
                 "Проводник боится того, что происходит на чердаке".into(),
@@ -249,6 +256,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: true,
             required: true,
+            player_intro: "На чердаке сквозь щели в крыше пробивается свет.".into(),
             prompt_seed: "На чердаке стоит алтарь «Пепельного рассвета», а пропавшие ученики заперты в меловом круге.".into(),
             clues: vec![
                 "Печать на алтаре совпадает с татуировкой слуги".into(),
@@ -289,6 +297,7 @@ mod tests {
             is_start,
             is_finale,
             required: true,
+            player_intro: format!("intro {id}"),
             prompt_seed: format!("seed {id}"),
             clues: vec![],
             edges: edges
