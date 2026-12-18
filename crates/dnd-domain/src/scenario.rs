@@ -30,6 +30,40 @@ pub struct SceneNode {
     pub clues: Vec<String>,
     pub edges: Vec<SceneEdge>,
     pub no_vote_world_event: Option<String>,
+    #[serde(default)]
+    pub finale_rules: Option<FinaleRules>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinaleOutcome {
+    Victory,
+    PartialSuccess,
+    Defeat,
+    Withdrawal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinaleMilestone {
+    pub id: String,
+    pub description: String,
+    pub requires_success: bool,
+    pub requires_party_agreement: bool,
+    pub conflicts_with: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinaleRule {
+    pub outcome: FinaleOutcome,
+    pub required_milestones: Vec<String>,
+    pub epilogue: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinaleRules {
+    pub milestones: Vec<FinaleMilestone>,
+    /// First matching rule wins. More specific outcomes go first.
+    pub outcomes: Vec<FinaleRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +206,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Пока герои спорят, трактирщик гасит свечи и закрывает зал.".into()),
+            finale_rules: None,
         },
     );
     scenes.insert(
@@ -201,6 +236,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 },
             ],
             no_vote_world_event: Some("Пока группа медлит на развилке, патруль «Ржавых ключей» выходит первым.".into()),
+            finale_rules: None,
         },
     );
     scenes.insert(
@@ -224,6 +260,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Бандиты переходят в атаку, если партия медлит.".into()),
+            finale_rules: None,
         },
     );
     scenes.insert(
@@ -246,6 +283,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Проводник уходит, если решение затягивается.".into()),
+            finale_rules: None,
         },
     );
     scenes.insert(
@@ -264,6 +302,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             ],
             edges: vec![],
             no_vote_world_event: Some("Если партия медлит, культ завершает ритуал.".into()),
+            finale_rules: Some(ashen_dawn_finale_rules()),
         },
     );
 
@@ -283,6 +322,91 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             ],
         },
         scenes,
+    }
+}
+
+fn ashen_dawn_finale_rules() -> FinaleRules {
+    let milestones = [
+        (
+            "ritual_stopped",
+            "Герои вывели алтарь из строя или иным подтверждённым действием сорвали ритуал.",
+            true,
+            false,
+        ),
+        (
+            "students_safe",
+            "Герои освободили обоих учеников и вывели их из непосредственной опасности.",
+            true,
+            false,
+        ),
+        (
+            "party_withdrew",
+            "Партия сознательно отказалась от продолжения и уже покинула чердак.",
+            false,
+            true,
+        ),
+        (
+            "ritual_completed",
+            "Культ завершил ритуал как уже сыгранное последствие действия или проверки.",
+            false,
+            false,
+        ),
+    ];
+    let outcomes: [(FinaleOutcome, &[&str], &str); 6] = [
+        (
+            FinaleOutcome::Victory,
+            &["ritual_stopped", "students_safe"],
+            "Ритуал сорван. Оба ученика в безопасности.",
+        ),
+        (
+            FinaleOutcome::PartialSuccess,
+            &["students_safe", "ritual_completed"],
+            "Ученики в безопасности, но культ успел завершить ритуал.",
+        ),
+        (
+            FinaleOutcome::Defeat,
+            &["ritual_completed"],
+            "Культ завершил ритуал. Освобождение учеников осталось неподтверждённым.",
+        ),
+        (
+            FinaleOutcome::PartialSuccess,
+            &["ritual_stopped", "party_withdrew"],
+            "Партия ушла с чердака, сорвав ритуал. Судьба учеников остаётся открытой.",
+        ),
+        (
+            FinaleOutcome::PartialSuccess,
+            &["students_safe", "party_withdrew"],
+            "Партия вывела учеников и ушла. Ритуал не удалось остановить.",
+        ),
+        (
+            FinaleOutcome::Withdrawal,
+            &["party_withdrew"],
+            "Партия покинула чердак. Ритуал и судьба учеников остались открытыми.",
+        ),
+    ];
+    FinaleRules {
+        milestones: milestones
+            .into_iter()
+            .map(|(id, description, requires_success, requires_party_agreement)| FinaleMilestone {
+                id: id.into(),
+                description: description.into(),
+                requires_success,
+                requires_party_agreement,
+                conflicts_with: match id {
+                    "ritual_stopped" => vec!["ritual_completed".into()],
+                    "ritual_completed" => vec!["ritual_stopped".into()],
+                    _ => Vec::new(),
+                },
+            })
+            .collect(),
+        outcomes: outcomes
+            .into_iter()
+            .map(|(outcome, required_milestones, epilogue)| FinaleRule {
+                outcome,
+                required_milestones: required_milestones.iter().map(|id| (*id).into()).collect(),
+                epilogue: epilogue.into(),
+            })
+            .collect(),
     }
 }
 
@@ -309,6 +433,7 @@ mod tests {
                 })
                 .collect(),
             no_vote_world_event: None,
+            finale_rules: None,
         }
     }
 

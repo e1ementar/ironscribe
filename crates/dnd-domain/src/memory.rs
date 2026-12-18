@@ -1,9 +1,12 @@
 //! Epistemic memory: observed facts, hypotheses, and open questions grouped
 //! into checkable episode summaries.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::{CampaignId, TurnNumber};
+use crate::scenario::FinaleOutcome;
 use crate::window::WindowId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -54,6 +57,10 @@ pub struct EpisodeSummary {
     pub entries: Vec<EpistemicEntry>,
     pub editable_until_window_id: Option<WindowId>,
     pub approved: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finale_milestones: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finale_outcome: Option<FinaleOutcome>,
 }
 
 impl EpisodeSummary {
@@ -66,6 +73,8 @@ impl EpisodeSummary {
             entries: Vec::new(),
             editable_until_window_id: None,
             approved: false,
+            finale_milestones: BTreeMap::new(),
+            finale_outcome: None,
         }
     }
 
@@ -77,6 +86,21 @@ impl EpisodeSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_saved_before_finale_progress_still_load() {
+        let saved = serde_json::json!({
+            "id": "episode",
+            "campaign_id": "campaign",
+            "episode_number": 1,
+            "entries": [],
+            "editable_until_window_id": null,
+            "approved": false
+        });
+        let summary: EpisodeSummary = serde_json::from_value(saved).unwrap();
+        assert!(summary.finale_milestones.is_empty());
+        assert!(summary.finale_outcome.is_none());
+    }
 
     #[test]
     fn constructors_set_safe_defaults() {

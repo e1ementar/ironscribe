@@ -1,8 +1,8 @@
 //! Turn orchestration for Ironscribe v2: window lifecycle, stakes proposals,
 //! deterministic rolls in Rust, DM tool-calling resolution, and episode summaries.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +18,7 @@ use dnd_domain::model::{
     Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet, CombatMode,
     Condition, Item, Locale, RollId, RulesetKind, TurnNumber, TurnTriggerMode, UserId,
 };
-use dnd_domain::scenario::{ScenarioGraph, SceneId};
+use dnd_domain::scenario::{FinaleRule, FinaleRules, ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, TieBreaker, VoteOption, VoteWindowState,
     WindowError, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -64,11 +64,31 @@ pub struct WindowResolution {
     pub summary: Option<EpisodeSummary>,
 }
 
+struct FinaleContext<'a> {
+    rules: &'a FinaleRules,
+    milestones: &'a mut BTreeMap<String, String>,
+}
+
+struct ResolutionGuard<'a> {
+    windows: &'a Mutex<BTreeSet<String>>,
+    id: String,
+}
+
+impl Drop for ResolutionGuard<'_> {
+    fn drop(&mut self) {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
 pub struct TurnCoordinator {
     pub storage: Arc<dyn Storage>,
     pub llm: Arc<dyn LlmProvider>,
     pub dm_model: String,
     pub scenario: ScenarioGraph,
+    resolving_windows: Mutex<BTreeSet<String>>,
 }
 
 impl TurnCoordinator {
@@ -84,6 +104,7 @@ impl TurnCoordinator {
             llm,
             dm_model,
             scenario,
+            resolving_windows: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -581,13 +602,28 @@ impl TurnCoordinator {
             .await?
             .ok_or(EngineError::NoOpenWindow)?;
 
-        let current_is_finale = self
+        let window_id = current.id.0.clone();
+        if !self
+            .resolving_windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(window_id.clone())
+        {
+            return Err(EngineError::NoOpenWindow);
+        }
+        let resolution_guard = ResolutionGuard {
+            windows: &self.resolving_windows,
+            id: window_id,
+        };
+        let finale_rules = self
             .scenario
             .scenes
             .get(&SceneId(current.scene_id.clone()))
-            .is_some_and(|node| node.is_finale);
+            .filter(|node| node.is_finale)
+            .and_then(|node| node.finale_rules.as_ref());
 
-        // Idempotent CAS transition Open -> Closing so failed LLM calls don't strand the campaign.
+        // The persisted CAS guards the window version. The in-process guard also
+        // prevents a sweeper and an early close from resolving the same window.
         let mut window = loop {
             let mut candidate = current.clone();
             candidate.status = WindowStatus::Closing;
@@ -599,6 +635,9 @@ impl TurnCoordinator {
                         .get_open_window(campaign_id)
                         .await?
                         .ok_or(EngineError::NoOpenWindow)?;
+                    if current.id.0 != resolution_guard.id {
+                        return Err(EngineError::NoOpenWindow);
+                    }
                 }
                 Err(other) => return Err(other.into()),
             }
@@ -682,8 +721,28 @@ impl TurnCoordinator {
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
         let mut state_changes: Vec<String> = Vec::new();
-        let (narration, next_scene, entries) = if window.kind == WindowKind::Vote {
+        let mut milestones = finale_rules
+            .and(prev_summary.as_ref())
+            .map_or_else(BTreeMap::new, |summary| summary.finale_milestones.clone());
+        let prior_finale = prev_summary.as_ref().filter(|summary| {
+            summary.editable_until_window_id.as_ref() == Some(&window.id)
+                && summary.finale_outcome.is_some()
+        });
+        let (mut narration, next_scene, mut entries) = if window.kind == WindowKind::Vote {
             self.resolve_route_vote(&campaign, &window)
+        } else if prior_finale.is_some() {
+            (String::new(), None, Vec::new())
+        } else if finale_rules.is_some()
+            && !window
+                .slots
+                .values()
+                .any(|slot| matches!(slot, PlayerSlotState::ActionRecorded { .. }))
+        {
+            (
+                "Ходов не было. Исход кульминации остаётся открытым.".into(),
+                None,
+                Vec::new(),
+            )
         } else {
             match self
                 .dm_resolution_loop(
@@ -692,6 +751,10 @@ impl TurnCoordinator {
                     &roll_summaries,
                     prev_summary.as_ref(),
                     &mut state_changes,
+                    finale_rules.map(|rules| FinaleContext {
+                        rules,
+                        milestones: &mut milestones,
+                    }),
                 )
                 .await
             {
@@ -706,15 +769,36 @@ impl TurnCoordinator {
             }
         };
 
-        let episode_number = prev_summary.map_or(1, |s| s.episode_number + 1);
-        let mut summary = EpisodeSummary::new(
-            Uuid::new_v4().to_string(),
-            campaign_id.clone(),
-            episode_number,
-        );
-        summary.entries = entries;
-        summary.editable_until_window_id = Some(window.id.clone());
-        self.storage.save_episode_summary(&summary).await?;
+        let finale = finale_rules.and_then(|rules| matched_finale(rules, &milestones));
+        if let Some(rule) = finale {
+            narration.clone_from(&rule.epilogue);
+            entries.push(EpistemicEntry::new(
+                Uuid::new_v4().to_string(),
+                campaign_id.clone(),
+                EpistemicStatus::ObservedFact,
+                rule.epilogue.clone(),
+                campaign.turn,
+            ));
+        }
+        let summary = if let Some(prior) = prior_finale {
+            if let Some(epilogue) = prior.entries.last() {
+                narration.clone_from(&epilogue.text);
+            }
+            prior.clone()
+        } else {
+            let episode_number = prev_summary.as_ref().map_or(1, |s| s.episode_number + 1);
+            let mut summary = EpisodeSummary::new(
+                Uuid::new_v4().to_string(),
+                campaign_id.clone(),
+                episode_number,
+            );
+            summary.entries = entries;
+            summary.editable_until_window_id = Some(window.id.clone());
+            summary.finale_milestones = milestones;
+            summary.finale_outcome = finale.map(|rule| rule.outcome);
+            self.storage.save_episode_summary(&summary).await?;
+            summary
+        };
 
         let characters_map: BTreeMap<CharacterId, CharacterSheet> = self
             .storage
@@ -742,7 +826,7 @@ impl TurnCoordinator {
         let mut updated_campaign = campaign.clone();
         updated_campaign.next_turn();
         let _ = self.storage.upsert_campaign(&updated_campaign).await?;
-        let is_campaign_finished = current_is_finale;
+        let is_campaign_finished = finale.is_some() || prior_finale.is_some();
         let mut next_window = None;
         let mut next_scene_intro = None;
         if !is_campaign_finished
@@ -851,7 +935,7 @@ impl TurnCoordinator {
         (narration, destination, vec![entry])
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn dm_resolution_loop(
         &self,
         campaign: &Campaign,
@@ -859,9 +943,14 @@ impl TurnCoordinator {
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
         state_changes: &mut Vec<String>,
+        mut finale: Option<FinaleContext<'_>>,
     ) -> Result<(String, Option<String>, Vec<EpistemicEntry>), EngineError> {
         let heroes = self.storage.list_characters(&campaign.id).await?;
-        let system = self.dm_system_prompt(&window.scene_id, roll_summaries, prev_summary, &heroes);
+        let mut system =
+            self.dm_system_prompt(&window.scene_id, roll_summaries, prev_summary, &heroes);
+        if let Some(finale) = &finale {
+            append_finale_instructions(&mut system, finale);
+        }
         let mut messages = vec![
             ChatMessage {
                 role: "system".into(),
@@ -876,7 +965,10 @@ impl TurnCoordinator {
                 tool_calls: Vec::new(),
             },
         ];
-        let tools = dm_tools();
+        let mut tools = dm_tools();
+        if let Some(finale) = &finale {
+            tools.push(finale_milestone_tool(finale.rules));
+        }
 
         let mut narration = String::new();
         let mut next_scene: Option<String> = None;
@@ -1084,6 +1176,33 @@ impl TurnCoordinator {
                         next_scene = Some(to.clone());
                         messages.push(tool_message(call, &json!({ "ok": true, "scene": to })));
                     }
+                    "record_finale_milestone" => {
+                        let outcome = finale.as_mut().map_or(
+                            Err("the current scene has no finale rules"),
+                            |finale| record_finale_milestone(finale, call, window, &heroes),
+                        );
+                        match outcome {
+                            Ok(Some(evidence)) => {
+                                entries.push(EpistemicEntry::new(
+                                    Uuid::new_v4().to_string(),
+                                    campaign.id.clone(),
+                                    EpistemicStatus::ObservedFact,
+                                    evidence,
+                                    campaign.turn,
+                                ));
+                                messages.push(tool_message(call, &json!({ "ok": true })));
+                            }
+                            Ok(None) => {
+                                messages.push(tool_message(
+                                    call,
+                                    &json!({ "already_recorded": true }),
+                                ));
+                            }
+                            Err(error) => {
+                                messages.push(tool_message(call, &json!({ "error": error })));
+                            }
+                        }
+                    }
                     "record_epistemic_entry" => {
                         let Some(status_str) = call.arguments.get("status").and_then(Value::as_str)
                         else {
@@ -1198,10 +1317,10 @@ impl TurnCoordinator {
         );
         if is_finale {
             out.push_str(
-                "Это ФИНАЛЬНАЯ сцена ваншота! Примени нужные change_hp/set_condition/grant_item/record_epistemic_entry \
-                 (если был бой, ловушка, награда или травма, обязательно отрази это инструментами), \
-                 разреши кульминацию и напиши яркий эпилог с судьбой пропавших учеников и героев. \
-                 НЕ задавай в конце вопрос «Что делаете?».\n",
+                "Это кульминация. Разреши только текущие заявки и отрази изменения инструментами. \
+                 Осмотр, ожидание и ранение одного героя сами по себе не заканчивают историю. \
+                 Оставь следующий выбор открытым, пока конфликт не разрешён. \
+                 Эпилог и приглашение к следующему ходу покажет движок.\n",
             );
         } else {
             out.push_str(
@@ -1287,6 +1406,147 @@ fn propose_stakes_tool() -> ToolDefinition {
             "required": ["understood_intent", "formula", "failure_cost", "safe_fallback"]
         }),
     }
+}
+
+fn matched_finale<'a>(
+    rules: &'a FinaleRules,
+    milestones: &BTreeMap<String, String>,
+) -> Option<&'a FinaleRule> {
+    rules.outcomes.iter().find(|rule| {
+        !rule.required_milestones.is_empty()
+            && rule
+                .required_milestones
+                .iter()
+                .all(|id| milestones.contains_key(id))
+    })
+}
+
+fn append_finale_instructions(prompt: &mut String, finale: &FinaleContext<'_>) {
+    use std::fmt::Write as _;
+
+    prompt.push_str(
+        "\nФиксируй record_finale_milestone только после сыгранного события. \
+         Подготовка, намерение, потеря сознания и истечение срока ответа не являются событиями развязки. \
+         Указывай user_id героев, чьи заявки дали результат. \
+         Для ухода всей партии нужны явные заявки всех героев, способных действовать. \
+         Не описывай неподтверждённое событие как случившееся. \
+         Судьбу учеников и ритуала фиксируй этим инструментом, а не обычной сводкой.\n",
+    );
+    for milestone in &finale.rules.milestones {
+        let _ = writeln!(prompt, "- {}: {}", milestone.id, milestone.description);
+    }
+    for (id, evidence) in finale.milestones.iter() {
+        let _ = writeln!(prompt, "Уже произошло ({id}): {evidence}");
+    }
+}
+
+fn finale_milestone_tool(rules: &FinaleRules) -> ToolDefinition {
+    let ids: Vec<_> = rules
+        .milestones
+        .iter()
+        .map(|milestone| &milestone.id)
+        .collect();
+    ToolDefinition {
+        name: "record_finale_milestone".into(),
+        description: "Подтвердить сыгранное событие кульминации, опираясь на заявки героев.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "milestone": { "type": "string", "enum": ids },
+                "user_ids": { "type": "array", "items": { "type": "integer" }, "minItems": 1 },
+                "evidence": { "type": "string", "minLength": 1, "maxLength": 500 }
+            },
+            "required": ["milestone", "user_ids", "evidence"]
+        }),
+    }
+}
+
+fn hero_can_act(hero: &CharacterSheet) -> bool {
+    hero.hp_current > 0
+        && !hero.conditions.iter().any(|condition| {
+            matches!(
+                condition,
+                Condition::Incapacitated
+                    | Condition::Paralyzed
+                    | Condition::Petrified
+                    | Condition::Stunned
+                    | Condition::Unconscious
+            )
+        })
+}
+
+fn record_finale_milestone(
+    finale: &mut FinaleContext<'_>,
+    call: &ToolCall,
+    window: &ActionWindow,
+    heroes: &[CharacterSheet],
+) -> Result<Option<String>, &'static str> {
+    let id = call
+        .arguments
+        .get("milestone")
+        .and_then(Value::as_str)
+        .ok_or("milestone required")?;
+    let milestone = finale
+        .rules
+        .milestones
+        .iter()
+        .find(|milestone| milestone.id == id)
+        .ok_or("unknown milestone")?;
+    if finale.milestones.contains_key(id) {
+        return Ok(None);
+    }
+    if milestone
+        .conflicts_with
+        .iter()
+        .any(|other| finale.milestones.contains_key(other))
+    {
+        return Err("milestone conflicts with a recorded event");
+    }
+    let evidence = call
+        .arguments
+        .get("evidence")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.chars().count() <= 500)
+        .ok_or("played event evidence required")?;
+    let actor_ids = call
+        .arguments
+        .get("user_ids")
+        .and_then(Value::as_array)
+        .ok_or("acting heroes required")?;
+    let actors: BTreeSet<_> = actor_ids
+        .iter()
+        .map(|id| id.as_i64().map(UserId).ok_or("invalid user id"))
+        .collect::<Result<_, _>>()?;
+    if actors.is_empty() {
+        return Err("acting heroes required");
+    }
+    let capable: BTreeSet<_> = heroes
+        .iter()
+        .filter(|hero| window.slots.contains_key(&hero.owner) && hero_can_act(hero))
+        .map(|hero| hero.owner)
+        .collect();
+    if !actors.is_subset(&capable)
+        || (milestone.requires_party_agreement && actors != capable)
+    {
+        return Err("not all relevant heroes are acting");
+    }
+    for user in actors {
+        let Some(PlayerSlotState::ActionRecorded {
+            stakes, locked_roll, ..
+        }) = window.slots.get(&user)
+        else {
+            return Err("played action required");
+        };
+        if milestone.requires_success
+            && let Some(dc) = stakes.as_ref().and_then(|proposal| proposal.dc)
+            && !locked_roll.as_ref().is_some_and(|roll| roll.total >= i64::from(dc))
+        {
+            return Err("the recorded check did not succeed");
+        }
+    }
+    finale.milestones.insert(id.to_owned(), evidence.to_owned());
+    Ok(Some(evidence.to_owned()))
 }
 
 fn dm_tools() -> Vec<ToolDefinition> {
@@ -1674,7 +1934,7 @@ mod tests {
                 "propose_stakes",
                 json!({
                     "understood_intent": "Сорвать ритуал",
-                    "formula": "1d20+4",
+                    "formula": "1d20+20",
                     "dc": 12,
                     "failure_cost": "Ядовитый дым",
                     "safe_fallback": "Отступить"
@@ -1692,6 +1952,8 @@ mod tests {
                     "set_condition",
                     json!({ "user_id": 1, "condition": "Poisoned", "active": true }),
                 ),
+                finale_call("ritual_stopped", "Торин разрушил печать алтаря."),
+                finale_call("students_safe", "Торин вывел обоих учеников."),
             ],
             input_tokens: 10,
             output_tokens: 10,
@@ -1749,7 +2011,13 @@ mod tests {
             .unwrap();
         assert_eq!(open_finale.scene_id, finale_id);
         coordinator
-            .submit_action(&campaign.id, UserId(1), "срываю ритуал".into(), 20, 4_000)
+            .submit_action(
+                &campaign.id,
+                UserId(1),
+                "Срываю ритуал и вывожу учеников".into(),
+                20,
+                4_000,
+            )
             .await
             .unwrap();
         let (_, res) = coordinator
@@ -1759,6 +2027,10 @@ mod tests {
         let res = res.unwrap();
         assert!(res.is_campaign_finished);
         assert!(res.next_window.is_none());
+        assert_eq!(
+            res.summary.as_ref().and_then(|summary| summary.finale_outcome),
+            Some(dnd_domain::scenario::FinaleOutcome::Victory),
+        );
         assert!(
             storage
                 .get_open_window(&campaign.id)
@@ -1792,6 +2064,179 @@ mod tests {
             second_campaign.id
         );
         assert!(storage.get_campaign(&campaign.id).await.unwrap().is_some());
+    }
+
+    fn finale_call(milestone: &str, evidence: &str) -> ToolCall {
+        tool_call(
+            milestone,
+            "record_finale_milestone",
+            json!({ "milestone": milestone, "user_ids": [1], "evidence": evidence }),
+        )
+    }
+
+    async fn campaign_in_finale(
+        llm: Arc<MockLlmProvider>,
+        second_player: bool,
+    ) -> (TurnCoordinator, Campaign) {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let coordinator = TurnCoordinator::new(
+            storage.clone(),
+            llm,
+            "mock".to_owned(),
+            starter_oneshot_ashen_dawn(),
+        );
+        let (campaign, _) = coordinator
+            .start_oneshot(-412, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        if second_player {
+            coordinator
+                .join_with_pregen(&campaign.id, UserId(2), PregenArchetype::Cleric)
+                .await
+                .unwrap();
+        }
+        let mut window = storage.get_open_window(&campaign.id).await.unwrap().unwrap();
+        window.scene_id = "finale".into();
+        storage.upsert_window(&window).await.unwrap();
+        (coordinator, campaign)
+    }
+
+    async fn record_finale_action(coordinator: &TurnCoordinator, campaign: &Campaign, text: &str) {
+        let mut window = coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        window.slots.insert(
+            UserId(1),
+            PlayerSlotState::ActionRecorded {
+                text: text.into(),
+                source_message_id: 1,
+                stakes: None,
+                confirmed: true,
+                locked_roll: None,
+                ready: true,
+            },
+        );
+        coordinator.storage.upsert_window(&window).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finale_remains_open_after_timeout_inspection_and_one_hero_falling() {
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![
+                tool_call("hp", "change_hp", json!({ "user_id": 1, "delta": -50 })),
+                finale_call("party_withdrew", "Первый герой упал без сознания."),
+            ]),
+            resp_text("Печать вспыхивает, и Торин падает. Второй герой остаётся у двери."),
+        ]));
+        let (coordinator, campaign) = campaign_in_finale(llm.clone(), true).await;
+        let deadline = coordinator
+            .storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .deadline_ms;
+        let mut expired = coordinator.sweep_expired_windows(deadline).await.unwrap();
+        let timed_out = expired.pop().unwrap();
+        assert!(!timed_out.is_campaign_finished);
+        assert_eq!(timed_out.next_window.unwrap().scene_id, "finale");
+        assert!(llm.recorded_requests().is_empty());
+
+        record_finale_action(&coordinator, &campaign, "Осматриваю печать").await;
+        let result = coordinator
+            .close_and_resolve_window(&campaign.id, deadline + 1_000)
+            .await
+            .unwrap();
+        assert!(!result.is_campaign_finished);
+        assert!(result.summary.unwrap().finale_milestones.is_empty());
+        assert_eq!(result.next_window.unwrap().scene_id, "finale");
+        let first = coordinator.find_character(&campaign.id, UserId(1)).await.unwrap();
+        let second = coordinator.find_character(&campaign.id, UserId(2)).await.unwrap();
+        assert_eq!(first.hp_current, 0);
+        assert!(second.hp_current > 0);
+    }
+
+    #[tokio::test]
+    async fn confirmed_milestones_carry_over_and_finish_once() {
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![finale_call("ritual_stopped", "Печать алтаря разрушена.")]),
+            resp_text("Печать сломана. Ученики ещё внутри круга."),
+            resp_tools(vec![finale_call("students_safe", "Ученики выведены с чердака.")]),
+            resp_text("Герои выводят учеников."),
+        ]));
+        let (coordinator, campaign) = campaign_in_finale(llm.clone(), false).await;
+        record_finale_action(&coordinator, &campaign, "Ломаю печать алтаря").await;
+        let first = coordinator.close_and_resolve_window(&campaign.id, 2_000).await.unwrap();
+        assert!(!first.is_campaign_finished);
+        assert_eq!(first.next_window.unwrap().scene_id, "finale");
+        assert!(first.summary.unwrap().finale_milestones.contains_key("ritual_stopped"));
+
+        let coordinator = TurnCoordinator::new(
+            coordinator.storage.clone(),
+            llm,
+            "mock".to_owned(),
+            starter_oneshot_ashen_dawn(),
+        );
+        record_finale_action(&coordinator, &campaign, "Вывожу обоих учеников во двор").await;
+        let (first, second) = tokio::join!(
+            coordinator.close_and_resolve_window(&campaign.id, 3_000),
+            coordinator.close_and_resolve_window(&campaign.id, 3_000),
+        );
+        let (finished, duplicate) = match (first, second) {
+            (Ok(finished), duplicate) | (duplicate, Ok(finished)) => (finished, duplicate),
+            (Err(first), Err(second)) => panic!("no finale was resolved: {first}; {second}"),
+        };
+        assert!(finished.is_campaign_finished);
+        assert!(finished.next_window.is_none());
+        assert!(matches!(duplicate, Err(EngineError::NoOpenWindow)));
+        let summary = finished.summary.unwrap();
+        assert_eq!(summary.finale_outcome, Some(dnd_domain::scenario::FinaleOutcome::Victory));
+        assert_eq!(summary.finale_milestones.len(), 2);
+        assert_eq!(summary.entries.last().unwrap().text, finished.narration);
+    }
+
+    #[test]
+    fn finale_rules_distinguish_partial_success_and_defeat() {
+        use dnd_domain::scenario::FinaleOutcome;
+
+        let scenario = starter_oneshot_ashen_dawn();
+        let rules = scenario.scenes[&SceneId("finale".into())]
+            .finale_rules
+            .as_ref()
+            .unwrap();
+        let mut events = BTreeMap::from([("ritual_stopped".to_owned(), "Печать разрушена".into())]);
+        assert!(matched_finale(rules, &events).is_none());
+        events.insert("party_withdrew".into(), "Партия ушла".into());
+        assert_eq!(
+            matched_finale(rules, &events).unwrap().outcome,
+            FinaleOutcome::PartialSuccess,
+        );
+        let events = BTreeMap::from([("ritual_completed".to_owned(), "Культ закончил обряд".into())]);
+        assert_eq!(
+            matched_finale(rules, &events).unwrap().outcome,
+            FinaleOutcome::Defeat,
+        );
+    }
+
+    #[tokio::test]
+    async fn deliberate_withdrawal_can_end_the_finale() {
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![finale_call("party_withdrew", "Герой ушёл с чердака.")]),
+            resp_text("Ты спускаешься с чердака."),
+        ]));
+        let (coordinator, campaign) = campaign_in_finale(llm, false).await;
+        record_finale_action(&coordinator, &campaign, "Отказываюсь от задания и ухожу").await;
+        let result = coordinator.close_and_resolve_window(&campaign.id, 2_000).await.unwrap();
+        assert!(result.is_campaign_finished);
+        assert!(result.next_window.is_none());
+        assert_eq!(
+            result.summary.unwrap().finale_outcome,
+            Some(dnd_domain::scenario::FinaleOutcome::Withdrawal),
+        );
     }
 
     async fn oneshot_at_route_vote(
