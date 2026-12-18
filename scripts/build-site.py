@@ -26,7 +26,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 RELEASE_DATE = "2026-12-18"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
@@ -76,7 +76,7 @@ CONTENT = {
         ),
         "cta_primary": "Deploy with Docker",
         "cta_secondary": "View source on GitHub",
-        "pills": ["Rust + SQLite / Postgres 19", "SRD 2014 & 2024", "Group Privacy ON"],
+        "pills": ["Rust + SQLite / Postgres 19", "Rules-Lite & SRD 2024", "Group Privacy ON"],
         "hero_alt": "Iron-bound leather grimoire, parchment map, iron d20 dice, and brass quill on a dark oak table",
         "features_h2": "Built for real group chats, not fragile chat demos",
         "features_intro": (
@@ -233,7 +233,7 @@ CONTENT = {
         ),
         "cta_primary": "Запустить в Docker",
         "cta_secondary": "Исходный код на GitHub",
-        "pills": ["Rust + SQLite / Postgres 19", "SRD 2014 и 2024", "Group Privacy ВКЛ"],
+        "pills": ["Rust + SQLite / Postgres 19", "Rules-Lite и SRD 2024", "Group Privacy ВКЛ"],
         "hero_alt": "Кожаный гримуар в железном переплете, пергаментная карта, железные кубики d20 и перо на дубовом столе",
         "features_h2": "Спроектирован для живых групп, а не хрупких демо",
         "features_intro": (

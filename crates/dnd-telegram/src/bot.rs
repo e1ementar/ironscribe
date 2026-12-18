@@ -15,7 +15,7 @@ use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::{Campaign, CampaignRole, UserId};
+use dnd_domain::model::{Ability, Campaign, CampaignRole, CharacterSheet, UserId};
 use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -691,32 +691,70 @@ async fn send_html_chunked(bot: &Bot, target: ChatTarget, html: &str) -> Respons
 /// Shared group buttons use `UserId(0)` so any group member can click them.
 const SHARED_BUTTON_USER: UserId = UserId(0);
 
+fn format_hero_card(sheet: &CharacterSheet) -> String {
+    let inv = if sheet.inventory.is_empty() {
+        "пусто".to_owned()
+    } else {
+        sheet
+            .inventory
+            .iter()
+            .map(|item| {
+                if item.quantity > 1 {
+                    format!("{} x{}", escape_html(&item.name), item.quantity)
+                } else {
+                    escape_html(&item.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let m = |ab: Ability| format!("{:+}", sheet.abilities.modifier(ab));
+    format!(
+        "<b>Герой: {}</b> (ур. {})\nHP {}/{} | AC {}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
+        escape_html(&sheet.name),
+        sheet.level,
+        sheet.hp_current,
+        sheet.hp_max,
+        sheet.ac,
+        m(Ability::Str),
+        m(Ability::Dex),
+        m(Ability::Con),
+        m(Ability::Int),
+        m(Ability::Wis),
+        m(Ability::Cha),
+        inv,
+    )
+}
+
 async fn build_join_keyboard(
     ctx: &BotContext,
     campaign_id: &dnd_domain::CampaignId,
     now: u64,
 ) -> Result<InlineKeyboardMarkup, dnd_storage::StorageError> {
-    let mut row = Vec::new();
-    for (action, label) in [
-        ("join_rogue", "Плут"),
-        ("join_cleric", "Жрец"),
-        ("join_wizard", "Маг"),
+    let mut rows = Vec::new();
+    for pair in [
+        [("join_fighter", "Воин"), ("join_rogue", "Плут")],
+        [("join_cleric", "Жрец"), ("join_wizard", "Маг")],
     ] {
-        let token = short_token();
-        ctx.coordinator
-            .storage
-            .put_ui_callback(&UiCallback {
-                token: token.clone(),
-                campaign_id: campaign_id.clone(),
-                user_id: SHARED_BUTTON_USER,
-                action_kind: action.to_string(),
-                payload: json!({}),
-                expires_at_ms: now + CALLBACK_TTL_MS,
-            })
-            .await?;
-        row.push(InlineKeyboardButton::callback(label, token));
+        let mut row = Vec::new();
+        for (action, label) in pair {
+            let token = short_token();
+            ctx.coordinator
+                .storage
+                .put_ui_callback(&UiCallback {
+                    token: token.clone(),
+                    campaign_id: campaign_id.clone(),
+                    user_id: SHARED_BUTTON_USER,
+                    action_kind: action.to_string(),
+                    payload: json!({}),
+                    expires_at_ms: now + CALLBACK_TTL_MS,
+                })
+                .await?;
+            row.push(InlineKeyboardButton::callback(label, token));
+        }
+        rows.push(row);
     }
-    Ok(InlineKeyboardMarkup::new(vec![row]))
+    Ok(InlineKeyboardMarkup::new(rows))
 }
 
 async fn send_started_oneshot(
@@ -739,8 +777,13 @@ async fn send_started_oneshot(
             escape_html(seed),
         );
     }
+    if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
+        && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
+    {
+        let _ = writeln!(text, "\n{}\n", format_hero_card(owner_hero));
+    }
     text.push_str(
-        "\nОтвечай реплаем на это сообщение, чтобы записать действие.\nДругие участники могут присоединиться кнопками ниже или командой /join.\n\n",
+        "Отвечай реплаем на это сообщение, чтобы записать действие.\nСменить класс до первого хода или присоединиться можно кнопками ниже (или командой /join).\n\n",
     );
     let names = load_player_names(ctx, &campaign.id).await;
     text.push_str(&format_scoreboard(window, &names));
@@ -1076,18 +1119,7 @@ pub async fn handle_command(
                 bot,
                 target
             );
-            send_text_html(
-                &bot,
-                target,
-                &format!(
-                    "Готово: ты в партии за героя <b>{}</b> (HP {}, AC {}).",
-                    escape_html(&sheet.name),
-                    sheet.hp_max,
-                    sheet.ac
-                ),
-                None,
-            )
-            .await?;
+            send_text_html(&bot, target, &format_hero_card(&sheet), None).await?;
         }
         Command::Pause => {
             try_or_report!(
@@ -1557,20 +1589,21 @@ pub async fn handle_callback(
                 deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             }
         }
-        "join_rogue" | "join_cleric" | "join_wizard" => {
-            let (archetype, label) = match cb.action_kind.as_str() {
-                "join_rogue" => (PregenArchetype::Rogue, "плут"),
-                "join_cleric" => (PregenArchetype::Cleric, "жрец"),
-                _ => (PregenArchetype::Wizard, "маг"),
+        "join_fighter" | "join_rogue" | "join_cleric" | "join_wizard" => {
+            let archetype = match cb.action_kind.as_str() {
+                "join_fighter" => PregenArchetype::Fighter,
+                "join_rogue" => PregenArchetype::Rogue,
+                "join_cleric" => PregenArchetype::Cleric,
+                _ => PregenArchetype::Wizard,
             };
-            try_or_report!(
+            let sheet = try_or_report!(
                 ctx.coordinator
                     .join_with_pregen(&cb.campaign_id, user, archetype)
                     .await,
                 bot,
                 target
             );
-            send_plain(&bot, target, &format!("Готово: ты в партии ({label}).")).await?;
+            send_text_html(&bot, target, &format_hero_card(&sheet), None).await?;
         }
         "pause" => {
             try_or_report!(
@@ -1883,6 +1916,25 @@ mod tests {
     #[test]
     fn escape_html_escapes_required_chars() {
         assert_eq!(escape_html("a & b < c > d"), "a &amp; b &lt; c &gt; d");
+    }
+
+    #[test]
+    fn format_hero_card_renders_stats_and_inventory() {
+        let sheet = dnd_rules::pregens::build_pregen(
+            PregenArchetype::Rogue,
+            dnd_domain::model::CharacterId("c-1".into()),
+            CampaignId("camp-1".into()),
+            UserId(1),
+        );
+        let card = format_hero_card(&sheet);
+        assert!(card.starts_with("<b>Герой: "));
+        assert!(card.contains("HP "));
+        assert!(card.contains("AC "));
+        assert!(card.contains("СИЛ "));
+        assert!(card.contains("ХАР "));
+        assert!(card.contains("Снаряжение: "));
+        assert!(!card.contains('ё'));
+        assert!(!card.contains('—'));
     }
 
     #[test]

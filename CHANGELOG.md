@@ -4,6 +4,21 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-18
+
+### Для пользователей
+
+- Новые ваншоты теперь работают на упрощенных правилах Rules-Lite по умолчанию: формулу и модификатор броска считает сам движок по листу героя, а при 0 HP герой автоматически теряет сознание до помощи союзников.
+- На информационные вопросы к мастеру бот отвечает сразу без траты хода, а для безопасных действий без броска показывает кнопку «Ок, подтвердить действие».
+- При старте ваншота и выборе класса бот показывает карточку героя (HP, AC, характеристики и снаряжение); сменить класс можно кнопками до первого хода.
+- Голосования за маршрут больше не спойлерят заметки мастера, команда `/map` показывает карту текущей сцены, а активная партия защищена от случайного перезапуска через `/new_oneshot`.
+- Запущены часы ритуала, многоходовый финал по разрешению конфликта, накопление фактов между ходами и повторная доставка итогов при сбоях Telegram.
+
+### Added & Fixed
+
+- Merged contributor PRs `#30` (`#21` deterministic route votes & `player_intro`), `#28` (`#24` scene-aware `/map`), `#29` (`#25` atomic active oneshot restart guard), and `#16` (`docs/proposals/ai-gm-product.md`).
+- Closed all P0 issues (`#12`, `#13`, `#14`, `#20`, `#22`, `#26`) plus `#19`, `#23`, `#27`: `RulesetKind::RulesLite` default, engine-computed roll formulas via `dnd_rules::create_ruleset`, `answer_question` without consuming turn slots, cumulative `EpisodeSummary` memory, `finish_campaign` multi-turn finale, `FrontClock` (`GameEvent::ClockAdvanced` + `advance_clock`), `pending_deliveries` outbox (`0007`), hero card & pre-turn class switching, and Markdown heading conversion in `render_dm_html`.
+
 ## [0.4.2] - 2026-12-18
 
 ### Для пользователей

@@ -374,6 +374,24 @@ impl TurnCoordinator {
             .into_iter()
             .find(|sheet| sheet.owner == user)
         {
+            let can_switch = if campaign.turn.0 == 1 {
+                self.storage
+                    .get_open_window(campaign_id)
+                    .await?
+                    .is_none_or(|w| {
+                        !matches!(
+                            w.slots.get(&user),
+                            Some(PlayerSlotState::ActionRecorded { .. })
+                        )
+                    })
+            } else {
+                false
+            };
+            if can_switch {
+                let updated = build_pregen(archetype, existing.id, campaign_id.clone(), user);
+                self.storage.upsert_character(&updated).await?;
+                return Ok(updated);
+            }
             return Ok(existing);
         }
         campaign.members.entry(user).or_insert(CampaignRole::Player);
@@ -3462,5 +3480,54 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("приходит в сознание"))
         );
+    }
+
+    #[tokio::test]
+    async fn join_with_pregen_allows_switching_class_before_first_action_only() {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let llm = Arc::new(MockLlmProvider::new(vec![resp_tools(vec![tool_call(
+            "p1",
+            "propose_stakes",
+            json!({
+                "understood_intent": "Осмотреть зал",
+                "dc": null,
+                "failure_cost": "",
+                "safe_fallback": ""
+            }),
+        )])]));
+        let coordinator = TurnCoordinator::new(
+            storage.clone(),
+            llm,
+            "mock".to_string(),
+            starter_oneshot_ashen_dawn(),
+        );
+        let (campaign, _) = coordinator
+            .start_oneshot(-2323, None, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        let initial = storage
+            .list_characters(&campaign.id)
+            .await
+            .unwrap()
+            .remove(0);
+
+        let switched = coordinator
+            .join_with_pregen(&campaign.id, UserId(1), PregenArchetype::Wizard)
+            .await
+            .unwrap();
+        assert_eq!(switched.id, initial.id);
+        assert_ne!(switched.name, initial.name);
+
+        coordinator
+            .submit_action(&campaign.id, UserId(1), "осматриваю зал".into(), 50, 2_000)
+            .await
+            .unwrap();
+
+        let locked = coordinator
+            .join_with_pregen(&campaign.id, UserId(1), PregenArchetype::Rogue)
+            .await
+            .unwrap();
+        assert_eq!(locked.name, switched.name);
     }
 }
