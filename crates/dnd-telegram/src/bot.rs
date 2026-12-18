@@ -1041,7 +1041,8 @@ pub async fn handle_command(
             let map = match scene_map(&ctx.coordinator.scenario, scene_id) {
                 Ok(map) => map,
                 Err(text) => {
-                    send_plain(&bot, target, &text).await?;
+                    let sent = send_plain(&bot, target, &text).await?;
+                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
                     return Ok(());
                 }
             };
@@ -1590,7 +1591,7 @@ fn scene_map(scenario: &ScenarioGraph, scene_id: Option<String>) -> Result<GridM
 
     match (scenario.id.as_str(), scene.id.0.as_str()) {
         ("ashen-dawn", "tavern") => Ok(GridMap::starter_tavern_plan()),
-        _ => Err(format!("Для сцены «{}» карта не подготовлена.", scene.title)),
+        _ => Err("Для текущей сцены карта не подготовлена.".to_owned()),
     }
 }
 
@@ -1603,18 +1604,12 @@ mod tests {
         let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
         let map = scene_map(&scenario, Some("tavern".to_owned())).unwrap();
         assert_eq!((map.width, map.height), (12, 10));
-        assert!(map.tokens().is_empty());
+        assert_eq!(map.tokens(), []);
 
-        for (id, title) in [
-            ("west-arch", "Западная арка: развилка"),
-            ("ambush", "Засада в нише"),
-            ("negotiation", "Переговоры у моста"),
-            ("finale", "Финал: чердак «Кривого ключа»"),
-        ] {
-            assert_eq!(
-                scene_map(&scenario, Some(id.to_owned())).unwrap_err(),
-                format!("Для сцены «{title}» карта не подготовлена."),
-            );
+        for id in ["west-arch", "ambush", "negotiation", "finale"] {
+            let msg = scene_map(&scenario, Some(id.to_owned())).unwrap_err();
+            assert_eq!(msg, "Для текущей сцены карта не подготовлена.");
+            assert!(!msg.contains("Засада"));
         }
         for id in [None, Some("unknown".to_owned())] {
             assert_eq!(

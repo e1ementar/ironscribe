@@ -1302,7 +1302,13 @@ mod tests {
                 .as_deref(),
             Some("finale"),
         );
-        assert!(storage.get_open_window(&campaign.id).await.unwrap().is_none());
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         storage.pool.close().await;
         std::fs::remove_file(path).unwrap();
     }
