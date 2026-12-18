@@ -556,6 +556,19 @@ impl Storage for PostgresStorage {
         Ok(row.map(|Json(w)| w))
     }
 
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
+        let scene_id = sqlx::query_scalar(
+            "SELECT scene_id FROM action_windows WHERE campaign_id = $1
+              ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
+                       CAST(window_json->>'opens_at_ms' AS NUMERIC) DESC, updated_at DESC, id DESC
+              LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(scene_id)
+    }
+
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
         let rows = sqlx::query_scalar::<_, Json<ActionWindow>>(
             "SELECT window_json FROM action_windows

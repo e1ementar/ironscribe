@@ -16,10 +16,12 @@ use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
 use dnd_domain::model::UserId;
+use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset,
 };
 use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
+use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::UiCallback;
 use dnd_telemetry::{
@@ -1031,8 +1033,20 @@ pub async fn handle_command(
             }
         }
         Command::Map => {
+            let scene_id = try_or_report!(
+                storage.get_current_scene_id(&campaign.id).await,
+                bot,
+                target
+            );
+            let map = match scene_map(&ctx.coordinator.scenario, scene_id) {
+                Ok(map) => map,
+                Err(text) => {
+                    let sent = send_plain(&bot, target, &text).await?;
+                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    return Ok(());
+                }
+            };
             ctx.metrics.record_map_render();
-            let map = dnd_map::GridMap::starter_tavern_map();
             let png = try_or_report!(dnd_map::render_png(&map), bot, target);
             let caption = format!(
                 "<b>Карта: {}</b> ({}x{}, 1 клетка = 5 фт)",
@@ -1570,9 +1584,40 @@ pub async fn run_polling(bot: Bot, ctx: Arc<BotContext>) {
         .await;
 }
 
+fn scene_map(scenario: &ScenarioGraph, scene_id: Option<String>) -> Result<GridMap, String> {
+    let Some(scene) = scene_id.and_then(|id| scenario.scenes.get(&SceneId(id))) else {
+        return Err("Не удалось определить текущую сцену. Карта недоступна.".to_owned());
+    };
+
+    match (scenario.id.as_str(), scene.id.0.as_str()) {
+        ("ashen-dawn", "tavern") => Ok(GridMap::starter_tavern_plan()),
+        _ => Err("Для текущей сцены карта не подготовлена.".to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_map_shows_only_the_current_scene() {
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let map = scene_map(&scenario, Some("tavern".to_owned())).unwrap();
+        assert_eq!((map.width, map.height), (12, 10));
+        assert_eq!(map.tokens(), []);
+
+        for id in ["west-arch", "ambush", "negotiation", "finale"] {
+            let msg = scene_map(&scenario, Some(id.to_owned())).unwrap_err();
+            assert_eq!(msg, "Для текущей сцены карта не подготовлена.");
+            assert!(!msg.contains("Засада"));
+        }
+        for id in [None, Some("unknown".to_owned())] {
+            assert_eq!(
+                scene_map(&scenario, id).unwrap_err(),
+                "Не удалось определить текущую сцену. Карта недоступна.",
+            );
+        }
+    }
 
     #[test]
     fn escape_html_escapes_required_chars() {
