@@ -617,13 +617,48 @@ impl GridMap {
         Ok(())
     }
 
-    /// A ready-to-play 12x10 tavern: «Таверна «Сломанное весло»».
+    /// A demo of the starter tavern with example hero and goblin tokens.
+    #[must_use]
+    pub fn starter_tavern_map() -> Self {
+        let mut map = Self::starter_tavern_plan();
+        map.place_token(MapToken {
+            id: "hero".to_owned(),
+            name: "Брандор".to_owned(),
+            short_code: "HB".to_owned(),
+            kind: TokenKind::Hero,
+            pos: Coord::new(2, 8),
+            hp_pct: Some(100),
+        })
+        .expect("hero fits");
+        map.place_token(MapToken {
+            id: "goblin-1".to_owned(),
+            name: "Гоблин".to_owned(),
+            short_code: "G1".to_owned(),
+            kind: TokenKind::Enemy,
+            pos: Coord::new(7, 1),
+            hp_pct: Some(55),
+        })
+        .expect("goblin fits");
+        map.place_token(MapToken {
+            id: "goblin-2".to_owned(),
+            name: "Гоблин-лучник".to_owned(),
+            short_code: "G2".to_owned(),
+            kind: TokenKind::Enemy,
+            pos: Coord::new(10, 7),
+            hp_pct: Some(30),
+        })
+        .expect("goblin fits");
+
+        map
+    }
+
+    /// Terrain-only 12x10 plan of the starter tavern.
     ///
     /// Outer walls with a front door, a kitchen wing behind an inner wall
     /// with its own door, a bar counter, two tables as difficult terrain, a
-    /// spilled-ale water tile, one hero and two goblins.
+    /// spilled-ale water tile.
     #[must_use]
-    pub fn starter_tavern_map() -> Self {
+    pub fn starter_tavern_plan() -> Self {
         let mut map = Self::new("Таверна «Сломанное весло»", 12, 10)
             .expect("starter grid is 12x10, within limits");
 
@@ -676,34 +711,6 @@ impl GridMap {
         // Spilled ale near the kitchen.
         map.set_tile(Coord::new(8, 8), TileKind::Water)
             .expect("water in bounds");
-
-        map.place_token(MapToken {
-            id: "hero".to_owned(),
-            name: "Брандор".to_owned(),
-            short_code: "HB".to_owned(),
-            kind: TokenKind::Hero,
-            pos: Coord::new(2, 8),
-            hp_pct: Some(100),
-        })
-        .expect("hero fits");
-        map.place_token(MapToken {
-            id: "goblin-1".to_owned(),
-            name: "Гоблин".to_owned(),
-            short_code: "G1".to_owned(),
-            kind: TokenKind::Enemy,
-            pos: Coord::new(7, 1),
-            hp_pct: Some(55),
-        })
-        .expect("goblin fits");
-        map.place_token(MapToken {
-            id: "goblin-2".to_owned(),
-            name: "Гоблин-лучник".to_owned(),
-            short_code: "G2".to_owned(),
-            kind: TokenKind::Enemy,
-            pos: Coord::new(10, 7),
-            hp_pct: Some(30),
-        })
-        .expect("goblin fits");
 
         map
     }

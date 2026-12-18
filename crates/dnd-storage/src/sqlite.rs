@@ -584,6 +584,20 @@ impl Storage for SqliteStorage {
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
 
+    async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
+        let scene_id = sqlx::query_scalar(
+            "SELECT scene_id FROM action_windows WHERE campaign_id = ?1
+              ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
+                       json_extract(window_json, '$.opens_at_ms') DESC,
+                       updated_at DESC, id DESC
+              LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(scene_id)
+    }
+
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT window_json FROM action_windows
@@ -1224,6 +1238,73 @@ mod tests {
         let body_only = storage.search_lore(&cid, "джунглях", true).await.unwrap();
         assert_eq!(body_only.len(), 1);
         assert_eq!(body_only[0].title, "Тропический дракон");
+    }
+
+    #[tokio::test]
+    async fn current_scene_survives_reopening_the_database() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+
+        let path = std::env::temp_dir().join(format!("ironscribe-{}.db", uuid::Uuid::new_v4()));
+        let path = path.to_str().unwrap();
+        let mut storage = SqliteStorage::new(path).await.unwrap();
+        storage.migrate().await.unwrap();
+
+        let campaign = campaign_fixture("camp-map", 4100);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        assert_eq!(
+            storage.get_current_scene_id(&campaign.id).await.unwrap(),
+            None,
+        );
+
+        for (index, scene_id) in ["tavern", "west-arch", "ambush", "negotiation", "finale"]
+            .into_iter()
+            .enumerate()
+        {
+            let opens_at_ms = index as u64 * 1_000;
+            let mut window = storage
+                .upsert_window(&ActionWindow {
+                    id: WindowId(format!("map-{index}")),
+                    campaign_id: campaign.id.clone(),
+                    scene_id: scene_id.to_owned(),
+                    kind: WindowKind::Action,
+                    status: WindowStatus::Open,
+                    opens_at_ms,
+                    deadline_ms: opens_at_ms + 1_000,
+                    version: 1,
+                    scoreboard_message_id: None,
+                    slots: BTreeMap::new(),
+                    vote: None,
+                })
+                .await
+                .unwrap();
+
+            storage.pool.close().await;
+            storage = SqliteStorage::new(path).await.unwrap();
+            assert_eq!(
+                storage
+                    .get_current_scene_id(&campaign.id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(scene_id),
+            );
+            window.status = WindowStatus::Closed;
+            storage.upsert_window(&window).await.unwrap();
+        }
+
+        storage.pool.close().await;
+        storage = SqliteStorage::new(path).await.unwrap();
+        assert_eq!(
+            storage
+                .get_current_scene_id(&campaign.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("finale"),
+        );
+        assert!(storage.get_open_window(&campaign.id).await.unwrap().is_none());
+        storage.pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
