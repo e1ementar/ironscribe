@@ -20,7 +20,7 @@ use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
 };
-use dnd_engine::coordinator::{EngineError, TurnCoordinator, WindowResolution};
+use dnd_engine::coordinator::{EngineError, SubmitOutcome, TurnCoordinator, WindowResolution};
 use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::{PendingDelivery, UiCallback};
@@ -1301,7 +1301,11 @@ pub async fn handle_reply_action(
         )
         .await
     {
-        Ok(res) => res,
+        Ok(SubmitOutcome::ActionRecorded { window_id, stakes }) => (window_id, stakes),
+        Ok(SubmitOutcome::QuestionAnswered { answer }) => {
+            send_text_html(&bot, target, &render_dm_html(&answer), None).await?;
+            return Ok(());
+        }
         Err(EngineError::NoOpenWindow) => {
             let sent = send_plain(&bot, target, "Сейчас нет открытого окна действия.").await?;
             schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
@@ -1326,8 +1330,13 @@ pub async fn handle_reply_action(
         target
     );
 
+    let confirm_label = if stakes.formula.is_some() {
+        "Ок, бросить сейчас"
+    } else {
+        "Ок, подтвердить действие"
+    };
     let keyboard = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-        "Ок, бросить сейчас",
+        confirm_label,
         token,
     )]]);
     let card_html = format_stakes_card(&stakes);
