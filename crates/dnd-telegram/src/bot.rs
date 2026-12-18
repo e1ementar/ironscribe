@@ -1622,7 +1622,7 @@ mod tests {
             deadline_ms: 2_000,
             version: 1,
             scoreboard_message_id: None,
-            slots: Default::default(),
+            slots: std::collections::BTreeMap::new(),
             vote: None,
         };
         let mut result = WindowResolution {

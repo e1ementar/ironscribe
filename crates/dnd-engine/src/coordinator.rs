@@ -827,28 +827,27 @@ impl TurnCoordinator {
                 .iter()
                 .find(|edge| edge.requires_vote && edge.to.0 == winner)
         });
-        let (narration, destination) = route.map_or_else(
+        let (narration, destination, entries) = route.map_or_else(
             || {
                 (
-                    "Маршрут пока не выбран. Вы остаётесь на месте.".to_owned(),
+                    "Маршрут пока не выбран. Вы остаетесь на месте.".to_owned(),
                     None,
+                    Vec::new(),
                 )
             },
             |edge| {
-                (
-                    format!("Выбран маршрут «{}».", edge.label),
-                    Some(edge.to.0.clone()),
-                )
+                let text = format!("Выбран маршрут «{}».", edge.label);
+                let entry = EpistemicEntry::new(
+                    Uuid::new_v4().to_string(),
+                    campaign.id.clone(),
+                    EpistemicStatus::ObservedFact,
+                    text.clone(),
+                    campaign.turn,
+                );
+                (text, Some(edge.to.0.clone()), vec![entry])
             },
         );
-        let entry = EpistemicEntry::new(
-            Uuid::new_v4().to_string(),
-            campaign.id.clone(),
-            EpistemicStatus::ObservedFact,
-            narration.clone(),
-            campaign.turn,
-        );
-        (narration, destination, vec![entry])
+        (narration, destination, entries)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1058,15 +1057,11 @@ impl TurnCoordinator {
                             continue;
                         };
                         let from = SceneId(window.scene_id.clone());
-                        let allowed = self
-                            .scenario
-                            .scenes
-                            .get(&from)
-                            .is_some_and(|node| {
-                                node.edges
-                                    .iter()
-                                    .any(|edge| !edge.requires_vote && edge.to.0 == to)
-                            });
+                        let allowed = self.scenario.scenes.get(&from).is_some_and(|node| {
+                            node.edges
+                                .iter()
+                                .any(|edge| !edge.requires_vote && edge.to.0 == to)
+                        });
                         if !allowed {
                             messages.push(tool_message(
                                 call,
@@ -1788,7 +1783,12 @@ mod tests {
         assert_ne!(second_campaign.id, campaign.id);
         assert_eq!(second_window.status, WindowStatus::Open);
         assert_eq!(
-            storage.get_campaign_by_chat(-999).await.unwrap().unwrap().id,
+            storage
+                .get_campaign_by_chat(-999)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
             second_campaign.id
         );
         assert!(storage.get_campaign(&campaign.id).await.unwrap().is_some());
@@ -1987,9 +1987,11 @@ mod tests {
     #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh"]
     async fn live_llm_oneshot_smoke() {
         let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
-        let base_url = std::env::var("LLM_BASE_URL")
-            .unwrap_or_else(|_| "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string());
-        let model = std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
+        let base_url = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| {
+            "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string()
+        });
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
 
         let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
         storage.migrate().await.unwrap();
@@ -2011,7 +2013,10 @@ mod tests {
             .start_oneshot(-777_001, UserId(1), WindowPreset::Standard12h, 1_000)
             .await
             .expect("start_oneshot");
-        println!("=== LIVE SMOKE: started {} (scene: {}) ===", campaign.name, first_window.scene_id);
+        println!(
+            "=== LIVE SMOKE: started {} (scene: {}) ===",
+            campaign.name, first_window.scene_id
+        );
 
         let actions = [
             "Бросаюсь на слугу с татуировкой ворона, пытаясь выхватить медальон!",

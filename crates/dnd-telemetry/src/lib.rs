@@ -864,9 +864,9 @@ mod tests {
 
     #[test]
     fn otlp_http_span_exporter_delivers_traces_over_http() {
+        use opentelemetry::trace::{Tracer, TracerProvider as _};
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use opentelemetry::trace::{Tracer, TracerProvider as _};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind local OTLP mock");
         let addr = listener.local_addr().unwrap();
