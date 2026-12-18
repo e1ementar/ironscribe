@@ -45,6 +45,15 @@ pub enum EngineError {
     NoOpenWindow,
     #[error("user is not a member of the campaign")]
     NotMember,
+    #[error("an active oneshot already exists")]
+    ActiveOneshot {
+        campaign: Box<Campaign>,
+        window: Box<ActionWindow>,
+    },
+    #[error("the current oneshot is still resolving")]
+    OneshotResolving,
+    #[error("only a campaign DM can replace the active oneshot")]
+    NotCampaignDm,
     #[error("invalid scene transition: {0}")]
     InvalidSceneTransition(String),
     #[error("invalid tool args: {0}")]
@@ -148,9 +157,106 @@ impl TurnCoordinator {
     pub async fn start_oneshot(
         &self,
         chat_id: i64,
+        thread_id: Option<i32>,
         owner: UserId,
         preset: WindowPreset,
         now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
+        let previous = self.storage.get_campaign_by_chat(chat_id).await?;
+        if let Some(campaign) = &previous {
+            if let Some(window) = self.storage.get_open_window(&campaign.id).await? {
+                return Err(EngineError::ActiveOneshot {
+                    campaign: Box::new(campaign.clone()),
+                    window: Box::new(window),
+                });
+            }
+            // Resolution closes the old window before opening its successor.
+            // A closed non-finale must not be mistaken for a finished campaign.
+            if let Some(window) = self.storage.get_last_closed_window(&campaign.id).await?
+                && !self
+                    .scenario
+                    .scenes
+                    .get(&SceneId(window.scene_id))
+                    .is_some_and(|scene| scene.is_finale)
+            {
+                return Err(EngineError::OneshotResolving);
+            }
+        }
+        let result = self
+            .create_oneshot(
+                chat_id,
+                thread_id,
+                owner,
+                preset,
+                now_ms,
+                previous.as_ref(),
+                None,
+            )
+            .await;
+        if matches!(
+            &result,
+            Err(EngineError::Storage(StorageError::OneshotChanged))
+        )
+            && let Some(campaign) = self.storage.get_campaign_by_chat(chat_id).await?
+            && let Some(window) = self.storage.get_open_window(&campaign.id).await?
+        {
+            return Err(EngineError::ActiveOneshot {
+                campaign: Box::new(campaign),
+                window: Box::new(window),
+            });
+        }
+        result
+    }
+
+    pub async fn replace_oneshot(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        user: UserId,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
+        let current = self
+            .storage
+            .get_campaign_by_chat(chat_id)
+            .await?
+            .filter(|campaign| &campaign.id == campaign_id)
+            .ok_or(StorageError::OneshotChanged)?;
+        if !current.role_of(user).is_some_and(CampaignRole::is_dm) {
+            return Err(EngineError::NotCampaignDm);
+        }
+        let window = self
+            .storage
+            .get_open_window(&current.id)
+            .await?
+            .filter(|window| &window.id == window_id)
+            .ok_or(StorageError::OneshotChanged)?;
+        if window.status != WindowStatus::Open {
+            return Err(EngineError::OneshotResolving);
+        }
+        self.create_oneshot(
+            chat_id,
+            thread_id,
+            user,
+            WindowPreset::Standard12h,
+            now_ms,
+            Some(&current),
+            Some(&window),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_oneshot(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        owner: UserId,
+        preset: WindowPreset,
+        now_ms: u64,
+        previous: Option<&Campaign>,
+        replaced: Option<&ActionWindow>,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
         let start = self
             .scenario
@@ -161,14 +267,10 @@ impl TurnCoordinator {
                 EngineError::InvalidSceneTransition("scenario has no start scene".into())
             })?;
 
-        // Remember the previous campaign (if any) before inserting the new one
-        // so we only close its stale open window AFTER the new campaign persists.
-        let previous_campaign = self.storage.get_campaign_by_chat(chat_id).await?;
-
         let campaign = Campaign {
             id: CampaignId(Uuid::new_v4().to_string()),
             telegram_chat_id: chat_id,
-            telegram_thread_id: None,
+            telegram_thread_id: thread_id,
             name: self.scenario.title.clone(),
             settings: CampaignSettings {
                 ruleset: RulesetKind::Srd2024,
@@ -184,48 +286,27 @@ impl TurnCoordinator {
             initiative_order: Vec::new(),
             active_character: None,
         };
-        let campaign = self.storage.upsert_campaign(&campaign).await?;
-
-        // Close any stale open window on the previous campaign AFTER the new
-        // campaign is persisted, so a failed insert never breaks the old game.
-        if let Some(previous) = previous_campaign
-            && let Some(mut stale_window) = self.storage.get_open_window(&previous.id).await?
-        {
-            stale_window.status = WindowStatus::Closed;
-            let _ = self.storage.upsert_window(&stale_window).await;
-        }
-
-        let hero_id = CharacterId(Uuid::new_v4().to_string());
-        let sheet = build_pregen(
+        let hero = build_pregen(
             PregenArchetype::Fighter,
-            hero_id.clone(),
+            CharacterId(Uuid::new_v4().to_string()),
             campaign.id.clone(),
             owner,
         );
-        self.storage.upsert_character(&sheet).await?;
-
-        let slots = BTreeMap::from([(owner, PlayerSlotState::Pending)]);
-        let window = self
-            .open_window(
-                &campaign.id,
-                start.id.0.clone(),
-                WindowKind::Action,
-                slots,
-                None,
-                now_ms,
-                now_ms + preset.duration_secs() * 1_000,
-            )
-            .await?;
-
+        let window = ActionWindow {
+            id: WindowId(Uuid::new_v4().to_string()),
+            campaign_id: campaign.id.clone(),
+            scene_id: start.id.0.clone(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: now_ms,
+            deadline_ms: now_ms + preset.duration_secs() * 1_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::from([(owner, PlayerSlotState::Pending)]),
+            vote: None,
+        };
         self.storage
-            .append_event(
-                &GameEvent::TurnStarted {
-                    campaign_id: campaign.id.clone(),
-                    turn: campaign.turn,
-                    actor: hero_id,
-                },
-                now_ms,
-            )
+            .create_oneshot(&campaign, &hero, &window, previous, replaced)
             .await?;
         Ok((campaign, window))
     }
@@ -1438,6 +1519,121 @@ mod tests {
         }
     }
 
+    async fn oneshot_test_coordinator() -> TurnCoordinator {
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+        TurnCoordinator::new(
+            Arc::new(storage),
+            Arc::new(MockLlmProvider::new(Vec::new())),
+            "mock".to_owned(),
+            starter_oneshot_ashen_dawn(),
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_launches_keep_the_active_window_across_topics() {
+        let coordinator = oneshot_test_coordinator().await;
+        let preset = WindowPreset::LiveEvening15m;
+        let owner = UserId(1);
+        let chat = -567;
+        let (first, second) = tokio::join!(
+            coordinator.start_oneshot(chat, Some(11), owner, preset, 1_000),
+            coordinator.start_oneshot(chat, Some(12), owner, preset, 1_000),
+        );
+        let (campaign, mut window, other) = match (first, second) {
+            (Ok((campaign, window)), other) | (other, Ok((campaign, window))) => {
+                (campaign, window, other)
+            }
+            (Err(first), Err(second)) => panic!("no campaign started: {first}; {second}"),
+        };
+        assert!(matches!(
+            other,
+            Err(EngineError::ActiveOneshot { campaign: existing, window: current })
+                if existing.id == campaign.id && current.id == window.id
+        ));
+        window.slots.insert(
+            owner,
+            PlayerSlotState::ActionRecorded {
+                text: "Следую за проводником".into(),
+                source_message_id: 35,
+                stakes: None,
+                confirmed: true,
+                locked_roll: Some(DiceExpression::parse("1d20").unwrap().roll()),
+                ready: true,
+            },
+        );
+        window.status = WindowStatus::Closing;
+        let saved = coordinator.storage.upsert_window(&window).await.unwrap();
+        assert!(matches!(
+            coordinator.start_oneshot(chat, Some(17), UserId(2), preset, 2_000).await,
+            Err(EngineError::ActiveOneshot { campaign: existing, window: current })
+                if existing.id == campaign.id && *current == saved
+        ));
+        assert!(matches!(
+            coordinator
+                .replace_oneshot(chat, Some(17), owner, &campaign.id, &window.id, 2_000)
+                .await,
+            Err(EngineError::OneshotResolving)
+        ));
+        assert_eq!(
+            coordinator.storage.get_open_window(&campaign.id).await.unwrap(),
+            Some(saved),
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_restart_is_authorized_atomic_and_single_use() {
+        let coordinator = oneshot_test_coordinator().await;
+        let chat = -568;
+        let owner = UserId(1);
+        let (old, old_window) = coordinator
+            .start_oneshot(chat, Some(11), owner, WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            coordinator
+                .replace_oneshot(chat, Some(12), UserId(2), &old.id, &old_window.id, 2_000)
+                .await,
+            Err(EngineError::NotCampaignDm)
+        ));
+        // The deadline will not fit in storage, after SQL has staged the
+        // old window closure and started inserting the new campaign.
+        let invalid_time = u64::try_from(i64::MAX).unwrap();
+        assert!(matches!(
+            coordinator
+                .replace_oneshot(chat, None, owner, &old.id, &old_window.id, invalid_time)
+                .await,
+            Err(EngineError::Storage(StorageError::OutOfRange(_)))
+        ));
+        assert_eq!(
+            coordinator.storage.get_campaign_by_chat(chat).await.unwrap(),
+            Some(old.clone()),
+        );
+        assert_eq!(
+            coordinator.storage.get_open_window(&old.id).await.unwrap(),
+            Some(old_window.clone()),
+        );
+
+        let (first, second) = tokio::join!(
+            coordinator.replace_oneshot(chat, Some(12), owner, &old.id, &old_window.id, 3_000),
+            coordinator.replace_oneshot(chat, Some(12), owner, &old.id, &old_window.id, 3_000),
+        );
+        let (new, other) = match (first, second) {
+            (Ok((campaign, _)), other) | (other, Ok((campaign, _))) => (campaign, other),
+            (Err(first), Err(second)) => panic!("no replacement started: {first}; {second}"),
+        };
+        assert!(matches!(
+            other,
+            Err(EngineError::Storage(StorageError::OneshotChanged))
+        ));
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.telegram_thread_id, Some(12));
+        assert_eq!(coordinator.storage.get_campaign_by_chat(chat).await.unwrap(), Some(new));
+        assert!(coordinator.storage.get_open_window(&old.id).await.unwrap().is_none());
+        assert!(coordinator.storage.get_campaign(&old.id).await.unwrap().is_some());
+        assert!(!coordinator.storage.list_events(&old.id, 0, 10).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn two_players_paused_catchup_full_resolution() {
@@ -1488,7 +1684,7 @@ mod tests {
         );
 
         let (campaign, window) = coordinator
-            .start_oneshot(-1001, UserId(1), WindowPreset::LiveEvening15m, 1_000)
+            .start_oneshot(-1001, None, UserId(1), WindowPreset::LiveEvening15m, 1_000)
             .await
             .expect("start_oneshot");
         assert_eq!(window.scene_id, "tavern");
@@ -1661,7 +1857,7 @@ mod tests {
         let coordinator =
             TurnCoordinator::new(storage.clone(), llm, "mock-dm".to_string(), scenario);
         let (campaign, _) = coordinator
-            .start_oneshot(-999, UserId(1), WindowPreset::Standard12h, 1_000)
+            .start_oneshot(-999, None, UserId(1), WindowPreset::Standard12h, 1_000)
             .await
             .unwrap();
 
@@ -1736,7 +1932,7 @@ mod tests {
         // Starting a second oneshot in the SAME chat after finale must succeed
         // while keeping the finished campaign's history intact.
         let (second_campaign, second_window) = coordinator
-            .start_oneshot(-999, UserId(1), WindowPreset::Standard12h, 6_000)
+            .start_oneshot(-999, None, UserId(1), WindowPreset::Standard12h, 6_000)
             .await
             .unwrap();
         assert_ne!(second_campaign.id, campaign.id);
@@ -1775,7 +1971,7 @@ mod tests {
         let coordinator = TurnCoordinator::new(storage.clone(), llm, model, scenario);
 
         let (campaign, first_window) = coordinator
-            .start_oneshot(-777_001, UserId(1), WindowPreset::Standard12h, 1_000)
+            .start_oneshot(-777_001, None, UserId(1), WindowPreset::Standard12h, 1_000)
             .await
             .expect("start_oneshot");
         println!("=== LIVE SMOKE: started {} (scene: {}) ===", campaign.name, first_window.scene_id);
