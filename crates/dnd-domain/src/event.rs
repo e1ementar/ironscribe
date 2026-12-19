@@ -91,6 +91,12 @@ pub enum GameEvent {
         max_value: u8,
         reason: String,
     },
+    DmNarrated {
+        campaign_id: CampaignId,
+        turn: TurnNumber,
+        scene_id: String,
+        text: String,
+    },
 }
 
 impl GameEvent {
@@ -109,7 +115,8 @@ impl GameEvent {
             | Self::SceneChanged { campaign_id, .. }
             | Self::DmWhisperSent { campaign_id, .. }
             | Self::ManualOverride { campaign_id, .. }
-            | Self::ClockAdvanced { campaign_id, .. } => campaign_id,
+            | Self::ClockAdvanced { campaign_id, .. }
+            | Self::DmNarrated { campaign_id, .. } => campaign_id,
         }
     }
 }

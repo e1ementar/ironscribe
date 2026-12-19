@@ -26,8 +26,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.5.0"
-RELEASE_DATE = "2026-12-18"
+VERSION = "0.6.0"
+RELEASE_DATE = "2026-12-19"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"

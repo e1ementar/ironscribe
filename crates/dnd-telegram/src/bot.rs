@@ -23,7 +23,7 @@ use dnd_domain::window::{
 use dnd_engine::coordinator::{EngineError, SubmitOutcome, TurnCoordinator, WindowResolution};
 use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
-use dnd_storage::{PendingDelivery, UiCallback};
+use dnd_storage::{PendingDelivery, Storage, UiCallback};
 use dnd_telemetry::{
     ChatTypeLabel, CommandLabel, MembershipEventLabel, Metrics, OutcomeLabel, UpdateKind,
     WindowCloseLabel, log_biz_event,
@@ -449,6 +449,23 @@ fn format_stakes_card(stakes: &StakesProposal) -> String {
     card
 }
 
+fn slot_label(names: &HashMap<UserId, String>, user: UserId) -> String {
+    names
+        .get(&user)
+        .map_or_else(|| format!("Игрок {}", user.0), |n| escape_html(n))
+}
+
+fn vote_option_label(window: &ActionWindow, user: UserId) -> Option<String> {
+    let vote = window.vote.as_ref()?;
+    let option_id = vote.votes.get(&user)?;
+    let label = vote
+        .options
+        .iter()
+        .find(|opt| opt.id == *option_id)
+        .map_or(option_id.as_str(), |opt| opt.label.as_str());
+    Some(escape_html(label))
+}
+
 fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> String {
     let mut out = format!(
         "<b>Табло окна ({})</b> | дедлайн: {}\n",
@@ -456,29 +473,37 @@ fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> 
         fmt_msk(window.deadline_ms),
     );
     for (user, state) in &window.slots {
-        let line = match state {
-            PlayerSlotState::Pending => "ход не сдан".to_string(),
-            PlayerSlotState::Paused { missed_streak } => {
+        let line = if window.kind == WindowKind::Vote {
+            if let PlayerSlotState::Paused { missed_streak } = state {
                 format!("на паузе (пропущено: {missed_streak})")
+            } else if let Some(choice) = vote_option_label(window, *user) {
+                format!("проголосовал: {choice}")
+            } else {
+                "ждем голос".to_string()
             }
-            PlayerSlotState::ActionRecorded {
-                text,
-                locked_roll,
-                ready,
-                ..
-            } => {
-                if let Some(roll) = locked_roll {
-                    format!("готово, бросок {}", roll.total)
-                } else if *ready {
-                    format!("готово: {}", escape_html(text))
-                } else {
-                    format!("записано: {}", escape_html(text))
+        } else {
+            match state {
+                PlayerSlotState::Pending => "ход не сдан".to_string(),
+                PlayerSlotState::Paused { missed_streak } => {
+                    format!("на паузе (пропущено: {missed_streak})")
+                }
+                PlayerSlotState::ActionRecorded {
+                    text,
+                    locked_roll,
+                    ready,
+                    ..
+                } => {
+                    if let Some(roll) = locked_roll {
+                        format!("готово, бросок {}", roll.total)
+                    } else if *ready {
+                        format!("готово: {}", escape_html(text))
+                    } else {
+                        format!("записано: {}", escape_html(text))
+                    }
                 }
             }
         };
-        let label = names
-            .get(user)
-            .map_or_else(|| format!("Игрок {}", user.0), |n| escape_html(n));
+        let label = slot_label(names, *user);
         let _ = writeln!(out, "{label}: {line}");
     }
     if let Some(vote) = &window.vote {
@@ -493,6 +518,54 @@ fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> 
         fmt_remaining(window.deadline_ms, now_ms())
     );
     out
+}
+
+fn format_waiting_summary(window: &ActionWindow, names: &HashMap<UserId, String>) -> String {
+    let mut ready = Vec::new();
+    let mut waiting = Vec::new();
+    let mut paused = Vec::new();
+    let ready_label = match window.kind {
+        WindowKind::Action => {
+            for (user, state) in &window.slots {
+                let name = slot_label(names, *user);
+                match state {
+                    PlayerSlotState::ActionRecorded { ready: true, .. } => ready.push(name),
+                    PlayerSlotState::Paused { .. } => paused.push(name),
+                    PlayerSlotState::Pending
+                    | PlayerSlotState::ActionRecorded { ready: false, .. } => waiting.push(name),
+                }
+            }
+            "Готовы"
+        }
+        WindowKind::Vote => {
+            for (user, state) in &window.slots {
+                let name = slot_label(names, *user);
+                if matches!(state, PlayerSlotState::Paused { .. }) {
+                    paused.push(name);
+                } else if window
+                    .vote
+                    .as_ref()
+                    .is_some_and(|vote| vote.votes.contains_key(user))
+                {
+                    ready.push(name);
+                } else {
+                    waiting.push(name);
+                }
+            }
+            "Проголосовали"
+        }
+    };
+    let mut parts = Vec::new();
+    if !ready.is_empty() {
+        parts.push(format!("{ready_label}: {}", ready.join(", ")));
+    }
+    if !waiting.is_empty() {
+        parts.push(format!("Ждем: {}", waiting.join(", ")));
+    }
+    if !paused.is_empty() {
+        parts.push(format!("На паузе: {}", paused.join(", ")));
+    }
+    parts.join(" · ")
 }
 
 async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMap<UserId, String> {
@@ -681,11 +754,51 @@ fn format_summary(summary: &EpisodeSummary) -> String {
     out
 }
 
-async fn send_html_chunked(bot: &Bot, target: ChatTarget, html: &str) -> ResponseResult<()> {
+async fn send_html_chunked(
+    bot: &Bot,
+    target: ChatTarget,
+    html: &str,
+) -> ResponseResult<Option<MessageId>> {
+    let mut first_id = None;
     for chunk in chunk_message(html, TELEGRAM_MAX_CHARS) {
-        send_text_html(bot, target, &chunk, None).await?;
+        let sent = send_text_html(bot, target, &chunk, None).await?;
+        if first_id.is_none() {
+            first_id = Some(sent.id);
+        }
     }
-    Ok(())
+    Ok(first_id)
+}
+
+async fn record_window_prompt_message(
+    storage: &Arc<dyn Storage>,
+    campaign_id: &CampaignId,
+    window_id: &WindowId,
+    msg_id: MessageId,
+) {
+    for attempt in 0..3 {
+        let open = match storage.get_open_window(campaign_id).await {
+            Ok(open) => open,
+            Err(err) => {
+                tracing::warn!(error = %err, "record_window_prompt_message: get_open_window failed");
+                return;
+            }
+        };
+        let Some(mut open) = open.filter(|w| w.id == *window_id) else {
+            return;
+        };
+        if open.scoreboard_message_id.is_some() {
+            return;
+        }
+        open.scoreboard_message_id = Some(i64::from(msg_id.0));
+        match storage.upsert_window(&open).await {
+            Ok(_) => return,
+            Err(dnd_storage::StorageError::VersionConflict { .. }) if attempt < 2 => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "record_window_prompt_message: upsert_window failed");
+                return;
+            }
+        }
+    }
 }
 
 /// Shared group buttons use `UserId(0)` so any group member can click them.
@@ -791,7 +904,8 @@ async fn send_started_oneshot(
         Ok(keyboard) => keyboard,
         Err(err) => return report_error(bot, target, err).await,
     };
-    send_text_html(bot, target, &text, Some(keyboard)).await?;
+    let sent = send_text_html(bot, target, &text, Some(keyboard)).await?;
+    record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id).await;
     Ok(())
 }
 
@@ -866,7 +980,21 @@ async fn send_resolution_with_buttons(
     res: &WindowResolution,
     now: u64,
 ) -> ResponseResult<()> {
-    send_html_chunked(bot, target, &format_resolution(res)).await?;
+    let chunks = chunk_message(&format_resolution(res), TELEGRAM_MAX_CHARS);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let sent = send_text_html(bot, target, chunk, None).await?;
+        if idx == 0
+            && let Some(next) = res.next_window.as_ref()
+        {
+            record_window_prompt_message(
+                &ctx.coordinator.storage,
+                &next.campaign_id,
+                &next.id,
+                sent.id,
+            )
+            .await;
+        }
+    }
     if let Some(next) = &res.next_window
         && let Some(vote) = &next.vote
     {
@@ -881,7 +1009,7 @@ async fn send_resolution_with_buttons(
                     campaign_id: next.campaign_id.clone(),
                     user_id: SHARED_BUTTON_USER,
                     action_kind: "vote".to_string(),
-                    payload: json!({ "option_id": option.id }),
+                    payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
                     expires_at_ms: now + CALLBACK_TTL_MS,
                 })
                 .await
@@ -897,7 +1025,10 @@ async fn send_resolution_with_buttons(
             send_text_html(
                 bot,
                 target,
-                &format!("<b>Голосование:</b> {}", escape_html(&vote.prompt)),
+                &format!(
+                    "<b>Голосование:</b> {}\n<i>Можно уточнить детали у мастера реплаем, а проголосовать кнопкой ниже.</i>",
+                    escape_html(&vote.prompt)
+                ),
                 Some(InlineKeyboardMarkup::new(rows)),
             )
             .await?;
@@ -1322,6 +1453,43 @@ pub async fn handle_reply_action(
         return Ok(());
     };
 
+    if let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
+        && open_window
+            .scoreboard_message_id
+            .is_some_and(|boundary| i64::from(reply.id.0) < boundary)
+    {
+        let scene_title = ctx
+            .coordinator
+            .scene_intro(&open_window.scene_id)
+            .map_or(open_window.scene_id.as_str(), |(title, _)| title);
+        let mut notice = format!(
+            "<b>Это сообщение относится к прошлому окну, оно уже закрыто.</b>\nСейчас идет сцена «{}» ({}).",
+            escape_html(scene_title),
+            kind_label(open_window.kind),
+        );
+        if let Ok(Some(summary)) = storage.get_latest_episode_summary(&campaign.id).await {
+            let recent: Vec<&str> = summary
+                .entries
+                .iter()
+                .rev()
+                .take(2)
+                .map(|entry| entry.text.as_str())
+                .collect();
+            if !recent.is_empty() {
+                notice.push_str("\n\n<b>Что изменилось:</b>");
+                for item in recent.into_iter().rev() {
+                    let _ = write!(notice, "\n- {}", escape_html(item));
+                }
+            }
+        }
+        notice.push_str(
+            "\n\nЧтобы подействовать в текущем ходе, ответь реплаем на последнее сообщение мастера.",
+        );
+        let sent = send_text_html(&bot, target, &notice, None).await?;
+        schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+        return Ok(());
+    }
+
     let (window_id, stakes) = match ctx
         .coordinator
         .submit_action(
@@ -1559,7 +1727,7 @@ pub async fn handle_callback(
                 clear_inline_buttons(&bot, chat, msg_id).await;
                 schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
             }
-            let text = match &roll {
+            let mut text = match &roll {
                 Some(r) => {
                     ctx.metrics.record_roll(extract_natural_d20(r));
                     let _ = storage
@@ -1574,8 +1742,22 @@ pub async fn handle_callback(
                     );
                     format!("Бросок: <code>{}</code>", escape_html(&r.to_string()))
                 }
-                None => "Действие зафиксировано, ждем остальных.".to_string(),
+                None => "Действие зафиксировано.".to_string(),
             };
+            if resolution.is_none()
+                && let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
+                && cb
+                    .payload
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|expected| open_window.id.0 == expected)
+            {
+                let names = load_player_names(&ctx, &campaign.id).await;
+                let waiting = format_waiting_summary(&open_window, &names);
+                if !waiting.is_empty() {
+                    let _ = write!(text, "\n{waiting}");
+                }
+            }
             send_html_chunked(&bot, target, &text).await?;
             if let Some(res) = resolution {
                 ctx.metrics.record_window_closed(WindowCloseLabel::Early);
@@ -1632,7 +1814,21 @@ pub async fn handle_callback(
                 }
                 deliver_resolution_with_outbox(&bot, target, &ctx, &res, now).await;
             } else {
-                let sent = send_plain(&bot, target, "Голос учтен.").await?;
+                let mut text = "Голос учтен.".to_string();
+                if let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
+                    && cb
+                        .payload
+                        .get("window_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|expected| open_window.id.0 == expected)
+                {
+                    let names = load_player_names(&ctx, &campaign.id).await;
+                    let waiting = format_waiting_summary(&open_window, &names);
+                    if !waiting.is_empty() {
+                        let _ = write!(text, "\n{waiting}");
+                    }
+                }
+                let sent = send_text_html(&bot, target, &text, None).await?;
                 schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             }
         }
@@ -2030,5 +2226,106 @@ mod tests {
             without_turn_invitation("Дозорный опускает копьё. Что делаешь?"),
             "Дозорный опускает копьё.",
         );
+    }
+
+    #[test]
+    fn format_scoreboard_and_waiting_summary_for_vote_window() {
+        let names = HashMap::from([
+            (UserId(1), "Торин".to_string()),
+            (UserId(2), "Лира".to_string()),
+            (UserId(3), "Бран".to_string()),
+        ]);
+        let window = ActionWindow {
+            id: WindowId("w-vote".into()),
+            campaign_id: CampaignId("c1".into()),
+            scene_id: "crossroads".into(),
+            kind: WindowKind::Vote,
+            status: WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: std::collections::BTreeMap::from([
+                (UserId(1), PlayerSlotState::Pending),
+                (UserId(2), PlayerSlotState::Pending),
+                (UserId(3), PlayerSlotState::Paused { missed_streak: 2 }),
+            ]),
+            vote: Some(dnd_domain::window::VoteWindowState {
+                prompt: "Куда идти?".into(),
+                options: vec![
+                    dnd_domain::window::VoteOption {
+                        id: "bridge".into(),
+                        label: "Мост".into(),
+                    },
+                    dnd_domain::window::VoteOption {
+                        id: "alley".into(),
+                        label: "Переулок".into(),
+                    },
+                ],
+                votes: std::collections::BTreeMap::from([(UserId(1), "bridge".to_string())]),
+                tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
+                extended_once: false,
+            }),
+        };
+
+        let board = format_scoreboard(&window, &names);
+        assert!(board.contains("Торин: проголосовал: Мост"));
+        assert!(board.contains("Лира: ждем голос"));
+        assert!(board.contains("Бран: на паузе (пропущено: 2)"));
+
+        let waiting = format_waiting_summary(&window, &names);
+        assert_eq!(
+            waiting,
+            "Проголосовали: Торин · Ждем: Лира · На паузе: Бран"
+        );
+    }
+
+    #[test]
+    fn format_waiting_summary_for_multiplayer_action_window() {
+        let names = HashMap::from([
+            (UserId(1), "Торин".to_string()),
+            (UserId(2), "Лира".to_string()),
+            (UserId(3), "Бран".to_string()),
+        ]);
+        let window = ActionWindow {
+            id: WindowId("w-act".into()),
+            campaign_id: CampaignId("c1".into()),
+            scene_id: "tavern".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 2_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: std::collections::BTreeMap::from([
+                (
+                    UserId(1),
+                    PlayerSlotState::ActionRecorded {
+                        text: "Осматриваю зал".into(),
+                        source_message_id: 1,
+                        stakes: None,
+                        confirmed: true,
+                        locked_roll: None,
+                        ready: true,
+                    },
+                ),
+                (
+                    UserId(2),
+                    PlayerSlotState::ActionRecorded {
+                        text: "Слушаю у двери".into(),
+                        source_message_id: 2,
+                        stakes: None,
+                        confirmed: false,
+                        locked_roll: None,
+                        ready: false,
+                    },
+                ),
+                (UserId(3), PlayerSlotState::Pending),
+            ]),
+            vote: None,
+        };
+
+        let waiting = format_waiting_summary(&window, &names);
+        assert_eq!(waiting, "Готовы: Торин · Ждем: Лира, Бран");
     }
 }

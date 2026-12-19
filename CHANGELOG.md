@@ -4,6 +4,20 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-19
+
+### Для пользователей
+
+- Ответы AI-мастера стали живее и разнообразнее: бот учитывает три предыдущих ответа, чтобы не повторять одни и те же зачины и штампы, и строже следит за естественным русским языком.
+- В групповой партии после каждого броска, подтверждения или голоса бот показывает, кто уже готов, кого еще ждут и кто на паузе; табло `/status` теперь отображает и текущие голоса.
+- Во время голосования за маршрут можно задать мастеру уточняющий вопрос реплаем: он ответит по знаниям героев, не тратя ход и не засчитывая голос.
+- Если ответить реплаем на старое сообщение из уже закрытого окна, бот не запишет действие задним числом, а подскажет текущую сцену и последние изменения.
+
+### Added & Fixed
+
+- Closed `#18` (natural Russian DM style + anti-repetition): added `GameEvent::DmNarrated` (persisted per resolved action window, truncated safely to 800 chars, passed as a non-instruction reference user message on subsequent turns) and upgraded `dm_system_prompt` style/grammar guidance. Note: campaigns that record `DmNarrated` events require `v0.6.0+` (no downgrade to `v0.5.x`).
+- Closed `#15` (multiplayer Telegram turn windows): `WindowKind::Vote` replies route strictly through `answer_question` without consuming votes or failing with `WrongWindowKind`; `actions_digest` resolves hero names alongside `user_id`; `dm_system_prompt` adds multiplayer fairness/conflict/split rules when 2+ heroes are active; `format_scoreboard` supports vote windows; `format_waiting_summary` shows ready/waiting/paused players with window-ID guard; `record_window_prompt_message` (optimistic-lock retry on first chunk) powers late-reply detection with recent summary facts.
+
 ## [0.5.0] - 2026-12-18
 
 ### Для пользователей
