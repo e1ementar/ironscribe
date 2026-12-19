@@ -92,6 +92,8 @@ pub struct BusinessStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmUsageRecord {
     pub chat_id: i64,
+    #[serde(default)]
+    pub chat_title: Option<String>,
     pub day_utc: String,
     pub model: String,
     pub stage: String,

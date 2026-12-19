@@ -245,6 +245,7 @@ impl PendingDeliveryRow {
 #[derive(sqlx::FromRow)]
 struct LlmUsageRow {
     chat_id: i64,
+    chat_title: Option<String>,
     day_utc: String,
     model: String,
     stage: String,
@@ -261,6 +262,7 @@ impl LlmUsageRow {
     fn into_domain(self) -> LlmUsageRecord {
         LlmUsageRecord {
             chat_id: self.chat_id,
+            chat_title: self.chat_title,
             day_utc: self.day_utc,
             model: self.model,
             stage: self.stage,
@@ -2239,11 +2241,12 @@ impl Storage for SqliteStorage {
             .format("%Y-%m-%d")
             .to_string();
         let rows = sqlx::query_as::<_, LlmUsageRow>(
-            "SELECT chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
-                    cached_tokens, reasoning_tokens, est_cost_micros
-               FROM llm_usage_daily
-              WHERE day_utc >= ?1
-              ORDER BY day_utc DESC, est_cost_micros DESC
+            "SELECT u.chat_id, bc.title AS chat_title, u.day_utc, u.model, u.stage, u.calls, u.errors,
+                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros
+               FROM llm_usage_daily u
+               LEFT JOIN bot_chats bc ON bc.chat_id = u.chat_id
+              WHERE u.day_utc >= ?1
+              ORDER BY u.day_utc DESC, u.est_cost_micros DESC
               LIMIT 200",
         )
         .bind(&cutoff)
@@ -2741,6 +2744,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn bot_chats_registry_and_business_stats() {
         let storage = memory_storage().await;
         storage.ping().await.unwrap();
@@ -2794,6 +2798,24 @@ mod tests {
             Some(42)
         );
 
+        let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+        storage
+            .record_llm_usage(&LlmUsageRecord {
+                chat_id: -1001,
+                chat_title: None,
+                day_utc: today_utc,
+                model: "gemini-flash".into(),
+                stage: "dm_resolve".into(),
+                calls: 2,
+                errors: 0,
+                input_tokens: 1000,
+                output_tokens: 200,
+                cached_tokens: 500,
+                reasoning_tokens: 0,
+                est_cost_micros: 420,
+            })
+            .await
+            .unwrap();
         let stats = storage.get_business_stats(now_ms).await.unwrap();
         assert_eq!(stats.total_chats, 2);
         assert_eq!(stats.active_chats, 1);
@@ -2806,6 +2828,11 @@ mod tests {
         assert_eq!(stats.recent_campaigns.len(), 1);
         assert_eq!(
             stats.recent_campaigns[0].chat_title.as_deref(),
+            Some("Tavern Crew")
+        );
+        assert_eq!(stats.llm_usage_7d.len(), 1);
+        assert_eq!(
+            stats.llm_usage_7d[0].chat_title.as_deref(),
             Some("Tavern Crew")
         );
 

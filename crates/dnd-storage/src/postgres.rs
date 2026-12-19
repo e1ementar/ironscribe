@@ -196,6 +196,7 @@ impl PendingDeliveryRow {
 #[derive(sqlx::FromRow)]
 struct LlmUsageRow {
     chat_id: i64,
+    chat_title: Option<String>,
     day_utc: String,
     model: String,
     stage: String,
@@ -212,6 +213,7 @@ impl LlmUsageRow {
     fn into_domain(self) -> LlmUsageRecord {
         LlmUsageRecord {
             chat_id: self.chat_id,
+            chat_title: self.chat_title,
             day_utc: self.day_utc,
             model: self.model,
             stage: self.stage,
@@ -2157,11 +2159,12 @@ impl Storage for PostgresStorage {
             .format("%Y-%m-%d")
             .to_string();
         let rows = sqlx::query_as::<_, LlmUsageRow>(
-            "SELECT chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
-                    cached_tokens, reasoning_tokens, est_cost_micros
-               FROM llm_usage_daily
-              WHERE day_utc >= $1
-              ORDER BY day_utc DESC, est_cost_micros DESC
+            "SELECT u.chat_id, bc.title AS chat_title, u.day_utc, u.model, u.stage, u.calls, u.errors,
+                    u.input_tokens, u.output_tokens, u.cached_tokens, u.reasoning_tokens, u.est_cost_micros
+               FROM llm_usage_daily u
+               LEFT JOIN bot_chats bc ON bc.chat_id = u.chat_id
+              WHERE u.day_utc >= $1
+              ORDER BY u.day_utc DESC, u.est_cost_micros DESC
               LIMIT 200",
         )
         .bind(&cutoff)

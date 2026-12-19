@@ -946,6 +946,7 @@ impl LlmProvider for InstrumentedLlmProvider {
                     );
                     let _ = usage_tx.try_send(LlmUsageRecord {
                         chat_id,
+                        chat_title: None,
                         day_utc,
                         model: bucket,
                         stage: stage.to_owned(),
@@ -974,6 +975,7 @@ impl LlmProvider for InstrumentedLlmProvider {
                     );
                     let _ = usage_tx.try_send(LlmUsageRecord {
                         chat_id,
+                        chat_title: None,
                         day_utc,
                         model: bucket,
                         stage: stage.to_owned(),

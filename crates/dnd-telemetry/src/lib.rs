@@ -1211,6 +1211,7 @@ fn redact_stats_if_needed(mut stats: BusinessStats, include_pii: bool) -> Busine
         }
     }
     for usage in &mut stats.llm_usage_7d {
+        usage.chat_title = None;
         if usage.chat_id > 0 {
             usage.chat_id = pseudonymize_private_chat_id(usage.chat_id);
         }
@@ -1601,6 +1602,20 @@ mod tests {
                     commands_count: 1,
                 },
             ],
+            llm_usage_7d: vec![dnd_storage::LlmUsageRecord {
+                chat_id: 42_4242,
+                chat_title: Some("alice".into()),
+                day_utc: "2026-12-20".into(),
+                model: "gemini-flash".into(),
+                stage: "dm_resolve".into(),
+                calls: 1,
+                errors: 0,
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
+                est_cost_micros: 120,
+            }],
             ..Default::default()
         };
         let redacted = redact_stats_if_needed(raw, false);
@@ -1615,6 +1630,8 @@ mod tests {
         assert!(redacted.chats[1].title.is_none());
         assert_eq!(redacted.chats[1].chat_id, -10099);
         assert_eq!(redact_chat_id_for_log(-10099), -10099);
+        assert!(redacted.llm_usage_7d[0].chat_title.is_none());
+        assert_ne!(redacted.llm_usage_7d[0].chat_id, 42_4242);
 
         let wrapped = serde_json::to_value(AdminStatsResponse {
             stats: redacted,

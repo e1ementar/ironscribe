@@ -384,6 +384,7 @@
           "root_selector": "recent_campaigns",
           "columns": [
             { "selector": "name", "text": "Campaign", "type": "string" },
+            { "selector": "chat_title", "text": "Chat", "type": "string" },
             { "selector": "chat_id", "text": "Chat ID", "type": "number" },
             { "selector": "turn", "text": "Turn", "type": "number" },
             { "selector": "members_count", "text": "Players", "type": "number" },
@@ -413,6 +414,7 @@
           "root_selector": "llm_usage_7d",
           "columns": [
             { "selector": "day_utc", "text": "Day (UTC)", "type": "string" },
+            { "selector": "chat_title", "text": "Chat", "type": "string" },
             { "selector": "chat_id", "text": "Chat ID", "type": "number" },
             { "selector": "model", "text": "Model", "type": "string" },
             { "selector": "stage", "text": "Stage", "type": "string" },
@@ -421,6 +423,7 @@
             { "selector": "input_tokens", "text": "Input", "type": "number" },
             { "selector": "cached_tokens", "text": "Cached", "type": "number" },
             { "selector": "output_tokens", "text": "Output", "type": "number" },
+            { "selector": "reasoning_tokens", "text": "Reasoning", "type": "number" },
             { "selector": "est_cost_micros", "text": "Cost (uUSD)", "type": "number" }
           ]
         }

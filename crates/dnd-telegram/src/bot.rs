@@ -3434,10 +3434,13 @@ pub async fn handle_callback(
     ctx: Arc<BotContext>,
 ) -> ResponseResult<()> {
     let user = to_domain_user(q.from.id.0);
-    let cb_chat_type = q
-        .message
-        .as_ref()
-        .map_or(ChatTypeLabel::Group, |m| chat_meta(m.chat()).0);
+    let (cb_chat_type, cb_chat_title) =
+        q.message
+            .as_ref()
+            .map_or((ChatTypeLabel::Group, None), |m| {
+                let meta = chat_meta(m.chat());
+                (meta.0, meta.2)
+            });
     ctx.metrics
         .record_update(UpdateKind::CallbackQuery, cb_chat_type);
 
@@ -3829,7 +3832,7 @@ pub async fn handle_callback(
                     log_biz_event(
                         "dice_roll",
                         campaign.telegram_chat_id,
-                        None,
+                        cb_chat_title,
                         Some(&campaign.id.0),
                         &r.to_string(),
                     );
