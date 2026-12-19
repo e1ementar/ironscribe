@@ -4,6 +4,22 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-20
+
+### Для пользователей
+
+- Бот больше не подвисает, пока мастер пишет итог хода или собирает новое приключение. Результат кубика приходит сразу после нажатия кнопки, а во время генерации ответа показывается индикатор набора.
+- В личных сообщениях теперь можно писать действия напрямую без реплая, команда `/join` без аргументов открывает выбор класса (или принимает `/join маг`), а `/start` с параметрами и перенос группы в супергруппу с топиками больше не теряют партию.
+- В групповых партиях карточки ставок, броски и сводки подписаны именами героев, за час до конца срока приходит напоминание с упоминанием ожидаемых игроков, а длинные ответы и `/export` аккуратно разбиваются без ошибок разметки.
+- Убраны залипания ходов и лишние ошибки ИИ: реакция на ход сменилась с `🎲` на `✍`, временные ограничения ИИ пережидаются автоматически без ложного сообщения о балансе, а герои без сознания не тормозят остальных участников.
+
+### Fixed
+
+- Concurrency and storage integrity (`0010_integrity_and_indexes.sql` for SQLite and PostgreSQL): atomic `Storage::commit_turn_resolution` with CAS campaign reload (fixes `/join` vs `Closing` campaign bricking), `UNIQUE` index over `status IN ('open', 'closing')`, `closing_started_at_ms` 5-minute stale lease reclaim, poisoned-resolve exponential backoff with deterministic Rust fallback, dual-pool SQLite (1 `BEGIN IMMEDIATE` writer + 4 readers), tenant check in `upsert_window`, row-by-row corrupt JSON isolation, and transactional `migrate_chat`.
+- Engine, rules, and AI hardening: `finish_reason` handling + strict tool JSON parsing (never grants free auto-success on truncation or unverified `auto_success` leverage), Gemini RPM/TPM `429` retry vs true `BillingExhausted`, DNS SSRF checks + explicit `reqwest` `.no_proxy()` / `NoProxy::from_env()`, Russian-stem leverage matching + auto-firing `leverage_hook_id`, fixed `topo:4-compact` and starter `ashen-dawn` `watch-badge` placement, TPK in any scene + unconscious auto-pause, AFK auto-pause after 2 misses, empty vote pause after 1 extension, SRD bestiary stats, `dnd-map` AoE clamping + Cyrillic 3x5 glyphs, and campaign-scoped character import IDs.
+- Telegram Bot API 10.5 and UX: `Throttle<StyledBot>` rate limiting + live `tg_api` metrics, valid `👀` -> `✍`/`👌` reactions, fast lock + spawned turn resolution with 4s `Typing` indicator, hardened outbox (fresh timestamps, atomic `claim_due_deliveries`, `sent_parts` chunk resume, 7-day tombstones, dead-letter admin alert), HTML-safe UTF-16 chunking with plain-text fallback on `400 can't parse entities`, `migrate_to_chat_id` handling, private DM plain-text actions, `/start <payload>` and `/join [class]`, anonymous admin support, 1-hour deadline reminders, enriched `/export`, and scoped `set_my_commands`.
+- SecOps, observability, and runtime: sync `main()` initializing Sentry/OTel before Tokio, graceful `SIGTERM`/`SIGINT` shutdown with span flushing, `--healthcheck` flag + `Dockerfile` `EXPOSE 9096` and `HEALTHCHECK`, fail-closed `/admin/stats` (default `127.0.0.1:9096`, constant-time SHA-256 Bearer check, `LOG_PII` redaction), `InstrumentedStorage`, batched `llm_usage_daily` writer with real `chat_id` and error counts, `trace_id`/`span_id` in JSON logs, fixed Infinity backend + Loki `| __error__=""` + Prometheus `barchart` Grafana dashboards, hardened `docker-compose.yml` + `compose.prod.yml`, and two-stage SLSA-verified `deploy.yml` with pre-deploy SQLite backup and rollback.
+
 ## [0.11.0] - 2026-12-19
 
 ### Для пользователей
@@ -26,7 +42,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Для пользователей
 
-- Принцип «ружья Чехова»: при генерации приключения бот сразу закладывает 2–4 сюжетные связки (коды, планы, ключевые предметы и стартовое снаряжение героев -> где и как они срабатывают, без тупиков, если партия пошла другой веткой).
+- Принцип «ружья Чехова»: при генерации приключения бот сразу закладывает 2-4 сюжетные связки (коды, планы, ключевые предметы и стартовое снаряжение героев -> где и как они срабатывают, без тупиков, если партия пошла другой веткой).
 - Предметы и зацепки стали полноценными: в карточке `/hero` теперь видны заметки, коды и пометки `[ключ]` / `[использован]`, в `/summary` активные улики и планы выделены в отдельный блок и больше не стираются историей.
 - Инвентарь и найденные коды **всей партии** теперь реально работают в ставках: дают преимущество на бросок, снижают `DC` или открывают автоуспех, а мастер видит «ружья на стене» для текущей сцены и финала.
 

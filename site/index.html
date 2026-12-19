@@ -74,13 +74,13 @@
       "programmingLanguage": "Rust",
       "applicationCategory": "GameApplication",
       "operatingSystem": "Linux, macOS, Docker",
-      "softwareVersion": "0.11.0",
-      "datePublished": "2026-12-19",
-      "dateModified": "2026-12-19",
+      "softwareVersion": "0.11.1",
+      "datePublished": "2026-12-20",
+      "dateModified": "2026-12-20",
       "license": "https://opensource.org/license/mit",
       "downloadUrl": "https://github.com/websanya/ironscribe/releases",
       "installUrl": "https://websanya.github.io/ironscribe/#install",
-      "softwareRequirements": "Docker or Rust 1.88+, Telegram Bot API token, OpenAI-compatible LLM API key",
+      "softwareRequirements": "Docker or Rust 1.94+, Telegram Bot API token, OpenAI-compatible LLM API key",
       "softwareHelp": "https://github.com/websanya/ironscribe/blob/main/README.md",
       "screenshot": [
         "https://websanya.github.io/ironscribe/assets/hero.webp",
@@ -124,8 +124,8 @@
         "https://websanya.ru/",
         "https://websanya.github.io/ironscribe/ru/"
       ],
-      "datePublished": "2026-12-19",
-      "dateModified": "2026-12-19"
+      "datePublished": "2026-12-20",
+      "dateModified": "2026-12-20"
     }
   ]
 }
@@ -160,7 +160,7 @@
     <section class="hero">
       <div class="container hero-grid">
         <div>
-          <span class="eyebrow">v0.11.0 · Rust 2024 · MIT / Apache-2.0</span>
+          <span class="eyebrow">v0.11.1 · Rust 2024 · MIT / Apache-2.0</span>
           <h1>Honest dice and calm turn windows for Telegram D&amp;D</h1>
           <p class="lead">Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.</p>
           <div class="cta-row">
@@ -190,11 +190,11 @@
         </article>
         <article class="card">
           <h3>Stakes before you roll</h3>
-          <p>Reply to a scene and the bot shows understood intent, check, DC, and failure cost before you lock the roll.</p>
+          <p>Reply to a scene (or write directly in DMs) and the bot shows understood intent, modifier breakdown, DC, failure cost, and an optional safe no-roll branch before you click roll.</p>
         </article>
         <article class="card">
           <h3>Windows that never stall</h3>
-          <p>Pick 2h, 12h, or 24h windows. Silence never counts as a vote, and /pause lets anyone step away safely.</p>
+          <p>Pick 2h, 12h, or 24h windows with 1-hour reminders, /pause catch-ups, AFK auto-pause, and group votes where silence never blocks the party.</p>
         </article>
         <article class="card">
           <h3>Pure-Rust PNG battlemaps</h3>
@@ -241,7 +241,7 @@
 
     <section id="scope" class="band">
       <div class="container">
-        <h2>What ships in v0.1 and what stays out</h2>
+        <h2>What ships in v0.11 and what stays out</h2>
         <p class="section-intro">Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred.</p>
         <div class="table-wrap">
           <table>
@@ -255,28 +255,33 @@
             <tbody>
           <tr>
             <th scope="row">Storage backends</th>
-            <td>SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)</td>
-            <td>Tested in CI on every commit</td>
+            <td>SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)</td>
+            <td>Atomic turn commits + CI tests</td>
           </tr>
           <tr>
-            <th scope="row">Rules profiles</th>
-            <td>SRD 2014, SRD 2024, Rules-Lite, concentration, reactions, 6-monster bestiary</td>
+            <th scope="row">Rules &amp; scenarios</th>
+            <td>Rules-Lite, SRD 2014/2024, /hero sheet, procedural oneshot builder, Chekhov hooks</td>
             <td>CC-BY-4.0 SRD only</td>
           </tr>
           <tr>
-            <th scope="row">LLM providers</th>
-            <td>Any OpenAI-compatible API (OpenRouter, Google AI Studio, Ollama)</td>
-            <td>Preserves Gemini thought_signature</td>
+            <th scope="row">Telegram UX</th>
+            <td>Bot API 10.5 styled/disabled buttons (tg-raw), Throttle, Forum Topics, DM play, /cleanup</td>
+            <td>Group Privacy stays ON</td>
+          </tr>
+          <tr>
+            <th scope="row">LLM &amp; observability</th>
+            <td>OpenAI-compatible APIs (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces</td>
+            <td>Fail-closed /admin/stats</td>
           </tr>
           <tr>
             <th scope="row">Security controls</th>
-            <td>XChaCha20-Poly1305 BYOK encryption, SSRF host guard, forbid(unsafe_code)</td>
+            <td>DNS/host SSRF guard, XChaCha20-Poly1305 BYOK encryption, forbid(unsafe_code)</td>
             <td>Cargo Deny, Trivy, Hadolint</td>
           </tr>
           <tr>
-            <th scope="row">Not in v0.1</th>
+            <th scope="row">Not in v0.11</th>
             <td>Telegram Mini App UI, voice-to-text, private GM whispers</td>
-            <td>Deferred to Phase 3</td>
+            <td>Intentionally deferred</td>
           </tr>
             </tbody>
           </table>
@@ -345,7 +350,7 @@ set -a &amp;&amp; source .env &amp;&amp; set +a
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>Ironscribe v0.11.0 by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.</div>
+      <div>Ironscribe v0.11.1 by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.</div>
       <div class="footer-links">
         <a href="https://github.com/websanya/ironscribe">GitHub</a>
         <a href="https://github.com/websanya/ironscribe/blob/main/README.md">README (EN)</a>

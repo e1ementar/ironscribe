@@ -29,6 +29,10 @@ use thiserror::Error;
 pub const MAX_GRID_DIM: u16 = 64;
 /// Maximum number of tokens per map (anti-DoS limit).
 pub const MAX_TOKENS: usize = 64;
+/// Maximum number of `AoE` overlays rendered in one pass (anti-DoS limit).
+pub const MAX_AOES: usize = 16;
+/// Maximum pixel aspect ratio accepted by Telegram `sendPhoto`.
+pub const MAX_ASPECT_RATIO: u32 = 20;
 /// Side length of one grid cell, in feet.
 pub const CELL_FT: u16 = 5;
 
@@ -59,6 +63,15 @@ pub enum MapError {
     /// The token budget is exhausted.
     #[error("map already holds the maximum of {MAX_TOKENS} tokens")]
     TooManyTokens,
+    /// Too many `AoE` templates passed to renderer.
+    #[error("too many AoE overlays ({0} > {MAX_AOES})")]
+    TooManyAoes(usize),
+    /// Tile buffer length does not match `width * height`.
+    #[error("invalid tile buffer length {found}, expected {expected}")]
+    InvalidTileCount { found: usize, expected: usize },
+    /// Resulting image exceeds Telegram's 20:1 aspect ratio limit.
+    #[error("image aspect ratio ({0}x{1}) exceeds {MAX_ASPECT_RATIO}:1 limit")]
+    InvalidAspectRatio(u32, u32),
     /// `hp_pct` was above 100.
     #[error("token hp_pct must be within 0..=100, got {0}")]
     InvalidHp(u8),
@@ -295,16 +308,31 @@ impl AoeTemplate {
     /// within half the band width of the segment; a `Cube` is a square block.
     #[must_use]
     pub fn affected_cells(&self, width: u16, height: u16) -> Vec<Coord> {
+        let w = width.min(MAX_GRID_DIM);
+        let h = height.min(MAX_GRID_DIM);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut cells: Vec<Coord> = Vec::new();
         match *self {
             Self::Sphere { origin, radius_ft } => {
-                let r = i32::from(radius_ft / CELL_FT);
-                for dy in -r..=r {
-                    for dx in -r..=r {
-                        if dx * dx + dy * dy > r * r {
-                            continue;
+                let r = i64::from(radius_ft / CELL_FT);
+                let rr = r.saturating_mul(r);
+                let ox = i64::from(origin.x);
+                let oy = i64::from(origin.y);
+                let min_x = (ox - r).clamp(0, i64::from(w));
+                let max_x = (ox + r + 1).clamp(0, i64::from(w));
+                let min_y = (oy - r).clamp(0, i64::from(h));
+                let max_y = (oy + r + 1).clamp(0, i64::from(h));
+                for y in min_y..max_y {
+                    let dy = y - oy;
+                    for x in min_x..max_x {
+                        let dx = x - ox;
+                        if dx * dx + dy * dy <= rr
+                            && let (Ok(cx), Ok(cy)) = (u16::try_from(x), u16::try_from(y))
+                        {
+                            cells.push(Coord::new(cx, cy));
                         }
-                        push_cell(&mut cells, origin, dx, dy, width, height);
                     }
                 }
             }
@@ -313,31 +341,39 @@ impl AoeTemplate {
                 direction,
                 length_ft,
             } => {
-                let len = i32::from(length_ft / CELL_FT);
+                let len = i64::from(length_ft / CELL_FT);
                 let (sx, sy) = direction.vector();
+                let sx = i64::from(sx);
+                let sy = i64::from(sy);
                 let diagonal = sx != 0 && sy != 0;
-                if diagonal && origin.in_bounds(width, height) {
-                    cells.push(origin);
-                }
-                for dy in -len..=len {
-                    for dx in -len..=len {
+                let ox = i64::from(origin.x);
+                let oy = i64::from(origin.y);
+                let min_x = (ox - len).clamp(0, i64::from(w));
+                let max_x = (ox + len + 1).clamp(0, i64::from(w));
+                let min_y = (oy - len).clamp(0, i64::from(h));
+                let max_y = (oy + len + 1).clamp(0, i64::from(h));
+                for y in min_y..max_y {
+                    let dy = y - oy;
+                    for x in min_x..max_x {
+                        let dx = x - ox;
                         let inside = if diagonal {
-                            dx * sx > 0 && dy * sy > 0 && dx.abs().max(dy.abs()) <= len
+                            (dx == 0 && dy == 0)
+                                || (dx * sx > 0 && dy * sy > 0 && dx.abs().max(dy.abs()) <= len)
                         } else {
                             let forward = if sx == 0 { dy * sy } else { dx * sx };
                             let lateral = if sx == 0 { dx.abs() } else { dy.abs() };
                             forward >= 0 && forward <= len && lateral <= forward
                         };
-                        if inside {
-                            push_cell(&mut cells, origin, dx, dy, width, height);
+                        if inside && let (Ok(cx), Ok(cy)) = (u16::try_from(x), u16::try_from(y)) {
+                            cells.push(Coord::new(cx, cy));
                         }
                     }
                 }
             }
             Self::Line { from, to, width_ft } => {
-                let half = i64::from((width_ft / CELL_FT).max(1));
-                for y in 0..height {
-                    for x in 0..width {
+                let half = i128::from((width_ft / CELL_FT).max(1));
+                for y in 0..h {
+                    for x in 0..w {
                         let cell = Coord::new(x, y);
                         if cell_within_line_width(cell, from, to, half) {
                             cells.push(cell);
@@ -346,16 +382,15 @@ impl AoeTemplate {
                 }
             }
             Self::Cube { origin, size_ft } => {
-                let side = usize::from((size_ft / CELL_FT).max(1));
-                for dy in 0..side {
-                    for dx in 0..side {
-                        let ox = i32::from(origin.x) + i32::try_from(dx).unwrap_or(i32::MAX);
-                        let oy = i32::from(origin.y) + i32::try_from(dy).unwrap_or(i32::MAX);
-                        let cx = u16::try_from(ox).unwrap_or(u16::MAX);
-                        let cy = u16::try_from(oy).unwrap_or(u16::MAX);
-                        let cell = Coord::new(cx, cy);
-                        if cell.in_bounds(width, height) {
-                            cells.push(cell);
+                let side = u32::from((size_ft / CELL_FT).max(1));
+                let x_start = u32::from(origin.x);
+                let y_start = u32::from(origin.y);
+                let x_end = x_start.saturating_add(side).min(u32::from(w));
+                let y_end = y_start.saturating_add(side).min(u32::from(h));
+                for y in y_start..y_end {
+                    for x in x_start..x_end {
+                        if let (Ok(cx), Ok(cy)) = (u16::try_from(x), u16::try_from(y)) {
+                            cells.push(Coord::new(cx, cy));
                         }
                     }
                 }
@@ -365,24 +400,12 @@ impl AoeTemplate {
     }
 }
 
-/// Pushes `origin + (dx, dy)` when it lies inside the grid.
-fn push_cell(cells: &mut Vec<Coord>, origin: Coord, dx: i32, dy: i32, width: u16, height: u16) {
-    let cx = u16::try_from(i32::from(origin.x) + dx).unwrap_or(u16::MAX);
-    let cy = u16::try_from(i32::from(origin.y) + dy).unwrap_or(u16::MAX);
-    let cell = Coord::new(cx, cy);
-    if cell.in_bounds(width, height) {
-        cells.push(cell);
-    }
-}
-
 /// True when `cell`'s center is within `half_cells / 2` cells of segment
-/// `a`-`b`. Pure integer arithmetic: the comparison `dist <= half/2` is
-/// rewritten as `4 * dist^2 <= half^2`, with the segment projection scaled
-/// by `denom = |ab|^2` to stay exact.
-fn cell_within_line_width(cell: Coord, a: Coord, b: Coord, half_cells: i64) -> bool {
-    let p = (i64::from(cell.x), i64::from(cell.y));
-    let a = (i64::from(a.x), i64::from(a.y));
-    let b = (i64::from(b.x), i64::from(b.y));
+/// `a`-`b`. Pure `i128` arithmetic avoids overflow for arbitrary `u16` inputs.
+fn cell_within_line_width(cell: Coord, a: Coord, b: Coord, half_cells: i128) -> bool {
+    let p = (i128::from(cell.x), i128::from(cell.y));
+    let a = (i128::from(a.x), i128::from(a.y));
+    let b = (i128::from(b.x), i128::from(b.y));
     let abx = b.0 - a.0;
     let aby = b.1 - a.1;
     let denom = abx * abx + aby * aby;
@@ -468,6 +491,42 @@ impl GridMap {
             tiles,
             tokens: Vec::new(),
         })
+    }
+
+    /// Validates all structural invariants (useful after deserializing untrusted JSON).
+    pub fn validate(&self) -> Result<(), MapError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(MapError::EmptyGrid);
+        }
+        if self.width > MAX_GRID_DIM || self.height > MAX_GRID_DIM {
+            return Err(MapError::GridTooLarge(self.width.max(self.height)));
+        }
+        let expected = usize::from(self.width) * usize::from(self.height);
+        if self.tiles.len() != expected {
+            return Err(MapError::InvalidTileCount {
+                found: self.tiles.len(),
+                expected,
+            });
+        }
+        if self.tokens.len() > MAX_TOKENS {
+            return Err(MapError::TooManyTokens);
+        }
+        for tok in &self.tokens {
+            if !tok.pos.in_bounds(self.width, self.height) {
+                return Err(MapError::OutOfBounds(
+                    tok.pos.x,
+                    tok.pos.y,
+                    self.width,
+                    self.height,
+                ));
+            }
+            if let Some(hp) = tok.hp_pct
+                && hp > 100
+            {
+                return Err(MapError::InvalidHp(hp));
+            }
+        }
+        Ok(())
     }
 
     fn idx(&self, c: Coord) -> usize {
@@ -733,8 +792,17 @@ pub fn render_png(map: &GridMap) -> Result<Vec<u8>, MapError> {
 /// [`MapError::Png`] when the pixmap cannot be allocated or encoded by
 /// [`tiny_skia`].
 pub fn render_png_with_aoes(map: &GridMap, aoes: &[AoeTemplate]) -> Result<Vec<u8>, MapError> {
+    map.validate()?;
+    if aoes.len() > MAX_AOES {
+        return Err(MapError::TooManyAoes(aoes.len()));
+    }
     let img_w = BORDER_PX + u32::from(map.width) * CELL_PX;
     let img_h = BORDER_PX + u32::from(map.height) * CELL_PX;
+    if img_w > img_h.saturating_mul(MAX_ASPECT_RATIO)
+        || img_h > img_w.saturating_mul(MAX_ASPECT_RATIO)
+    {
+        return Err(MapError::InvalidAspectRatio(img_w, img_h));
+    }
     let mut pixmap = tiny_skia::Pixmap::new(img_w, img_h)
         .ok_or_else(|| MapError::Png("could not allocate the pixmap".to_owned()))?;
     let stride = usize::try_from(img_w).unwrap_or(0) * 4;
@@ -784,9 +852,15 @@ pub fn render_png_with_aoes(map: &GridMap, aoes: &[AoeTemplate]) -> Result<Vec<u
         }
     }
 
-    // Tokens.
+    // Tokens (with slight positional jitter when multiple tokens share a cell).
+    let mut cell_counts: std::collections::BTreeMap<Coord, usize> =
+        std::collections::BTreeMap::new();
     for token in map.tokens() {
-        draw_token(&mut canvas, token);
+        let stack_idx = *cell_counts
+            .entry(token.pos)
+            .and_modify(|n| *n += 1)
+            .or_insert(0);
+        draw_token(&mut canvas, token, stack_idx);
     }
 
     // Coordinate labels: columns on top, rows on the left.
@@ -874,40 +948,61 @@ fn column_letters(x: u16) -> String {
     out
 }
 
-/// 3x5 bitmap font, one bitmask per row (bit 2 = leftmost column).
+/// 3x5 bitmap font (Latin, Cyrillic uppercase/lowercase, digits), one bitmask per row (bit 2 = leftmost column).
 fn glyph(c: char) -> [u8; 5] {
-    match c.to_ascii_uppercase() {
-        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
-        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
-        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+    let upper = match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        'а'..='я' => char::from_u32(u32::from(c) - 32).unwrap_or(c),
+        'ё' | 'Ё' => 'Е',
+        other => other,
+    };
+    match upper {
+        'A' | 'А' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' | 'В' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' | 'С' => [0b011, 0b100, 0b100, 0b100, 0b011],
         'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
-        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'E' | 'Е' => [0b111, 0b100, 0b110, 0b100, 0b111],
         'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
         'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
-        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'H' | 'Н' => [0b101, 0b101, 0b111, 0b101, 0b101],
         'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
         'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
-        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'K' | 'К' => [0b101, 0b101, 0b110, 0b101, 0b101],
         'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
-        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'M' | 'М' => [0b101, 0b111, 0b111, 0b101, 0b101],
         'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
-        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
-        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'O' | 'О' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' | 'Р' => [0b110, 0b101, 0b110, 0b100, 0b100],
         'Q' => [0b010, 0b101, 0b101, 0b110, 0b011],
         'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
         'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
-        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'T' | 'Т' => [0b111, 0b010, 0b010, 0b010, 0b010],
         'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
         'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
-        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
-        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
-        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'W' | 'И' | 'Й' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' | 'Х' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' | 'У' => [0b101, 0b101, 0b010, 0b010, 0b010],
         'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        'Б' => [0b111, 0b100, 0b110, 0b101, 0b110],
+        'Г' => [0b111, 0b100, 0b100, 0b100, 0b100],
+        'Д' => [0b011, 0b101, 0b101, 0b111, 0b101],
+        'Ж' => [0b101, 0b111, 0b010, 0b111, 0b101],
+        'З' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        'Л' => [0b011, 0b101, 0b101, 0b101, 0b101],
+        'П' => [0b111, 0b101, 0b101, 0b101, 0b101],
+        'Ф' => [0b010, 0b111, 0b111, 0b010, 0b010],
+        'Ц' => [0b101, 0b101, 0b101, 0b111, 0b001],
+        'Ч' | '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        'Ш' | 'Щ' => [0b101, 0b101, 0b101, 0b111, 0b111],
+        'Ъ' | 'Ь' => [0b100, 0b100, 0b110, 0b101, 0b110],
+        'Ы' => [0b101, 0b101, 0b111, 0b101, 0b111],
+        'Э' => [0b110, 0b001, 0b011, 0b001, 0b110],
+        'Ю' => [0b101, 0b111, 0b111, 0b111, 0b101],
+        'Я' => [0b011, 0b101, 0b011, 0b101, 0b101],
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
         '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
         '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
         '3' => [0b111, 0b001, 0b011, 0b001, 0b111],
-        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
         '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
         '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
         '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
@@ -1028,11 +1123,19 @@ impl Canvas<'_> {
     }
 }
 
-fn draw_token(canvas: &mut Canvas<'_>, token: &MapToken) {
+fn draw_token(canvas: &mut Canvas<'_>, token: &MapToken, stack_idx: usize) {
     let cell_x = BORDER_PX + u32::from(token.pos.x) * CELL_PX;
     let cell_y = BORDER_PX + u32::from(token.pos.y) * CELL_PX;
-    let cx = cell_x + CELL_PX / 2;
-    let cy = cell_y + CELL_PX / 2 - 2;
+    let (ox, oy): (i32, i32) = match stack_idx % 4 {
+        0 => (0, 0),
+        1 => (5, -4),
+        2 => (-5, 4),
+        _ => (5, 4),
+    };
+    let cx = (i32::try_from(cell_x + CELL_PX / 2).unwrap_or(0) + ox).max(0);
+    let cy = (i32::try_from(cell_y + CELL_PX / 2 - 2).unwrap_or(0) + oy).max(0);
+    let cx = u32::try_from(cx).unwrap_or(cell_x);
+    let cy = u32::try_from(cy).unwrap_or(cell_y);
     let r = 13u32;
 
     canvas.circle(cx, cy, r + 1, TOKEN_RING);
@@ -1049,6 +1152,7 @@ fn draw_token(canvas: &mut Canvas<'_>, token: &MapToken) {
     );
 
     if let Some(hp) = token.hp_pct {
+        let hp = hp.min(100);
         let bar_w = 24u32;
         let bar_h = 4u32;
         let bx = cx.saturating_sub(bar_w / 2);
@@ -1475,5 +1579,29 @@ mod tests {
         ];
         let png2 = render_png_with_aoes(&map, &aoes).expect("render with aoes");
         assert_eq!(&png2[..8], &png[..8]);
+    }
+
+    #[test]
+    fn huge_aoes_are_clamped_and_cyrillic_glyphs_render() {
+        let huge = AoeTemplate::Sphere {
+            origin: Coord::new(1, 1),
+            radius_ft: u16::MAX,
+        };
+        assert_eq!(huge.affected_cells(4, 3).len(), 12);
+        let huge_line = AoeTemplate::Line {
+            from: Coord::new(0, 0),
+            to: Coord::new(u16::MAX, u16::MAX),
+            width_ft: u16::MAX,
+        };
+        assert_eq!(huge_line.affected_cells(4, 3).len(), 12);
+        assert_ne!(glyph('Ж'), [0; 5]);
+        assert_ne!(glyph('б'), [0; 5]);
+        assert_eq!(glyph('ё'), glyph('Е'));
+
+        let skinny = GridMap::new("skinny", 64, 1).expect("new allows 64x1");
+        assert!(matches!(
+            render_png(&skinny),
+            Err(MapError::InvalidAspectRatio(..))
+        ));
     }
 }

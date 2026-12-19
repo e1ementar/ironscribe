@@ -10,15 +10,31 @@ use dnd_domain::model::{
     Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet, TurnNumber,
     UserId,
 };
-use dnd_domain::window::{ActionWindow, WindowStatus};
+use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowStatus};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
 
 use crate::{
-    LoreHit, PendingDelivery, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64,
-    window_kind_str, window_status_str, window_write_error,
+    LlmUsageRecord, LoreHit, PendingDelivery, Result, Storage, StorageError, TurnCommit,
+    TurnCommitResult, UiCallback, parse_window_status, strip_nul_json, to_i32, to_i64, to_u64,
+    validate_create_oneshot, validate_turn_commit, window_kind_str, window_status_str,
+    window_write_error,
 };
+
+fn safe_json<T: serde::Serialize>(val: &T) -> Result<Json<serde_json::Value>> {
+    let mut v = serde_json::to_value(val)?;
+    strip_nul_json(&mut v);
+    Ok(Json(v))
+}
+
+fn sync_window_columns(mut w: ActionWindow, col_version: i64, col_status: &str) -> ActionWindow {
+    w.version = col_version;
+    if let Some(st) = parse_window_status(col_status) {
+        w.status = st;
+    }
+    w
+}
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
 
@@ -157,6 +173,7 @@ struct PendingDeliveryRow {
     payload_json: Json<serde_json::Value>,
     attempts: i32,
     next_attempt_at_ms: i64,
+    sent_parts: i32,
 }
 
 impl PendingDeliveryRow {
@@ -170,7 +187,42 @@ impl PendingDeliveryRow {
             attempts: u32::try_from(self.attempts)
                 .map_err(|_| StorageError::OutOfRange(i128::from(self.attempts)))?,
             next_attempt_at_ms: to_u64(self.next_attempt_at_ms)?,
+            sent_parts: u32::try_from(self.sent_parts)
+                .map_err(|_| StorageError::OutOfRange(i128::from(self.sent_parts)))?,
         })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct LlmUsageRow {
+    chat_id: i64,
+    day_utc: String,
+    model: String,
+    stage: String,
+    calls: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_tokens: i64,
+    reasoning_tokens: i64,
+    est_cost_micros: i64,
+}
+
+impl LlmUsageRow {
+    fn into_domain(self) -> LlmUsageRecord {
+        LlmUsageRecord {
+            chat_id: self.chat_id,
+            day_utc: self.day_utc,
+            model: self.model,
+            stage: self.stage,
+            calls: self.calls,
+            errors: self.errors,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            est_cost_micros: self.est_cost_micros,
+        }
     }
 }
 
@@ -208,22 +260,18 @@ impl Storage for PostgresStorage {
             let new_version = campaign.version + 1;
             let result = sqlx::query(
                 "UPDATE campaigns
-                    SET telegram_chat_id = $2,
-                        telegram_thread_id = COALESCE($3, telegram_thread_id),
-                        name = $4,
-                        settings_json = $5,
-                        owner_id = $6,
-                        members_json = $7,
-                        turn = $8,
-                        version = $9,
-                        initiative_json = $10,
-                        active_character = $11,
+                    SET name = $2,
+                        settings_json = $3,
+                        owner_id = $4,
+                        members_json = $5,
+                        turn = $6,
+                        version = $7,
+                        initiative_json = $8,
+                        active_character = $9,
                         updated_at = now()
-                  WHERE id = $1 AND version = $12",
+                  WHERE id = $1 AND version = $10",
             )
             .bind(&id)
-            .bind(campaign.telegram_chat_id)
-            .bind(campaign.telegram_thread_id)
             .bind(&campaign.name)
             .bind(settings)
             .bind(campaign.owner.0)
@@ -291,6 +339,11 @@ impl Storage for PostgresStorage {
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
     ) -> Result<()> {
+        validate_create_oneshot(campaign, hero, window, previous, replaced)?;
+        let mut window_open = window.clone();
+        window_open.status = WindowStatus::Open;
+        window_open.closing_started_at_ms = None;
+
         let mut tx = self.pool.begin().await?;
         // Serialize starts for this chat, even before its first campaign exists.
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -313,14 +366,15 @@ impl Storage for PostgresStorage {
         if let Some(old) = replaced {
             let mut closed = old.clone();
             closed.status = WindowStatus::Closed;
+            closed.closing_started_at_ms = None;
             closed.version += 1;
             let result = sqlx::query(
                 "UPDATE action_windows SET status = 'closed', window_json = $1,
                      version = $2, updated_at = clock_timestamp()
                  WHERE id = $3 AND campaign_id = $4
-                   AND status = 'open' AND version = $5",
+                   AND status IN ('open', 'closing') AND version = $5",
             )
-            .bind(Json(serde_json::to_value(&closed)?))
+            .bind(safe_json(&closed)?)
             .bind(closed.version)
             .bind(&old.id.0)
             .bind(&old.campaign_id.0)
@@ -352,36 +406,37 @@ impl Storage for PostgresStorage {
         .bind(&campaign.id.0)
         .bind(campaign.telegram_chat_id)
         .bind(campaign.telegram_thread_id)
-        .bind(&campaign.name)
-        .bind(Json(serde_json::to_value(&campaign.settings)?))
+        .bind(campaign.name.replace('\0', ""))
+        .bind(safe_json(&campaign.settings)?)
         .bind(campaign.owner.0)
-        .bind(Json(serde_json::to_value(&campaign.members)?))
+        .bind(safe_json(&campaign.members)?)
         .bind(to_i32(campaign.turn.0)?)
         .bind(campaign.version)
-        .bind(Json(serde_json::to_value(&campaign.initiative_order)?))
+        .bind(safe_json(&campaign.initiative_order)?)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
-             VALUES ($1, $2, $3, $4, clock_timestamp())",
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, clock_timestamp(), clock_timestamp())",
         )
         .bind(&hero.id.0)
         .bind(&hero.campaign_id.0)
         .bind(hero.owner.0)
-        .bind(Json(serde_json::to_value(hero)?))
+        .bind(safe_json(hero)?)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json)
-             VALUES ($1, $2, $3, $4, 'open', $5, $6, $7)",
+            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json)
+             VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8)",
         )
-        .bind(&window.id.0)
-        .bind(&window.campaign_id.0)
-        .bind(&window.scene_id)
-        .bind(window_kind_str(window.kind))
-        .bind(to_i64(window.deadline_ms)?)
-        .bind(window.version)
-        .bind(Json(serde_json::to_value(window)?))
+        .bind(&window_open.id.0)
+        .bind(&window_open.campaign_id.0)
+        .bind(&window_open.scene_id)
+        .bind(window_kind_str(window_open.kind))
+        .bind(to_i64(window_open.opens_at_ms)?)
+        .bind(to_i64(window_open.deadline_ms)?)
+        .bind(window_open.version)
+        .bind(safe_json(&window_open)?)
         .execute(&mut *tx)
         .await?;
         let event = GameEvent::TurnStarted {
@@ -391,13 +446,13 @@ impl Storage for PostgresStorage {
         };
         sqlx::query("INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES ($1, $2, $3)")
             .bind(&campaign.id.0)
-            .bind(to_i64(window.opens_at_ms)?)
-            .bind(Json(serde_json::to_value(&event)?))
+            .bind(to_i64(window_open.opens_at_ms)?)
+            .bind(safe_json(&event)?)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
             "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
-             VALUES ($1, $2, $3, $4, NOW()::text)
+             VALUES ($1, $2, $3, $4, clock_timestamp())
              ON CONFLICT(campaign_id) DO UPDATE SET
                 scenario_id = EXCLUDED.scenario_id,
                 version = EXCLUDED.version,
@@ -406,7 +461,7 @@ impl Storage for PostgresStorage {
         .bind(&campaign.id.0)
         .bind(&scenario.id)
         .bind(i64::from(scenario.version))
-        .bind(serde_json::to_string(scenario)?)
+        .bind(safe_json(scenario)?)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -443,7 +498,11 @@ impl Storage for PostgresStorage {
 
     async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()> {
         let result = sqlx::query(
-            "UPDATE campaigns SET telegram_chat_id = $2, updated_at = now() WHERE id = $1",
+            "UPDATE campaigns
+                SET telegram_chat_id = $2,
+                    version = version + 1,
+                    updated_at = now()
+              WHERE id = $1",
         )
         .bind(id.0.clone())
         .bind(new_chat_id)
@@ -455,10 +514,332 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn migrate_chat(&self, old_chat_id: i64, new_chat_id: i64) -> Result<u64> {
+        if old_chat_id == new_chat_id {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        // Lock both chat IDs in sorted order so concurrent migrate_to / migrate_from
+        // updates never double-count bot_chats or llm_usage_daily under READ COMMITTED.
+        let (first_lock, second_lock) = if old_chat_id < new_chat_id {
+            (old_chat_id, new_chat_id)
+        } else {
+            (new_chat_id, old_chat_id)
+        };
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(first_lock)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(second_lock)
+            .execute(&mut *tx)
+            .await?;
+
+        let camps = sqlx::query(
+            "UPDATE campaigns
+                SET telegram_chat_id = $2,
+                    version = version + 1,
+                    updated_at = now()
+              WHERE telegram_chat_id = $1",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO bot_chats
+                (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
+                 turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
+                 last_announced_version, changelog_thread_id)
+             SELECT $2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
+                    turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
+                    last_announced_version, changelog_thread_id
+               FROM bot_chats
+              WHERE chat_id = $1
+             ON CONFLICT (chat_id) DO UPDATE SET
+                chat_type = 'supergroup',
+                title = COALESCE(bot_chats.title, EXCLUDED.title),
+                status = 'active',
+                left_at_ms = NULL,
+                turns_count = bot_chats.turns_count + EXCLUDED.turns_count,
+                rolls_count = bot_chats.rolls_count + EXCLUDED.rolls_count,
+                commands_count = bot_chats.commands_count + EXCLUDED.commands_count,
+                auto_cleanup_secs = EXCLUDED.auto_cleanup_secs,
+                changelog_enabled = EXCLUDED.changelog_enabled,
+                last_announced_version = COALESCE(bot_chats.last_announced_version, EXCLUDED.last_announced_version),
+                changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id)",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bot_chats WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE pending_deliveries SET chat_id = $2 WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .bind(new_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO llm_usage_daily
+                (chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                 cached_tokens, reasoning_tokens, est_cost_micros)
+             SELECT $2, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                    cached_tokens, reasoning_tokens, est_cost_micros
+               FROM llm_usage_daily
+              WHERE chat_id = $1
+             ON CONFLICT (chat_id, day_utc, model, stage) DO UPDATE SET
+                calls = llm_usage_daily.calls + EXCLUDED.calls,
+                errors = llm_usage_daily.errors + EXCLUDED.errors,
+                input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                cached_tokens = llm_usage_daily.cached_tokens + EXCLUDED.cached_tokens,
+                reasoning_tokens = llm_usage_daily.reasoning_tokens + EXCLUDED.reasoning_tokens,
+                est_cost_micros = llm_usage_daily.est_cost_micros + EXCLUDED.est_cost_micros",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM llm_usage_daily WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(camps.rows_affected())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn commit_turn_resolution(&self, commit: &TurnCommit) -> Result<TurnCommitResult> {
+        validate_turn_commit(commit)?;
+        let mut tx = self.pool.begin().await?;
+        let camp_row = sqlx::query_as::<_, CampaignRow>(
+            "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
+                    turn, version, initiative_json, active_character
+               FROM campaigns
+              WHERE id = $1
+              FOR UPDATE",
+        )
+        .bind(&commit.campaign_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::CampaignNotFound(commit.campaign_id.0.clone()))?;
+        let mut campaign = camp_row.into_model()?;
+        if campaign.version != commit.expected_campaign_version {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: campaign.version,
+                attempted: commit.expected_campaign_version,
+            });
+        }
+
+        let mut closed_window = commit.closed_window.clone();
+        let expected_win_ver = closed_window.version;
+        closed_window.status = WindowStatus::Closed;
+        closed_window.closing_started_at_ms = None;
+        closed_window.version = expected_win_ver + 1;
+        let win_res = sqlx::query(
+            "UPDATE action_windows
+                SET scene_id = $3, kind = $4, status = 'closed', deadline_ms = $5,
+                    window_json = $6, updated_at = clock_timestamp(), version = $7
+              WHERE id = $1 AND campaign_id = $2 AND version = $8",
+        )
+        .bind(&closed_window.id.0)
+        .bind(&commit.campaign_id.0)
+        .bind(&closed_window.scene_id)
+        .bind(window_kind_str(closed_window.kind))
+        .bind(to_i64(closed_window.deadline_ms)?)
+        .bind(safe_json(&closed_window)?)
+        .bind(closed_window.version)
+        .bind(expected_win_ver)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| window_write_error(e, &commit.campaign_id))?;
+        if win_res.rows_affected() == 0 {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: expected_win_ver,
+                attempted: expected_win_ver,
+            });
+        }
+
+        for sheet in &commit.updated_characters {
+            let res = sqlx::query(
+                "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, clock_timestamp(), clock_timestamp())
+                 ON CONFLICT (id) DO UPDATE SET
+                    owner_id = EXCLUDED.owner_id,
+                    sheet_json = EXCLUDED.sheet_json,
+                    updated_at = clock_timestamp()
+                 WHERE characters.campaign_id = EXCLUDED.campaign_id",
+            )
+            .bind(&sheet.id.0)
+            .bind(&sheet.campaign_id.0)
+            .bind(sheet.owner.0)
+            .bind(safe_json(sheet)?)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: sheet.id.0.clone(),
+                });
+            }
+        }
+
+        for (event, at_ms) in &commit.events {
+            sqlx::query(
+                "INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES ($1, $2, $3)",
+            )
+            .bind(&event.campaign_id().0)
+            .bind(to_i64(*at_ms)?)
+            .bind(safe_json(event)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(snapshot) = &commit.snapshot {
+            sqlx::query(
+                "INSERT INTO turn_snapshots (campaign_id, turn, taken_at_ms, snapshot_json)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (campaign_id, turn) DO UPDATE SET
+                    taken_at_ms = EXCLUDED.taken_at_ms,
+                    snapshot_json = EXCLUDED.snapshot_json",
+            )
+            .bind(&snapshot.campaign_id.0)
+            .bind(to_i32(snapshot.turn.0)?)
+            .bind(to_i64(snapshot.taken_at_ms)?)
+            .bind(safe_json(snapshot)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(summary) = &commit.episode_summary {
+            sqlx::query(
+                "INSERT INTO episode_summaries (id, campaign_id, episode_number, summary_json, approved)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (campaign_id, episode_number) DO UPDATE SET
+                    id = EXCLUDED.id,
+                    summary_json = EXCLUDED.summary_json,
+                    approved = EXCLUDED.approved,
+                    updated_at = clock_timestamp()",
+            )
+            .bind(&summary.id)
+            .bind(&summary.campaign_id.0)
+            .bind(to_i32(summary.episode_number)?)
+            .bind(safe_json(summary)?)
+            .bind(summary.approved)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(scenario) = &commit.updated_scenario {
+            sqlx::query(
+                "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+                 VALUES ($1, $2, $3, $4, clock_timestamp())
+                 ON CONFLICT(campaign_id) DO UPDATE SET
+                    scenario_id = EXCLUDED.scenario_id,
+                    version = EXCLUDED.version,
+                    scenario_json = EXCLUDED.scenario_json",
+            )
+            .bind(&commit.campaign_id.0)
+            .bind(&scenario.id)
+            .bind(i64::from(scenario.version))
+            .bind(safe_json(scenario)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if commit.advance_turn {
+            campaign.next_turn();
+        }
+        let expected_camp_ver = campaign.version;
+        campaign.version = expected_camp_ver + 1;
+        let camp_res = sqlx::query(
+            "UPDATE campaigns
+                SET turn = $2,
+                    version = $3,
+                    updated_at = clock_timestamp()
+              WHERE id = $1 AND version = $4",
+        )
+        .bind(&campaign.id.0)
+        .bind(to_i32(campaign.turn.0)?)
+        .bind(campaign.version)
+        .bind(expected_camp_ver)
+        .execute(&mut *tx)
+        .await?;
+        if camp_res.rows_affected() == 0 {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: expected_camp_ver,
+                attempted: expected_camp_ver,
+            });
+        }
+
+        let next_window = if let Some(next) = &commit.next_window {
+            let mut next_open = next.clone();
+            next_open.status = WindowStatus::Open;
+            next_open.closing_started_at_ms = None;
+            sqlx::query(
+                "INSERT INTO action_windows
+                    (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json)
+                 VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8)",
+            )
+            .bind(&next_open.id.0)
+            .bind(&next_open.campaign_id.0)
+            .bind(&next_open.scene_id)
+            .bind(window_kind_str(next_open.kind))
+            .bind(to_i64(next_open.opens_at_ms)?)
+            .bind(to_i64(next_open.deadline_ms)?)
+            .bind(next_open.version)
+            .bind(safe_json(&next_open)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| window_write_error(e, &commit.campaign_id))?;
+            Some(next_open)
+        } else {
+            None
+        };
+
+        if let Some(delivery) = &commit.outbox_delivery {
+            let target_chat_id = campaign.telegram_chat_id;
+            let target_thread_id = campaign.telegram_thread_id.or(delivery.thread_id);
+            sqlx::query(
+                "INSERT INTO pending_deliveries
+                    (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, status, sent_parts)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&delivery.id)
+            .bind(&delivery.campaign_id.0)
+            .bind(target_chat_id)
+            .bind(target_thread_id)
+            .bind(safe_json(&delivery.payload_json)?)
+            .bind(to_i32(delivery.attempts)?)
+            .bind(to_i64(delivery.next_attempt_at_ms)?)
+            .bind(to_i32(delivery.sent_parts)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(TurnCommitResult {
+            campaign,
+            closed_window,
+            next_window,
+        })
+    }
+
     async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()> {
         let result = sqlx::query(
-            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json)
-             VALUES ($1, $2, $3, $4)
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, now(), now())
              ON CONFLICT (id) DO UPDATE SET
                 owner_id = EXCLUDED.owner_id,
                 sheet_json = EXCLUDED.sheet_json,
@@ -481,7 +862,7 @@ impl Storage for PostgresStorage {
 
     async fn list_characters(&self, campaign_id: &CampaignId) -> Result<Vec<CharacterSheet>> {
         let rows = sqlx::query_as::<_, SheetRow>(
-            "SELECT sheet_json FROM characters WHERE campaign_id = $1 ORDER BY updated_at, id",
+            "SELECT sheet_json FROM characters WHERE campaign_id = $1 ORDER BY created_at, id",
         )
         .bind(campaign_id.0.clone())
         .fetch_all(&self.pool)
@@ -518,7 +899,7 @@ impl Storage for PostgresStorage {
         )
         .bind(campaign_id.0.clone())
         .bind(to_i64(after_seq)?)
-        .bind(limit)
+        .bind(limit.clamp(0, 5_000))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -530,6 +911,36 @@ impl Storage for PostgresStorage {
                 })
             })
             .collect()
+    }
+
+    async fn list_recent_events(
+        &self,
+        campaign_id: &CampaignId,
+        limit: i64,
+    ) -> Result<Vec<RecordedEvent>> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT seq, at_ms, event_json
+               FROM game_events
+              WHERE campaign_id = $1
+              ORDER BY seq DESC
+              LIMIT $2",
+        )
+        .bind(campaign_id.0.clone())
+        .bind(limit.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: Vec<RecordedEvent> = rows
+            .into_iter()
+            .map(|row| {
+                Ok(RecordedEvent {
+                    seq: to_u64(row.seq)?,
+                    at_ms: to_u64(row.at_ms)?,
+                    event: row.event_json.0,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     async fn save_snapshot(&self, snapshot: &TurnSnapshot) -> Result<()> {
@@ -629,6 +1040,7 @@ impl Storage for PostgresStorage {
     }
 
     async fn upsert_window(&self, window: &ActionWindow) -> Result<ActionWindow> {
+        let opens_at_ms = to_i64(window.opens_at_ms)?;
         let deadline_ms = to_i64(window.deadline_ms)?;
         let kind = window_kind_str(window.kind);
         let status = window_status_str(window.status);
@@ -636,8 +1048,8 @@ impl Storage for PostgresStorage {
 
         let mut tx = self.pool.begin().await?;
 
-        let stored: Option<i64> = sqlx::query_scalar::<_, i64>(
-            "SELECT version FROM action_windows WHERE id = $1 FOR UPDATE",
+        let stored: Option<(String, i64)> = sqlx::query_as(
+            "SELECT campaign_id, version FROM action_windows WHERE id = $1 FOR UPDATE",
         )
         .bind(&window.id.0)
         .fetch_optional(&mut *tx)
@@ -646,44 +1058,57 @@ impl Storage for PostgresStorage {
         let mut out = window.clone();
         match stored {
             None => {
+                // Share-lock parent campaign row so insert serializes against create_oneshot FOR UPDATE.
+                sqlx::query("SELECT 1 FROM campaigns WHERE id = $1 FOR SHARE")
+                    .bind(&campaign_id.0)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query(
                     "INSERT INTO action_windows
-                        (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                        (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 )
                 .bind(&out.id.0)
                 .bind(&campaign_id.0)
                 .bind(&out.scene_id)
                 .bind(kind)
                 .bind(status)
+                .bind(opens_at_ms)
                 .bind(deadline_ms)
                 .bind(out.version)
-                .bind(Json(&out))
+                .bind(safe_json(&out)?)
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| window_write_error(e, &campaign_id))?;
             }
-            Some(v) if v != window.version => {
+            Some((existing_cid, _)) if existing_cid != campaign_id.0 => {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: window.id.0.clone(),
+                });
+            }
+            Some((_, v)) if v != window.version => {
                 return Err(StorageError::VersionConflict {
                     campaign_id: campaign_id.0,
                     stored: v,
                     attempted: window.version,
                 });
             }
-            Some(v) => {
+            Some((_, v)) => {
                 out.version = v + 1;
                 let res = sqlx::query(
                     "UPDATE action_windows
-                        SET scene_id = $2, kind = $3, status = $4, deadline_ms = $5,
-                            window_json = $6, version = $7, updated_at = now()
-                      WHERE id = $1 AND version = $8",
+                        SET scene_id = $3, kind = $4, status = $5, opens_at_ms = $6,
+                            deadline_ms = $7, window_json = $8, version = $9, updated_at = now()
+                      WHERE id = $1 AND campaign_id = $2 AND version = $10 AND status <> 'closed'",
                 )
                 .bind(&out.id.0)
+                .bind(&campaign_id.0)
                 .bind(&out.scene_id)
                 .bind(kind)
                 .bind(status)
+                .bind(opens_at_ms)
                 .bind(deadline_ms)
-                .bind(Json(&out))
+                .bind(safe_json(&out)?)
                 .bind(out.version)
                 .bind(v)
                 .execute(&mut *tx)
@@ -703,37 +1128,37 @@ impl Storage for PostgresStorage {
     }
 
     async fn get_open_window(&self, campaign_id: &CampaignId) -> Result<Option<ActionWindow>> {
-        let row: Option<Json<ActionWindow>> = sqlx::query_scalar::<_, Json<ActionWindow>>(
-            "SELECT window_json FROM action_windows
+        let row: Option<(i64, String, Json<ActionWindow>)> = sqlx::query_as(
+            "SELECT version, status, window_json FROM action_windows
               WHERE campaign_id = $1 AND status IN ('open', 'closing')
               ORDER BY updated_at DESC LIMIT 1",
         )
         .bind(&campaign_id.0)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|Json(w)| w))
+        Ok(row.map(|(ver, status, Json(w))| sync_window_columns(w, ver, &status)))
     }
 
     async fn get_last_closed_window(
         &self,
         campaign_id: &CampaignId,
     ) -> Result<Option<ActionWindow>> {
-        let row: Option<Json<ActionWindow>> = sqlx::query_scalar(
-            "SELECT window_json FROM action_windows WHERE campaign_id = $1 AND status = 'closed'
-             ORDER BY CAST(window_json->>'opens_at_ms' AS NUMERIC) DESC, updated_at DESC, id DESC
+        let row: Option<(i64, String, Json<ActionWindow>)> = sqlx::query_as(
+            "SELECT version, status, window_json FROM action_windows WHERE campaign_id = $1 AND status = 'closed'
+             ORDER BY opens_at_ms DESC, updated_at DESC, id DESC
              LIMIT 1",
         )
         .bind(&campaign_id.0)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|Json(window)| window))
+        Ok(row.map(|(ver, status, Json(w))| sync_window_columns(w, ver, &status)))
     }
 
     async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
         let scene_id = sqlx::query_scalar(
             "SELECT scene_id FROM action_windows WHERE campaign_id = $1
               ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
-                       CAST(window_json->>'opens_at_ms' AS NUMERIC) DESC, updated_at DESC, id DESC
+                       opens_at_ms DESC, updated_at DESC, id DESC
               LIMIT 1",
         )
         .bind(&campaign_id.0)
@@ -743,20 +1168,91 @@ impl Storage for PostgresStorage {
     }
 
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
-        let rows = sqlx::query_scalar::<_, Json<ActionWindow>>(
-            "SELECT w.window_json
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT w.id, w.version, w.status, w.window_json::text
                FROM action_windows w
                JOIN campaigns c ON c.id = w.campaign_id
                LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
-              WHERE (w.status = 'open' OR w.status = 'closing')
-                AND w.deadline_ms <= $1
+              WHERE w.status IN ('open', 'closing')
+                AND (
+                    w.status = 'closing'
+                    OR w.deadline_ms <= $1
+                    OR (
+                        (w.window_json->>'next_retry_at_ms') ~ '^[0-9]+$'
+                        AND (w.window_json->>'next_retry_at_ms')::bigint <= $1
+                    )
+                )
                 AND COALESCE(bc.status, 'active') = 'active'
-              ORDER BY w.deadline_ms",
+              ORDER BY w.deadline_ms
+              LIMIT 100",
         )
         .bind(to_i64(now_ms)?)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|Json(w)| w).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, ver, status, json) in rows {
+            match serde_json::from_str::<ActionWindow>(&json) {
+                Ok(w) => out.push(sync_window_columns(w, ver, &status)),
+                Err(err) => {
+                    tracing::error!(
+                        window_id = %id,
+                        error = %err,
+                        "skipping corrupt action_window row during deadline sweep"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_windows_needing_reminder(
+        &self,
+        now_ms: u64,
+        horizon_ms: u64,
+    ) -> Result<Vec<ActionWindow>> {
+        let upper = now_ms.saturating_add(horizon_ms);
+        let min_duration = horizon_ms.saturating_mul(2);
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT w.id, w.version, w.status, w.window_json::text
+               FROM action_windows w
+               JOIN campaigns c ON c.id = w.campaign_id
+               LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
+              WHERE w.status IN ('open', 'closing')
+                AND w.status = 'open'
+                AND w.deadline_ms > $1
+                AND w.deadline_ms <= $2
+                AND (w.deadline_ms - w.opens_at_ms) >= $3
+                AND COALESCE((w.window_json->>'reminded_before_deadline')::boolean, FALSE) = FALSE
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY w.deadline_ms
+              LIMIT 50",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(to_i64(upper)?)
+        .bind(to_i64(min_duration)?)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for (id, ver, status, json) in rows {
+            match serde_json::from_str::<ActionWindow>(&json) {
+                Ok(w) => {
+                    let w = sync_window_columns(w, ver, &status);
+                    if !w.reminded_before_deadline
+                        && w.deadline_ms.saturating_sub(w.opens_at_ms) >= min_duration
+                    {
+                        out.push(w);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        window_id = %id,
+                        error = %err,
+                        "skipping corrupt action_window row during reminder sweep"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn close_open_windows_for_campaign(&self, campaign_id: &CampaignId) -> Result<u64> {
@@ -777,6 +1273,103 @@ impl Storage for PostgresStorage {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
+    }
+
+    async fn mark_window_reminded(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE action_windows
+                SET window_json = jsonb_set(
+                        jsonb_set(window_json, '{reminded_before_deadline}', 'true'::jsonb, true),
+                        '{version}',
+                        to_jsonb(version + 1),
+                        true
+                    ),
+                    version = version + 1,
+                    updated_at = now()
+              WHERE id = $1
+                AND campaign_id = $2
+                AND status = 'open'
+                AND COALESCE((window_json->>'reminded_before_deadline')::boolean, FALSE) = FALSE",
+        )
+        .bind(&window_id.0)
+        .bind(&campaign_id.0)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn set_window_scoreboard_message(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        message_id: i32,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE action_windows
+                SET window_json = jsonb_set(
+                        jsonb_set(window_json, '{scoreboard_message_id}', to_jsonb($3::integer), true),
+                        '{version}',
+                        to_jsonb(version + 1),
+                        true
+                    ),
+                    version = version + 1,
+                    updated_at = now()
+              WHERE id = $1
+                AND campaign_id = $2
+                AND status IN ('open', 'closing')",
+        )
+        .bind(&window_id.0)
+        .bind(&campaign_id.0)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn clear_window_stakes_messages(&self, campaign_id: &CampaignId) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i64, String, Json<ActionWindow>)> = sqlx::query_as(
+            "SELECT id, version, status, window_json
+               FROM action_windows
+              WHERE campaign_id = $1 AND status IN ('open', 'closing')
+              ORDER BY updated_at DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((wid, ver, status, Json(parsed))) = row {
+            let mut w = sync_window_columns(parsed, ver, &status);
+            let mut changed = false;
+            for slot in w.slots.values_mut() {
+                if let PlayerSlotState::ActionRecorded {
+                    stakes_message_id, ..
+                } = slot
+                    && stakes_message_id.take().is_some()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                w.version = ver + 1;
+                sqlx::query(
+                    "UPDATE action_windows
+                        SET window_json = $3, version = $4, updated_at = now()
+                      WHERE id = $1 AND version = $2",
+                )
+                .bind(&wid)
+                .bind(ver)
+                .bind(safe_json(&w)?)
+                .bind(w.version)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()> {
@@ -850,6 +1443,52 @@ impl Storage for PostgresStorage {
         .transpose()
     }
 
+    async fn consume_ui_callback(
+        &self,
+        token: &str,
+        user: UserId,
+        expected_action_kind: &str,
+        now_ms: u64,
+    ) -> Result<Option<UiCallback>> {
+        let row = sqlx::query_as::<_, UiCallbackRow>(
+            "DELETE FROM ui_callbacks
+              WHERE token = $1
+                AND user_id = $2
+                AND action_kind = $3
+                AND expires_at_ms > $4
+              RETURNING token, campaign_id, user_id, action_kind, payload_json, expires_at_ms",
+        )
+        .bind(token)
+        .bind(user.0)
+        .bind(expected_action_kind)
+        .bind(to_i64(now_ms)?)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(UiCallbackRow::into_domain).transpose()
+    }
+
+    async fn extend_window_callbacks(
+        &self,
+        campaign_id: &CampaignId,
+        new_expires_at_ms: u64,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE ui_callbacks
+                SET expires_at_ms = GREATEST(expires_at_ms, $2)
+              WHERE campaign_id = $1
+                AND action_kind IN (
+                    'roll_now', 'safe_fallback', 'confirm_action',
+                    'vote', 'vote_option',
+                    'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
+                )",
+        )
+        .bind(&campaign_id.0)
+        .bind(to_i64(new_expires_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     async fn consume_oneshot_confirmation(
         &self,
         token: &str,
@@ -895,7 +1534,7 @@ impl Storage for PostgresStorage {
             "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms)
              VALUES ($1, $2, $3, $4, $5, $5, $6)
              ON CONFLICT(chat_id) DO UPDATE SET
-               chat_type = EXCLUDED.chat_type,
+               chat_type = CASE WHEN EXCLUDED.chat_type = 'unknown' THEN bot_chats.chat_type ELSE EXCLUDED.chat_type END,
                title = COALESCE(EXCLUDED.title, bot_chats.title),
                status = EXCLUDED.status,
                last_activity_ms = CASE WHEN EXCLUDED.status = 'active' THEN EXCLUDED.last_activity_ms ELSE bot_chats.last_activity_ms END,
@@ -1043,14 +1682,20 @@ impl Storage for PostgresStorage {
                 .fetch_one(&self.pool)
                 .await?;
         stats.open_windows = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM action_windows WHERE status = 'open'",
+            "SELECT COUNT(*) FROM action_windows WHERE status IN ('open', 'closing')",
         )
         .fetch_one(&self.pool)
         .await?;
-        stats.outbox_pending =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_deliveries")
-                .fetch_one(&self.pool)
-                .await?;
+        stats.outbox_pending = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_deliveries WHERE status = 'pending'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        stats.outbox_dead = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_deliveries WHERE status = 'dead'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         stats.total_characters = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM characters")
             .fetch_one(&self.pool)
             .await?;
@@ -1089,6 +1734,7 @@ impl Storage for PostgresStorage {
                 updated_at: cr.updated_at,
             });
         }
+        stats.llm_usage_7d = self.get_llm_usage_summary(7).await?;
         Ok(stats)
     }
 
@@ -1123,7 +1769,7 @@ impl Storage for PostgresStorage {
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
             "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
-             VALUES ($1, 'group', 'active', $2, $2, $3)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3)
              ON CONFLICT (chat_id) DO UPDATE SET auto_cleanup_secs = EXCLUDED.auto_cleanup_secs",
         )
         .bind(chat_id)
@@ -1138,7 +1784,7 @@ impl Storage for PostgresStorage {
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
             "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, changelog_enabled)
-             VALUES ($1, 'group', 'active', $2, $2, $3)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3)
              ON CONFLICT (chat_id) DO UPDATE SET changelog_enabled = EXCLUDED.changelog_enabled",
         )
         .bind(chat_id)
@@ -1150,11 +1796,17 @@ impl Storage for PostgresStorage {
     }
 
     async fn set_campaign_thread_id(&self, id: &CampaignId, thread_id: Option<i32>) -> Result<()> {
-        sqlx::query("UPDATE campaigns SET telegram_thread_id = $1 WHERE id = $2")
-            .bind(thread_id)
-            .bind(&id.0)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE campaigns
+                SET telegram_thread_id = $1,
+                    version = version + 1,
+                    updated_at = now()
+              WHERE id = $2",
+        )
+        .bind(thread_id)
+        .bind(&id.0)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1218,7 +1870,7 @@ impl Storage for PostgresStorage {
         .bind(chat_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM pending_deliveries WHERE chat_id = $1")
+        sqlx::query("DELETE FROM pending_deliveries WHERE chat_id = $1 AND status = 'pending'")
             .bind(chat_id)
             .execute(&mut *tx)
             .await?;
@@ -1242,17 +1894,24 @@ impl Storage for PostgresStorage {
     async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()> {
         sqlx::query(
             "INSERT INTO pending_deliveries
-                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, status, sent_parts)
+             VALUES (
+                $1,
+                $2,
+                COALESCE((SELECT telegram_chat_id FROM campaigns WHERE id = $2), $3),
+                COALESCE((SELECT telegram_thread_id FROM campaigns WHERE id = $2), $4),
+                $5, $6, $7, 'pending', $8
+             )
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&delivery.id)
         .bind(&delivery.campaign_id.0)
         .bind(delivery.chat_id)
         .bind(delivery.thread_id)
-        .bind(Json(&delivery.payload_json))
+        .bind(safe_json(&delivery.payload_json)?)
         .bind(to_i32(delivery.attempts)?)
         .bind(to_i64(delivery.next_attempt_at_ms)?)
+        .bind(to_i32(delivery.sent_parts)?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1265,15 +1924,19 @@ impl Storage for PostgresStorage {
         limit: i64,
     ) -> Result<Vec<PendingDelivery>> {
         let rows = sqlx::query_as::<_, PendingDeliveryRow>(
-            "SELECT id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms
-               FROM pending_deliveries
-              WHERE next_attempt_at_ms <= $1 AND attempts < $2
-              ORDER BY next_attempt_at_ms ASC
+            "SELECT pd.id, pd.campaign_id, pd.chat_id, pd.thread_id, pd.payload_json, pd.attempts, pd.next_attempt_at_ms, pd.sent_parts
+               FROM pending_deliveries pd
+               LEFT JOIN bot_chats bc ON bc.chat_id = pd.chat_id
+              WHERE pd.status = 'pending'
+                AND pd.next_attempt_at_ms <= $1
+                AND pd.attempts < $2
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY pd.next_attempt_at_ms ASC
               LIMIT $3",
         )
         .bind(to_i64(now_ms)?)
         .bind(to_i32(max_attempts)?)
-        .bind(limit)
+        .bind(limit.clamp(0, 500))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -1281,11 +1944,73 @@ impl Storage for PostgresStorage {
             .collect()
     }
 
-    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM pending_deliveries WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
+    async fn claim_due_deliveries(
+        &self,
+        now_ms: u64,
+        lease_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>> {
+        let lease_until = to_i64(now_ms.saturating_add(lease_ms))?;
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query_as::<_, PendingDeliveryRow>(
+            "SELECT pd.id, pd.campaign_id, pd.chat_id, pd.thread_id, pd.payload_json, pd.attempts, pd.next_attempt_at_ms, pd.sent_parts
+               FROM pending_deliveries pd
+               LEFT JOIN bot_chats bc ON bc.chat_id = pd.chat_id
+              WHERE pd.status = 'pending'
+                AND pd.next_attempt_at_ms <= $1
+                AND pd.attempts < $2
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY pd.next_attempt_at_ms ASC
+              LIMIT $3
+              FOR UPDATE OF pd SKIP LOCKED",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(to_i32(max_attempts)?)
+        .bind(limit.clamp(0, 500))
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &rows {
+            sqlx::query(
+                "UPDATE pending_deliveries
+                    SET next_attempt_at_ms = $2
+                  WHERE id = $1 AND status = 'pending'",
+            )
+            .bind(&row.id)
+            .bind(lease_until)
+            .execute(&mut *tx)
             .await?;
+        }
+        tx.commit().await?;
+        rows.into_iter()
+            .map(PendingDeliveryRow::into_domain)
+            .collect()
+    }
+
+    async fn mark_delivery_progress(&self, id: &str, sent_parts: u32) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET sent_parts = GREATEST(sent_parts, $2)
+              WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .bind(to_i32(sent_parts)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET status = 'delivered',
+                    delivered_at_ms = $2
+              WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -1293,7 +2018,7 @@ impl Storage for PostgresStorage {
         sqlx::query(
             "UPDATE pending_deliveries
                 SET attempts = attempts + 1, next_attempt_at_ms = $2
-              WHERE id = $1",
+              WHERE id = $1 AND status = 'pending'",
         )
         .bind(id)
         .bind(to_i64(next_attempt_at_ms)?)
@@ -1302,15 +2027,37 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn mark_delivery_dead(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries SET status = 'dead' WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn prune_delivered_outbox(&self, older_than_ms: u64) -> Result<u64> {
+        let res = sqlx::query(
+            "DELETE FROM pending_deliveries
+              WHERE status = 'delivered'
+                AND delivered_at_ms IS NOT NULL
+                AND delivered_at_ms <= $1",
+        )
+        .bind(to_i64(older_than_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     async fn save_campaign_scenario(
         &self,
         campaign_id: &CampaignId,
         scenario: &dnd_domain::scenario::ScenarioGraph,
     ) -> Result<()> {
-        let json = serde_json::to_string(scenario)?;
         sqlx::query(
             "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
-             VALUES ($1, $2, $3, $4, NOW()::text)
+             VALUES ($1, $2, $3, $4, now())
              ON CONFLICT(campaign_id) DO UPDATE SET
                 scenario_id = EXCLUDED.scenario_id,
                 version = EXCLUDED.version,
@@ -1319,7 +2066,7 @@ impl Storage for PostgresStorage {
         .bind(&campaign_id.0)
         .bind(&scenario.id)
         .bind(i64::from(scenario.version))
-        .bind(json)
+        .bind(Json(serde_json::to_value(scenario)?))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1329,11 +2076,12 @@ impl Storage for PostgresStorage {
         &self,
         campaign_id: &CampaignId,
     ) -> Result<Option<dnd_domain::scenario::ScenarioGraph>> {
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT scenario_json FROM campaign_scenarios WHERE campaign_id = $1")
-                .bind(&campaign_id.0)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT scenario_json::text FROM campaign_scenarios WHERE campaign_id = $1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
         match row {
             Some((json,)) => Ok(Some(serde_json::from_str(&json)?)),
             None => Ok(None),
@@ -1345,8 +2093,8 @@ impl Storage for PostgresStorage {
         chat_id: i64,
         limit: i64,
     ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT cs.scenario_json
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.id, cs.scenario_json::text
                FROM campaigns c
                JOIN campaign_scenarios cs ON cs.campaign_id = c.id
               WHERE c.telegram_chat_id = $1
@@ -1357,19 +2105,31 @@ impl Storage for PostgresStorage {
         .bind(limit.max(0))
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(|(json,)| Ok(serde_json::from_str(&json)?))
-            .collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for (cid, json) in rows {
+            match serde_json::from_str::<dnd_domain::scenario::ScenarioGraph>(&json) {
+                Ok(s) => out.push(s),
+                Err(err) => {
+                    tracing::error!(
+                        campaign_id = %cid,
+                        error = %err,
+                        "skipping corrupt campaign_scenario row"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn record_llm_usage(&self, rec: &crate::LlmUsageRecord) -> Result<()> {
         sqlx::query(
             "INSERT INTO llm_usage_daily
-                (chat_id, day_utc, model, stage, calls, input_tokens, output_tokens,
+                (chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
                  cached_tokens, reasoning_tokens, est_cost_micros)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (chat_id, day_utc, model, stage) DO UPDATE SET
                 calls = llm_usage_daily.calls + EXCLUDED.calls,
+                errors = llm_usage_daily.errors + EXCLUDED.errors,
                 input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
                 output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
                 cached_tokens = llm_usage_daily.cached_tokens + EXCLUDED.cached_tokens,
@@ -1381,6 +2141,7 @@ impl Storage for PostgresStorage {
         .bind(&rec.model)
         .bind(&rec.stage)
         .bind(rec.calls)
+        .bind(rec.errors)
         .bind(rec.input_tokens)
         .bind(rec.output_tokens)
         .bind(rec.cached_tokens)
@@ -1388,6 +2149,29 @@ impl Storage for PostgresStorage {
         .bind(rec.est_cost_micros)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn get_llm_usage_summary(&self, days: i64) -> Result<Vec<LlmUsageRecord>> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(days.max(1)))
+            .format("%Y-%m-%d")
+            .to_string();
+        let rows = sqlx::query_as::<_, LlmUsageRow>(
+            "SELECT chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                    cached_tokens, reasoning_tokens, est_cost_micros
+               FROM llm_usage_daily
+              WHERE day_utc >= $1
+              ORDER BY day_utc DESC, est_cost_micros DESC
+              LIMIT 200",
+        )
+        .bind(&cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(LlmUsageRow::into_domain).collect())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.pool.close().await;
         Ok(())
     }
 }
@@ -1423,6 +2207,7 @@ mod tests {
                 turn_trigger: TurnTriggerMode::Explicit,
                 locale: Locale::Ru,
                 show_en_terms_hint: false,
+                window_preset: dnd_domain::window::WindowPreset::Standard12h,
             },
             owner: UserId(10),
             members: BTreeMap::from([(UserId(10), CampaignRole::Owner)]),
@@ -1447,6 +2232,10 @@ mod tests {
             scoreboard_message_id: None,
             slots: BTreeMap::from([(UserId(10), PlayerSlotState::Pending)]),
             vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
         };
         storage.upsert_window(&w1).await.expect("open window");
 

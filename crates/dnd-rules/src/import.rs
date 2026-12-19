@@ -65,9 +65,15 @@ pub fn import_character_json(
     }
     let value: Value = serde_json::from_str(raw)?;
 
-    // FNV-1a over the raw payload: deterministic ids for imported characters.
+    // Tenant-scoped FNV-1a over campaign_id + raw payload: deterministic per campaign,
+    // preventing cross-campaign primary-key collisions on characters.id.
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in raw.bytes() {
+    for byte in campaign_id
+        .0
+        .bytes()
+        .chain(std::iter::once(0xff))
+        .chain(raw.bytes())
+    {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
     }
@@ -83,7 +89,12 @@ pub fn import_character_json(
         beyond_sheet(source, &generated_id)
     } else {
         // Native Ironscribe format: anything that deserializes as a sheet.
-        serde_json::from_str::<CharacterSheet>(raw).map_err(|_| ImportError::UnsupportedFormat)?
+        let mut native = serde_json::from_str::<CharacterSheet>(raw)
+            .map_err(|_| ImportError::UnsupportedFormat)?;
+        if native.campaign_id != campaign_id || native.id.0.trim().is_empty() {
+            native.id = generated_id;
+        }
+        native
     };
     sheet.campaign_id = campaign_id;
     sheet.owner = owner;
@@ -120,7 +131,8 @@ fn foundry_sheet(value: &Value, id: &CharacterId) -> CharacterSheet {
         .to_string();
     let hp_max = json_int(value, "/system/attributes/hp/max")
         .and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(1);
     let hp_current = json_int(value, "/system/attributes/hp/value")
         .and_then(|n| i32::try_from(n).ok())
         .unwrap_or(i32::from(hp_max));
@@ -230,7 +242,8 @@ fn beyond_sheet(source: &Value, id: &CharacterId) -> CharacterSheet {
             .and_then(Value::as_i64)
             .unwrap_or_default(),
     )
-    .unwrap_or(1);
+    .unwrap_or(1)
+    .max(1);
     let mut sheet = CharacterSheet::new(
         id.clone(),
         CampaignId(String::new()),
@@ -278,6 +291,9 @@ fn validate(mut sheet: CharacterSheet) -> Result<CharacterSheet, ImportError> {
     }
     sheet.ac = sheet.ac.clamp(1, 30);
     sheet.hp_max = sheet.hp_max.max(1);
+    let hp_limit = i32::from(sheet.hp_max) + i32::from(sheet.temp_hp);
+    sheet.hp_current = sheet.hp_current.clamp(0, hp_limit);
+    sheet.exhaustion_level = sheet.exhaustion_level.min(6);
     sheet.proficiency_bonus = proficiency_bonus(sheet.level);
     Ok(sheet)
 }
@@ -331,7 +347,8 @@ mod tests {
         sheet.level = 3;
         let raw = serde_json::to_string(&sheet).expect("native sheet serializes");
         let imported = import_character_json(&raw, campaign(), owner()).expect("native import");
-        assert_eq!(imported.id, CharacterId("char-1".into()));
+        // Cross-campaign import scopes the ID to the target campaign to prevent PK collisions.
+        assert!(imported.id.0.starts_with("import-"));
         assert_eq!(imported.campaign_id, campaign());
         assert_eq!(imported.owner, owner());
         assert_eq!(imported.name, "Торин");
@@ -339,6 +356,14 @@ mod tests {
         assert_eq!(imported.proficiency_bonus, 2);
         assert_eq!(imported.abilities.strength, 16);
         assert_eq!(imported.hp_current, 12);
+
+        // Same-campaign re-import preserves the existing character id.
+        let mut same_camp = sheet;
+        same_camp.campaign_id = campaign();
+        let raw_same = serde_json::to_string(&same_camp).expect("same campaign serializes");
+        let reimported =
+            import_character_json(&raw_same, campaign(), owner()).expect("same campaign import");
+        assert_eq!(reimported.id, CharacterId("char-1".into()));
     }
 
     #[test]

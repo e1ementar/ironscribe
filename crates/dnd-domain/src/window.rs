@@ -19,11 +19,14 @@ pub enum WindowKind {
     Vote,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowPreset {
     LiveEvening15m,
     Fast2h,
+    #[default]
     Standard12h,
     Relaxed24h,
 }
@@ -121,9 +124,21 @@ pub struct StakesProposal {
     #[serde(default)]
     pub leverage_label: Option<String>,
     #[serde(default)]
+    pub leverage_hook_id: Option<String>,
+    #[serde(default)]
+    pub is_save: bool,
+    #[serde(default)]
     pub formula_breakdown: Option<String>,
     #[serde(default)]
     pub chosen_branch: StakesChoice,
+}
+
+impl StakesProposal {
+    /// Single source of truth for whether this stakes card requires a dice roll.
+    #[must_use]
+    pub const fn requires_roll(&self) -> bool {
+        self.formula.is_some() && self.dc.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -143,6 +158,10 @@ pub enum PlayerSlotState {
         confirmed: bool,
         locked_roll: Option<RollResult>,
         ready: bool,
+        #[serde(default)]
+        action_rev: u32,
+        #[serde(default)]
+        stakes_message_id: Option<i64>,
     },
     Paused {
         missed_streak: u8,
@@ -162,6 +181,8 @@ pub struct VoteWindowState {
     pub votes: BTreeMap<UserId, String>,
     pub tie_breaker: TieBreaker,
     pub extended_once: bool,
+    #[serde(default)]
+    pub resolved_winner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +198,14 @@ pub struct ActionWindow {
     pub scoreboard_message_id: Option<i64>,
     pub slots: BTreeMap<UserId, PlayerSlotState>,
     pub vote: Option<VoteWindowState>,
+    #[serde(default)]
+    pub closing_started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub resolve_attempts: u8,
+    #[serde(default)]
+    pub next_retry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub reminded_before_deadline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -193,6 +222,8 @@ pub enum WindowError {
     NoActionRecorded,
     #[error("roll already locked for this action")]
     RollAlreadyLocked,
+    #[error("stakes require a dice roll before marking ready")]
+    RollRequired,
     #[error("window has no vote state")]
     NoVoteWindow,
     #[error("unknown vote option {0:?}")]
@@ -239,13 +270,9 @@ impl ActionWindow {
             }
     }
 
-    pub fn record_action(
-        &mut self,
-        user: UserId,
-        text: String,
-        source_message_id: i64,
-        stakes: Option<StakesProposal>,
-    ) -> Result<(), WindowError> {
+    /// Validate before invoking the stakes router LLM that `user` may record or
+    /// revise an action in this window.
+    pub fn can_accept_action(&self, user: UserId) -> Result<(), WindowError> {
         if self.status != WindowStatus::Open {
             return Err(WindowError::WindowNotOpen);
         }
@@ -253,13 +280,73 @@ impl ActionWindow {
             return Err(WindowError::WrongWindowKind);
         }
         match self.slots.get(&user) {
-            Some(PlayerSlotState::Paused { .. }) => return Err(WindowError::PlayerPaused),
-            Some(PlayerSlotState::ActionRecorded {
-                locked_roll: Some(_),
-                ..
-            }) => return Err(WindowError::RollAlreadyLocked),
-            _ => {}
+            None => Err(WindowError::SlotMissing(user)),
+            Some(PlayerSlotState::Paused { .. }) => Err(WindowError::PlayerPaused),
+            Some(
+                PlayerSlotState::ActionRecorded {
+                    locked_roll: Some(_),
+                    ..
+                }
+                | PlayerSlotState::ActionRecorded { ready: true, .. },
+            ) => Err(WindowError::RollAlreadyLocked),
+            Some(PlayerSlotState::Pending | PlayerSlotState::ActionRecorded { .. }) => Ok(()),
         }
+    }
+
+    #[must_use]
+    pub fn slot_action_rev(&self, user: UserId) -> Option<u32> {
+        match self.slots.get(&user) {
+            Some(PlayerSlotState::ActionRecorded { action_rev, .. }) => Some(*action_rev),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn slot_stakes_message_id(&self, user: UserId) -> Option<i64> {
+        match self.slots.get(&user) {
+            Some(PlayerSlotState::ActionRecorded {
+                stakes_message_id,
+                stakes,
+                ..
+            }) => (*stakes_message_id).or_else(|| stakes.as_deref().and_then(|s| s.message_id)),
+            _ => None,
+        }
+    }
+
+    pub fn set_stakes_message_id(&mut self, user: UserId, message_id: i64) {
+        if let Some(PlayerSlotState::ActionRecorded {
+            stakes_message_id,
+            stakes,
+            ..
+        }) = self.slots.get_mut(&user)
+        {
+            *stakes_message_id = Some(message_id);
+            if let Some(st) = stakes.as_deref_mut() {
+                st.message_id = Some(message_id);
+            }
+        }
+    }
+
+    pub fn record_action(
+        &mut self,
+        user: UserId,
+        text: String,
+        source_message_id: i64,
+        stakes: Option<StakesProposal>,
+    ) -> Result<(), WindowError> {
+        self.can_accept_action(user)?;
+        let (prev_rev, prev_stakes_msg) = match self.slots.get(&user) {
+            Some(PlayerSlotState::ActionRecorded {
+                action_rev,
+                stakes_message_id,
+                ..
+            }) => (*action_rev, *stakes_message_id),
+            _ => (0, None),
+        };
+        let stakes_msg = stakes
+            .as_ref()
+            .and_then(|s| s.message_id)
+            .or(prev_stakes_msg);
         self.slots.insert(
             user,
             PlayerSlotState::ActionRecorded {
@@ -269,6 +356,8 @@ impl ActionWindow {
                 confirmed: false,
                 locked_roll: None,
                 ready: false,
+                action_rev: prev_rev.saturating_add(1),
+                stakes_message_id: stakes_msg,
             },
         );
         Ok(())
@@ -300,6 +389,8 @@ impl ActionWindow {
                 if let Some(st) = stakes.as_deref_mut() {
                     st.dc = None;
                     st.formula = None;
+                    st.leverage_label = None;
+                    st.leverage_hook_id = None;
                     st.chosen_branch = StakesChoice::SafeFallback;
                 }
                 *confirmed = true;
@@ -339,7 +430,8 @@ impl ActionWindow {
                 *ready = true;
                 Ok(())
             }
-            Some(_) => Err(WindowError::NoActionRecorded),
+            Some(PlayerSlotState::Paused { .. }) => Err(WindowError::PlayerPaused),
+            Some(PlayerSlotState::Pending) => Err(WindowError::NoActionRecorded),
             None => Err(WindowError::SlotMissing(user)),
         }
     }
@@ -352,24 +444,45 @@ impl ActionWindow {
             return Err(WindowError::WrongWindowKind);
         }
         match self.slots.get_mut(&user) {
-            Some(PlayerSlotState::ActionRecorded { ready, .. }) => {
+            Some(PlayerSlotState::ActionRecorded {
+                stakes,
+                confirmed,
+                locked_roll,
+                ready,
+                ..
+            }) => {
+                if locked_roll.is_some() || *ready {
+                    return Err(WindowError::RollAlreadyLocked);
+                }
+                if stakes.as_deref().is_some_and(StakesProposal::requires_roll) {
+                    return Err(WindowError::RollRequired);
+                }
+                *confirmed = true;
                 *ready = true;
                 Ok(())
             }
-            Some(_) => Err(WindowError::NoActionRecorded),
+            Some(PlayerSlotState::Paused { .. }) => Err(WindowError::PlayerPaused),
+            Some(PlayerSlotState::Pending) => Err(WindowError::NoActionRecorded),
             None => Err(WindowError::SlotMissing(user)),
         }
     }
 
     pub fn pause_player(&mut self, user: UserId, missed_streak: u8) -> Result<(), WindowError> {
-        if matches!(
-            self.slots.get(&user),
-            Some(PlayerSlotState::ActionRecorded {
-                locked_roll: Some(_),
-                ..
-            })
-        ) {
-            return Err(WindowError::RollAlreadyLocked);
+        if self.status != WindowStatus::Open {
+            return Err(WindowError::WindowNotOpen);
+        }
+        match self.slots.get(&user) {
+            None => return Err(WindowError::SlotMissing(user)),
+            Some(
+                PlayerSlotState::ActionRecorded {
+                    locked_roll: Some(_),
+                    ..
+                }
+                | PlayerSlotState::ActionRecorded { ready: true, .. },
+            ) => {
+                return Err(WindowError::RollAlreadyLocked);
+            }
+            Some(_) => {}
         }
         self.slots
             .insert(user, PlayerSlotState::Paused { missed_streak });
@@ -386,8 +499,10 @@ impl ActionWindow {
         if self.kind != WindowKind::Vote {
             return Err(WindowError::WrongWindowKind);
         }
-        if matches!(self.slots.get(&user), Some(PlayerSlotState::Paused { .. })) {
-            return Err(WindowError::PlayerPaused);
+        match self.slots.get(&user) {
+            None => return Err(WindowError::SlotMissing(user)),
+            Some(PlayerSlotState::Paused { .. }) => return Err(WindowError::PlayerPaused),
+            Some(_) => {}
         }
         let Some(vote) = self.vote.as_mut() else {
             return Err(WindowError::NoVoteWindow);
@@ -404,6 +519,9 @@ impl ActionWindow {
     #[must_use]
     pub fn resolve_vote(&self, captain: UserId) -> Option<String> {
         let vote = self.vote.as_ref()?;
+        if let Some(winner) = vote.resolved_winner.as_ref() {
+            return Some(winner.clone());
+        }
         let active: std::collections::BTreeSet<UserId> =
             self.active_players().into_iter().collect();
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -426,7 +544,20 @@ impl ActionWindow {
         {
             return Some(captain_choice.clone());
         }
-        let idx = rand::RngExt::random_range(&mut rand::rng(), 0..tied.len());
+        // Deterministic tie-breaker keyed on campaign + window ID so retries and previews agree.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self
+            .campaign_id
+            .0
+            .as_bytes()
+            .iter()
+            .chain(b":")
+            .chain(self.id.0.as_bytes())
+        {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let idx = usize::try_from(hash % (tied.len() as u64)).unwrap_or(0);
         Some(tied[idx].to_string())
     }
 }
@@ -451,6 +582,7 @@ mod tests {
             votes: BTreeMap::new(),
             tie_breaker: TieBreaker::CaptainThenRandom,
             extended_once: false,
+            resolved_winner: None,
         }
     }
 
@@ -471,6 +603,10 @@ mod tests {
                 .map(|id| (UserId(*id), PlayerSlotState::Pending))
                 .collect(),
             vote,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
         }
     }
 
@@ -512,6 +648,53 @@ mod tests {
         assert!(matches!(
             window.cast_vote(UserId(3), "crypt"),
             Err(WindowError::PlayerPaused)
+        ));
+    }
+
+    #[test]
+    fn committed_safe_fallback_and_unrolled_stakes_enforce_guards() {
+        let mut window = window_with(WindowKind::Action, &[1]);
+        let stakes = StakesProposal {
+            understood_intent: "взлом".into(),
+            check_label: Some("Ловкость рук".into()),
+            formula: Some(DiceExpression::parse("1d20+3").unwrap()),
+            difficulty_label: Some("Средне".into()),
+            dc: Some(13),
+            failure_cost: "шум".into(),
+            safe_fallback: "обойти тихо".into(),
+            message_id: None,
+            leverage_label: None,
+            leverage_hook_id: None,
+            is_save: false,
+            formula_breakdown: None,
+            chosen_branch: StakesChoice::RiskyRoll,
+        };
+        assert!(stakes.requires_roll());
+        window
+            .record_action(UserId(1), "взламываю".into(), 10, Some(stakes))
+            .unwrap();
+        assert_eq!(window.slot_action_rev(UserId(1)), Some(1));
+        assert!(matches!(
+            window.mark_ready(UserId(1)),
+            Err(WindowError::RollRequired)
+        ));
+        assert_eq!(
+            window.choose_safe_fallback(UserId(1)).unwrap(),
+            "обойти тихо"
+        );
+        // SafeFallback commits `ready: true`: subsequent record_action or pause must be rejected.
+        assert!(matches!(
+            window.record_action(UserId(1), "передумал".into(), 11, None),
+            Err(WindowError::RollAlreadyLocked)
+        ));
+        assert!(matches!(
+            window.pause_player(UserId(1), 1),
+            Err(WindowError::RollAlreadyLocked)
+        ));
+        // Non-members cannot inject slots via record_action or cast_vote.
+        assert!(matches!(
+            window.record_action(UserId(999), "чужак".into(), 12, None),
+            Err(WindowError::SlotMissing(UserId(999)))
         ));
     }
 }

@@ -73,12 +73,22 @@ impl LlmStage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    Required,
+    Function(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionRequest {
     pub model: String,
     pub stage: LlmStage,
+    pub chat_id: Option<i64>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
+    pub tool_choice: Option<ToolChoice>,
     pub max_tokens: u32,
     pub reasoning_effort: Option<String>,
 }
@@ -87,6 +97,7 @@ pub struct CompletionRequest {
 pub struct CompletionResponse {
     pub text: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub cached_tokens: u32,
@@ -99,6 +110,8 @@ pub enum LlmError {
     Http(#[from] reqwest::Error),
     #[error("provider returned invalid response: {0}")]
     InvalidResponse(String),
+    #[error("provider response was truncated at max_tokens: {0}")]
+    Truncated(String),
     #[error("quota exceeded for campaign or user")]
     QuotaExceeded,
     #[error("provider billing or quota exhausted: {0}")]

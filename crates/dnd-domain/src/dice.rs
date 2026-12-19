@@ -423,20 +423,26 @@ pub struct RollResult {
 }
 
 impl RollResult {
-    /// Returns the kept natural d20 value if this roll is a single kept d20 check
-    /// (including `2d20kh1` advantage and `2d20kl1` disadvantage).
+    /// Returns the kept natural d20 value if this roll has exactly one positive
+    /// d20 term keeping a single die (including `2d20kh1` advantage and
+    /// `2d20kl1` disadvantage). Negative d20 terms or multi-d20 rolls return `None`.
     #[must_use]
     pub fn natural_d20(&self) -> Option<u32> {
+        let mut found: Option<u32> = None;
         for term in &self.terms {
             if matches!(term.term, Term::Dice { sides: 20, .. }) {
+                if term.sign <= 0 || found.is_some() {
+                    return None;
+                }
                 let mut kept = term.rolls.iter().filter(|r| r.kept).map(|r| r.value);
                 let first = kept.next()?;
-                if kept.next().is_none() {
-                    return Some(first);
+                if kept.next().is_some() {
+                    return None;
                 }
+                found = Some(first);
             }
         }
-        None
+        found
     }
 }
 

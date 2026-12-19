@@ -2,7 +2,7 @@
 
 Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.
 
-Version 0.11.0, released 2026-12-19. Source repository at https://github.com/websanya/ironscribe.
+Version 0.11.1, released 2026-12-20. Source repository at https://github.com/websanya/ironscribe.
 
 ## Built for real group chats, not fragile chat demos
 
@@ -14,11 +14,11 @@ Formulas like 2d20kh1+5 roll through a local CSPRNG with strict anti-DoS caps. T
 
 ### Stakes before you roll
 
-Reply to a scene and the bot shows understood intent, check, DC, and failure cost before you lock the roll.
+Reply to a scene (or write directly in DMs) and the bot shows understood intent, modifier breakdown, DC, failure cost, and an optional safe no-roll branch before you click roll.
 
 ### Windows that never stall
 
-Pick 2h, 12h, or 24h windows. Silence never counts as a vote, and /pause lets anyone step away safely.
+Pick 2h, 12h, or 24h windows with 1-hour reminders, /pause catch-ups, AFK auto-pause, and group votes where silence never blocks the party.
 
 ### Pure-Rust PNG battlemaps
 
@@ -32,15 +32,16 @@ Episode summaries separate observed facts, hypotheses, and open questions, backe
 
 Import native sheets, Foundry VTT dnd5e actors, or D&D Beyond JSON with 256 KiB caps and tenant isolation.
 
-## What ships in v0.1 and what stays out
+## What ships in v0.11 and what stays out
 
 Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred.
 
-- Storage backends (Tested in CI on every commit). SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
-- Rules profiles (CC-BY-4.0 SRD only). SRD 2014, SRD 2024, Rules-Lite, concentration, reactions, 6-monster bestiary.
-- LLM providers (Preserves Gemini thought_signature). Any OpenAI-compatible API (OpenRouter, Google AI Studio, Ollama).
-- Security controls (Cargo Deny, Trivy, Hadolint). XChaCha20-Poly1305 BYOK encryption, SSRF host guard, forbid(unsafe_code).
-- Not in v0.1 (Deferred to Phase 3). Telegram Mini App UI, voice-to-text, private GM whispers.
+- Storage backends (Atomic turn commits + CI tests). SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
+- Rules & scenarios (CC-BY-4.0 SRD only). Rules-Lite, SRD 2014/2024, /hero sheet, procedural oneshot builder, Chekhov hooks.
+- Telegram UX (Group Privacy stays ON). Bot API 10.5 styled/disabled buttons (tg-raw), Throttle, Forum Topics, DM play, /cleanup.
+- LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
+- Security controls (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, XChaCha20-Poly1305 BYOK encryption, forbid(unsafe_code).
+- Not in v0.11 (Intentionally deferred). Telegram Mini App UI, voice-to-text, private GM whispers.
 
 ## Run your own instance in two minutes
 

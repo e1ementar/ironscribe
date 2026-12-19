@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "GHCR image tag to deploy (e.g. 0.1.0)"
+        description: "GHCR image tag to deploy (e.g. 0.11.1)"
         required: true
         type: string
 
@@ -18,25 +18,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Deploy to Production VPS
-    runs-on: ubuntu-latest
-    environment: production
+  verify-release:
+    name: Verify Release Digest & Provenance
+    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    outputs:
+      image_tag: ${{ steps.resolve.outputs.tag }}
+      image_digest: ${{ steps.resolve.outputs.digest }}
     steps:
-      - name: Validate release tag
-        id: tag
+      - name: Validate tag, resolve immutable digest, and verify SLSA attestation
+        id: resolve
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.image_tag }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
         run: |
+          set -euo pipefail
           RAW="${INPUT_TAG:-${RELEASE_TAG#v}}"
           if ! [[ "$RAW" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
             echo "Invalid image tag: $RAW"
             exit 1
           fi
-          echo "value=$RAW" >> "$GITHUB_OUTPUT"
+          OWNER_LOWER="${REPO_OWNER,,}"
+          IMAGE="ghcr.io/${OWNER_LOWER}/ironscribe:${RAW}"
+          DIGEST="$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Failed to resolve immutable digest for $IMAGE (got: $DIGEST)"
+            exit 1
+          fi
+          if [ "$IS_PRIVATE" = "false" ]; then
+            gh attestation verify "oci://ghcr.io/${OWNER_LOWER}/ironscribe@${DIGEST}" --owner "$OWNER_LOWER"
+          fi
+          echo "tag=$RAW" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy over SSH with health check and automatic rollback
+  deploy:
+    name: Deploy to Production VPS
+    needs: [verify-release]
+    runs-on: ubuntu-24.04
+    environment: production
+    steps:
+      - name: Deploy over SSH with pre-deploy backup, health check, and rollback
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
@@ -44,8 +72,11 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
-          IMAGE_TAG: ${{ steps.tag.outputs.value }}
+          IMAGE_TAG: ${{ needs.verify-release.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.verify-release.outputs.image_digest }}
         run: |
+          set -euo pipefail
+          umask 077
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_deploy"
           chmod 600 "$HOME/.ssh/id_deploy"
@@ -54,22 +85,118 @@ jobs:
 
           ssh -i "$HOME/.ssh/id_deploy" -p "${DEPLOY_PORT:-22}" -o StrictHostKeyChecking=yes -o BatchMode=yes \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "DEPLOY_DIR='${DEPLOY_DIR}' IMAGE_TAG='${IMAGE_TAG}' bash -s" <<'REMOTE'
+            "DEPLOY_DIR='${DEPLOY_DIR}' IMAGE_TAG='${IMAGE_TAG}' IMAGE_DIGEST='${IMAGE_DIGEST}' bash -s" <<'REMOTE'
           set -euo pipefail
+          umask 077
           cd "$DEPLOY_DIR"
-          PREV_TAG="$(grep -E '^IRONSCRIBE_IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2 || true)"
-          if grep -qE '^IRONSCRIBE_IMAGE_TAG=' .env 2>/dev/null; then
-            sed -i "s/^IRONSCRIBE_IMAGE_TAG=.*/IRONSCRIBE_IMAGE_TAG=${IMAGE_TAG}/" .env
-          else
-            printf '\nIRONSCRIBE_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
+
+          DC=(docker compose)
+          if [ -f compose.prod.yml ] && [ ! -f compose.yml ] && [ ! -f docker-compose.yml ]; then
+            DC=(docker compose -f compose.prod.yml)
           fi
-          docker compose pull
-          if ! docker compose up -d --wait; then
-            echo "Deploy failed, rolling back to ${PREV_TAG:-previous}"
-            if [ -n "$PREV_TAG" ]; then
-              sed -i "s/^IRONSCRIBE_IMAGE_TAG=.*/IRONSCRIBE_IMAGE_TAG=${PREV_TAG}/" .env
-              docker compose pull && docker compose up -d --wait
+
+          PREV_TAG="$(grep -E '^IRONSCRIBE_IMAGE_TAG=' .env 2>/dev/null | cut -d= -f2- || true)"
+          PREV_DIGEST="$(grep -E '^IRONSCRIBE_IMAGE_DIGEST=' .env 2>/dev/null | cut -d= -f2- || true)"
+
+          update_env() {
+            local key="$1" val="$2"
+            if grep -qE "^${key}=" .env 2>/dev/null; then
+              sed -i "s|^${key}=.*|${key}=${val}|" .env
+            else
+              printf '\n%s=%s\n' "$key" "$val" >> .env
             fi
+          }
+
+          restore_prev_env() {
+            if [ -n "$PREV_TAG" ]; then
+              update_env "IRONSCRIBE_IMAGE_TAG" "$PREV_TAG"
+            fi
+            if [ -n "$PREV_DIGEST" ]; then
+              update_env "IRONSCRIBE_IMAGE_DIGEST" "$PREV_DIGEST"
+            fi
+          }
+
+          # Pull and verify the new image BEFORE stopping the running container (zero downtime on pull failure).
+          update_env "IRONSCRIBE_IMAGE_TAG" "$IMAGE_TAG"
+          update_env "IRONSCRIBE_IMAGE_DIGEST" "$IMAGE_DIGEST"
+          if ! "${DC[@]}" pull; then
+            echo "Image pull failed; keeping current container untouched."
+            restore_prev_env
             exit 1
           fi
+
+          IMAGE_REF="$("${DC[@]}" config --images | head -n 1 || true)"
+          if [ -n "$IMAGE_REF" ]; then
+            PULLED_DIGESTS="$(docker image inspect --format '{{join .RepoDigests "\n"}}' "$IMAGE_REF" 2>/dev/null || true)"
+            if ! printf '%s\n' "$PULLED_DIGESTS" | grep -Fq "@${IMAGE_DIGEST}"; then
+              echo "Pulled image digest mismatch for ${IMAGE_REF}: expected ${IMAGE_DIGEST}"
+              restore_prev_env
+              exit 1
+            fi
+          fi
+
+          BACKUP_DIR="$DEPLOY_DIR/backups"
+          mkdir -p "$BACKUP_DIR"
+          BACKUP_FILE=""
+          BACKUP_MODE=""
+          SVC_ID="$("${DC[@]}" ps -q | head -n 1 || true)"
+
+          rollback() {
+            trap - ERR
+            set +e
+            echo "Deploy failed, rolling back to ${PREV_TAG:-previous}"
+            "${DC[@]}" stop || true
+            if [ -n "$BACKUP_FILE" ] && [ -f "$BACKUP_FILE" ]; then
+              if [ "$BACKUP_MODE" = "bind" ] && [ -f "$DEPLOY_DIR/data/ironscribe.db" ]; then
+                rm -f "$DEPLOY_DIR/data/ironscribe.db-wal" "$DEPLOY_DIR/data/ironscribe.db-shm"
+                # Overwrite in place to preserve 65532:65532 inode ownership.
+                cat "$BACKUP_FILE" > "$DEPLOY_DIR/data/ironscribe.db"
+              elif [ "$BACKUP_MODE" = "volume" ] && [ -n "$SVC_ID" ]; then
+                docker cp "$BACKUP_FILE" "${SVC_ID}:/data/ironscribe.db"
+              fi
+            fi
+            restore_prev_env
+            if [ -n "$PREV_TAG" ]; then
+              "${DC[@]}" pull && "${DC[@]}" up -d --wait --wait-timeout 180
+            fi
+            exit 1
+          }
+
+          # Stop running container cleanly so SQLite WAL checkpoints before pre-deploy backup.
+          "${DC[@]}" stop || true
+          trap 'rollback' ERR
+
+          if [ -f "$DEPLOY_DIR/data/ironscribe.db" ]; then
+            BACKUP_MODE="bind"
+            BACKUP_FILE="$BACKUP_DIR/ironscribe-${PREV_TAG:-prev}-$(date -u +%Y%m%dT%H%M%SZ).db"
+            if command -v sqlite3 >/dev/null 2>&1; then
+              sqlite3 "$DEPLOY_DIR/data/ironscribe.db" ".backup '${BACKUP_FILE}'"
+            else
+              cp "$DEPLOY_DIR/data/ironscribe.db" "$BACKUP_FILE"
+            fi
+          elif [ -n "$SVC_ID" ]; then
+            BACKUP_FILE="$BACKUP_DIR/ironscribe-${PREV_TAG:-prev}-$(date -u +%Y%m%dT%H%M%SZ).db"
+            if docker cp "${SVC_ID}:/data/ironscribe.db" "$BACKUP_FILE" 2>/dev/null; then
+              BACKUP_MODE="volume"
+            else
+              rm -f "$BACKUP_FILE"
+              BACKUP_FILE=""
+            fi
+          fi
+
+          "${DC[@]}" up -d --wait --wait-timeout 180
+
+          SVC="$("${DC[@]}" ps --services --status running | head -n 1 || true)"
+          if [ -n "$SVC" ]; then
+            "${DC[@]}" exec -T "$SVC" /usr/local/bin/ironscribe --healthcheck
+          fi
+
+          trap - ERR
+          # Prune old backups (>14 days) and stale images only after healthcheck passes.
+          find "$BACKUP_DIR" -maxdepth 1 -type f -name 'ironscribe-*.db' -mtime +14 -delete || true
+          docker image prune -f --filter 'until=336h' || true
           REMOTE
+
+      - name: Cleanup temporary SSH key
+        if: always()
+        run: rm -f "$HOME/.ssh/id_deploy" "$HOME/.ssh/known_hosts"

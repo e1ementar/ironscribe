@@ -2,29 +2,43 @@ services:
   ironscribe-sqlite:
     build: .
     profiles: ["sqlite"]
+    init: true
+    stop_grace_period: 30s
     env_file:
       - .env
     environment:
       DATABASE_BACKEND: sqlite
       DATABASE_URL: sqlite:///data/ironscribe.db?mode=rwc
+      METRICS_BIND: 0.0.0.0:9096
+    ports:
+      - "127.0.0.1:9096:9096"
     volumes:
       - ironscribe_data:/data
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   postgres:
     image: postgres:19-alpine
     profiles: ["postgres"]
+    networks:
+      - db_internal
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-ironscribe}
       POSTGRES_USER: ${POSTGRES_USER:-ironscribe}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -32,11 +46,33 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   ironscribe-postgres:
     build: .
     profiles: ["postgres"]
+    init: true
+    stop_grace_period: 30s
+    networks:
+      - default
+      - db_internal
     depends_on:
       postgres:
         condition: service_healthy
@@ -44,15 +80,29 @@ services:
       - .env
     environment:
       DATABASE_BACKEND: postgres
-      DATABASE_URL: postgres://${POSTGRES_USER:-ironscribe}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ironscribe}
+      DATABASE_URL: postgres://${POSTGRES_USER:-ironscribe}:${POSTGRES_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-ironscribe}
+      METRICS_BIND: 0.0.0.0:9096
+    ports:
+      - "127.0.0.1:9097:9096"
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:noexec,nosuid,nodev
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
+
+networks:
+  db_internal:
+    internal: true
 
 volumes:
   ironscribe_data:

@@ -6,16 +6,21 @@ pub mod cleanup;
 pub mod releases;
 pub mod target;
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use dnd_telemetry::Metrics;
 use serde_json::Value;
-use teloxide::{Bot, RequestError};
+use teloxide::adaptors::Throttle;
+use teloxide::adaptors::throttle::Limits;
+use teloxide::prelude::RequesterExt as _;
+use teloxide::{Bot, RequestError, requests::ResponseResult};
 use tg_raw::{ButtonAppearance, ButtonPolicy, ButtonStyle, RawObserver, StyledBot, TgRaw};
 
-/// Primary Telegram bot type wrapped in `tg-raw::StyledBot` for Bot API 10.5
-/// styled and disabled inline buttons.
-pub type TgBot = StyledBot;
+/// Primary Telegram bot type: `teloxide` rate-limiting `Throttle` wrapping
+/// `tg-raw::StyledBot` for Bot API 10.5 styled and disabled inline buttons.
+pub type TgBot = Throttle<StyledBot>;
 
 /// Callback data prefixes used by [`IronscribeButtonPolicy`] to assign Bot API 10.5 styles.
 pub const CB_PREFIX_ROLL: &str = "r:";
@@ -80,7 +85,23 @@ impl RawObserver for MetricsRawObserver {
     }
 }
 
-/// Build the styled `TgBot` sharing one `reqwest::Client` between `teloxide::Bot` and `TgRaw`.
+/// Observe any outgoing Telegram Bot API call, recording latency, outcome, and 429 rate limits.
+pub async fn observe_tg<T>(
+    metrics: &Metrics,
+    method: &'static str,
+    fut: impl Future<Output = ResponseResult<T>>,
+) -> ResponseResult<T> {
+    let t0 = Instant::now();
+    let res = fut.await;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let is_429 = matches!(&res, Err(RequestError::RetryAfter(_)));
+    metrics.record_tg_api(method, res.is_ok(), elapsed, is_429);
+    res
+}
+
+/// Build the throttled, styled `TgBot` sharing one `reqwest::Client` between `teloxide::Bot` and `TgRaw`.
+///
+/// Must be called inside a Tokio runtime (spawns `teloxide::adaptors::Throttle` worker).
 #[must_use]
 pub fn build_styled_bot(
     bot_token: String,
@@ -94,5 +115,5 @@ pub fn build_styled_bot(
         Arc::new(MetricsRawObserver { metrics }),
     );
     let inner = Bot::with_client(bot_token, http_client);
-    StyledBot::new(inner, raw, Arc::new(IronscribeButtonPolicy))
+    StyledBot::new(inner, raw, Arc::new(IronscribeButtonPolicy)).throttle(Limits::default())
 }

@@ -24,9 +24,14 @@ COPY --from=builder /app/ironscribe /usr/local/bin/ironscribe
 ENV RUST_LOG=info
 ENV DATABASE_BACKEND=sqlite
 ENV DATABASE_URL=sqlite:///data/ironscribe.db?mode=rwc
+ENV METRICS_BIND=127.0.0.1:9096
 
-USER nonroot:nonroot
+USER 65532:65532
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 9096
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["/usr/local/bin/ironscribe", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/ironscribe"]

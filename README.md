@@ -2,35 +2,35 @@
 
 [Русская версия](README.ru.md) | [Project page](https://websanya.github.io/ironscribe/)
 
-Ironscribe is an open-source AI Dungeon Master bot for async D&D 5e games in Telegram chats, written in Rust. The language model handles narration and scene flavor, while a deterministic Rust engine owns dice rolls, turn deadlines, character state, and 2D tactical maps.
+Ironscribe is an open-source AI Dungeon Master bot for async D&D 5e games in Telegram chats, written in Rust. The language model narrates scenes and builds oneshot graphs, while a deterministic Rust engine owns dice rolls, turn windows, character sheets, and 2D tactical maps.
 
 ## Why it exists
 
-Most tabletop bots break down in real Telegram groups in two ways. Either the bot jumps into every casual message and floods the chat, or the LLM invents fake dice results and stalls the whole party waiting for one quiet player.
+Tabletop bots in real Telegram groups usually break in two ways. Either the bot jumps into casual chatter and floods the group, or the LLM invents fake dice results and stalls the whole party waiting on one quiet player.
 
-Ironscribe keeps Telegram Group Privacy enabled so players can discuss plans freely without triggering the bot. A player submits an action explicitly by replying to the current scene, sees the proposed check and failure stakes upfront, locks a real CSPRNG roll from Rust, and lets the window close on schedule or once everyone active is ready.
+Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely without triggering the bot. In groups, you commit an action by replying to the current scene; in direct messages, you can write actions directly. The bot shows the check, modifier breakdown, DC, failure stakes, and optional safe fallback before you click roll, locks a local CSPRNG roll from Rust, and closes the turn on schedule or once every active player is ready.
 
 ## What it does
 
-- Deterministic dice parser and CSPRNG roller (`1d20 [15] + 3 = 18`) with strict anti-DoS caps on dice count, sides, and expression length.
-- Async turn windows with 2h, 12h, and 24h presets, early close when all active players are ready, `/extend` for owners, and group voting where silence never counts as a vote.
-- Stakes-before-roll protocol where the bot confirms understood intent, check, DC, and worst-case failure cost before you click roll (and edits the stakes card in place if you edit your reply).
-- Safe `/pause` and `/resume` catch-ups so absent players never get punished or killed offscreen.
-- Epistemic episode summaries (`/summary`) separating observed facts, hypotheses, and open questions, plus `/export` to Markdown.
-- Pure-Rust 2D battlemap renderer (`dnd-map` on `tiny-skia`) with 5e distances, line of sight, cover, AoE templates, and `/map` PNG delivery in Telegram.
-- SRD 2014, SRD 2024, and Rules-Lite rulesets, concentration and reaction helpers, a 6-monster SRD bestiary, and JSON character import from Foundry VTT, D&D Beyond, and native Ironscribe exports.
-- Dual storage backends for SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN search), plus `XChaCha20-Poly1305` encryption for BYOK provider keys.
+- Deterministic dice parser and CSPRNG roller (`1d20 [15] + 3 = 18`) with anti-DoS caps on dice count, sides, and expression length.
+- Stakes-before-roll protocol with four outcomes (critical success, full success, success with a cost, failure), engine-computed modifiers from hero stats and conditions, edit-in-place stakes cards, and a `Safe` button when a no-roll path exists.
+- Async turn windows (2h, 12h, or 24h) with early close, 1-hour deadline reminders, `/extend` for owners, safe `/pause` and `/resume` catch-ups, AFK auto-pause, and group voting where silence never counts as a vote.
+- Two-stage procedural oneshot generator (`/new_oneshot [theme | starter]`) with scenario memory, Chekhov's gun story hooks, themed pregen heroes, and a bundled 5-scene starter adventure.
+- Epistemic episode summaries (`/summary`) separating pinned clues/leads from facts, hypotheses, and open questions, plus `/export` to Markdown.
+- Pure-Rust 2D battlemap renderer (`dnd-map` on `tiny-skia`) with 5e distances, line of sight, cover, AoE templates, Latin/Cyrillic 3x5 glyphs, and `/map` PNG delivery.
+- Telegram Bot API 10.5 styled and disabled inline buttons (`tg-raw`), rate-limited `Throttle` delivery, Forum Topics (`/topic`), group-to-supergroup migration, and automatic service-message cleanup (`/cleanup`).
+- Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, JSON logs for Loki, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.1
+## Non-goals in v0.11
 
-- No Telegram Mini App UI yet (planned for Phase 3).
-- No voice-to-text transcription or automated image generation inside live chats.
-- No private whisper channels or hidden GM-only rolls in group chats.
-- No non-SRD proprietary D&D content (all bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
+- No Telegram Mini App UI yet.
+- No voice-to-text transcription or live image generation inside chats.
+- No private GM whisper channels or hidden rolls in group chats.
+- No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
 ## Quick start
 
-Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL_DM` (any OpenAI-compatible API works, including OpenRouter, Google AI Studio, or local Ollama with `LLM_ALLOW_PRIVATE_URLS=true`).
+Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL_DM` (any OpenAI-compatible API works, including Google AI Studio, OpenRouter, OpenAI, or local Ollama with `LLM_ALLOW_PRIVATE_URLS=true`). Optionally set `LLM_MODEL_ROUTER` for faster stakes routing, `HTTPS_PROXY` / `TELEGRAM_PROXY` for outbound proxies, and `ADMIN_STATS_TOKEN` if you connect Grafana Infinity.
 
 Run with Docker Compose (SQLite profile):
 
@@ -46,7 +46,7 @@ Or run with PostgreSQL 19:
 docker compose --profile postgres up -d
 ```
 
-Or build from source (Rust 1.88+):
+Or build from source (Rust 1.94+):
 
 ```bash
 cargo build --release --locked -p dnd-app
@@ -56,26 +56,32 @@ set -a && source .env && set +a
 
 ## Telegram commands
 
-- `/start` shows the quick guide and confirms Group Privacy rules.
-- `/new_oneshot` starts the bundled 5-scene starter adventure and opens the first action window.
-- `/join` joins the active party with a level-1 pregen hero (or use the inline buttons).
-- `/status` prints the current window scoreboard and remaining time.
-- `/summary` shows the latest episode summary with epistemic tags.
-- `/map` renders and sends the current tactical battlemap as a PNG image.
-- `/pause` and `/resume` pause your hero safely and generate a short catch-up on return.
-- `/extend` adds 6 hours to the active window deadline (owner or Co-DM).
-- `/export` sends the campaign state, heroes, and latest summary as a Markdown file.
+- `/start` shows the quick guide (tailored for groups vs direct messages) and supports deep-link payloads.
+- `/rules` or `/help` prints the plain-language gameplay guide.
+- `/new_oneshot [theme | starter]` generates a new adventure or launches the bundled starter oneshot.
+- `/join [class]` opens the class picker keyboard or joins directly (`fighter`, `rogue`, `cleric`, `wizard`).
+- `/hero` shows your hero sheet (class, HP, AC, conditions, modifiers, and inventory) and `/rename <name>` renames your hero.
+- `/status` prints who already acted and how much time remains.
+- `/summary` shows pinned clues, active leads, and episode facts.
+- `/map` renders and sends the current tactical battlemap as PNG.
+- `/pause` and `/resume` pause your hero safely and deliver a short catch-up on return.
+- `/extend` adds 6 hours to the active turn deadline (campaign owner or Co-DM).
+- `/export` sends heroes, episode summary, and narrative chronicle as a Markdown file.
+- `/cleanup [seconds | off]` configures automatic deletion of service messages (group admins).
+- `/topic` binds the active party to the current Forum Topic.
+- `/changelog`, `/changelog_post`, and `/changelog_status` show recent release notes and toggle release announcements.
 
 ## Workspace layout
 
 - `crates/dnd-domain` holds core models, dice parser, scenario graph, turn windows, and epistemic memory types.
 - `crates/dnd-rules` implements SRD 2014, SRD 2024, Rules-Lite, pregens, combat rules, SRD bestiary, and JSON importers.
-- `crates/dnd-storage` provides SQLite and PostgreSQL 19 repositories with migrations and full-text search.
-- `crates/dnd-ai` wraps OpenAI-compatible providers, SSRF guards, thinking-model `extra_content` passthrough, and `XChaCha20-Poly1305` key encryption.
-- `crates/dnd-engine` coordinates turn windows, stakes proposals, deterministic rolls, and strict tool-calling loops.
+- `crates/dnd-storage` provides SQLite and PostgreSQL 19 repositories with migrations, atomic turn commits, outbox claims, and full-text search.
+- `crates/dnd-ai` wraps OpenAI-compatible providers, DNS/host SSRF guards, thinking-model `extra_content` passthrough, and `XChaCha20-Poly1305` key encryption.
+- `crates/dnd-engine` coordinates turn windows, procedural scenario generation, stakes proposals, deterministic rolls, and strict tool-calling loops.
 - `crates/dnd-map` handles 2D grids, line of sight, cover, AoE templates, and pure-Rust PNG rendering.
-- `crates/dnd-telegram` runs the `teloxide` bot adapter and background deadline sweeper.
-- `crates/dnd-app` ships the `ironscribe` CLI binary.
+- `crates/dnd-telemetry` serves OpenMetrics `/metrics`, `/healthz`, fail-closed `/admin/stats`, structured Loki JSON logs with `trace_id`, OTel traces, and Sentry reporting.
+- `crates/dnd-telegram` runs the throttled `teloxide` + `tg-raw` bot adapter, outbox delivery, deadline reminders, and sweeper.
+- `crates/dnd-app` ships the `ironscribe` binary (including `--migrate-only` and `--healthcheck`).
 
 ## Security and licensing
 

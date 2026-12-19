@@ -1,6 +1,6 @@
 {
   "uid": "ironscribe-prometheus",
-  "title": "Ironscribe — Prometheus / OpenMetrics",
+  "title": "Ironscribe Prometheus / OpenMetrics",
   "tags": [
     "ironscribe",
     "dnd",
@@ -9,7 +9,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "templating": {
     "list": [
@@ -26,251 +26,134 @@
       "id": 1,
       "type": "row",
       "title": "Business & State Gauges",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
     },
     {
       "id": 2,
       "type": "stat",
       "title": "Active Chats",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 0,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_chats{status=\"active\"}"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 3, "x": 0, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_chats{status=\"active\"}" }]
     },
     {
       "id": 3,
       "type": "stat",
       "title": "Active 24h",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 3,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_chats_active{window=\"H24\"}"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_chats_active{window=\"H24\"}" }]
     },
     {
       "id": 4,
       "type": "stat",
       "title": "Zero-Turn Chats",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 6,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_chats_zero_turns"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 2, "x": 6, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_chats_zero_turns" }]
     },
     {
       "id": 5,
       "type": "stat",
       "title": "Campaigns",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 9,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_campaigns"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 2, "x": 8, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_campaigns" }]
     },
     {
       "id": 6,
       "type": "stat",
       "title": "Resolved Turns",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 12,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_resolved_turns"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 2, "x": 10, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_resolved_turns" }]
     },
     {
       "id": 7,
       "type": "stat",
       "title": "Open Windows",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 15,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_open_windows"
-        }
-      ]
+      "gridPos": { "h": 4, "w": 2, "x": 12, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_open_windows" }]
     },
     {
       "id": 8,
       "type": "stat",
       "title": "Outbox Pending",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 18,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 4, "w": 2, "x": 14, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_outbox_pending_rows" }]
+    },
+    {
+      "id": 24,
+      "type": "stat",
+      "title": "Outbox Dead",
+      "gridPos": { "h": 4, "w": 2, "x": 16, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_outbox_pending_rows"
-        }
-      ]
+      "targets": [{ "refId": "A", "expr": "ironscribe_outbox_dead_rows" }]
     },
     {
       "id": 9,
       "type": "stat",
       "title": "LLM In-Flight",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 21,
-        "y": 1
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 4, "w": 3, "x": 18, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "expr": "ironscribe_llm_inflight" }]
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "LLM Error Streak",
+      "gridPos": { "h": 4, "w": 3, "x": 21, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 2 },
+              { "color": "red", "value": 5 }
+            ]
+          }
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "ironscribe_llm_inflight"
-        }
-      ]
+      "targets": [{ "refId": "A", "expr": "ironscribe_llm_consecutive_errors" }]
     },
     {
       "id": 10,
       "type": "row",
-      "title": "LLM & Turn Resolution Performance",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 5
-      }
+      "title": "LLM & Cost Performance",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }
     },
     {
       "id": 11,
       "type": "timeseries",
       "title": "LLM Duration p95 (s) by Stage",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 6
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        }
-      },
+      "gridPos": { "h": 8, "w": 7, "x": 0, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
       "targets": [
         {
           "refId": "A",
@@ -283,16 +166,8 @@
       "id": 12,
       "type": "timeseries",
       "title": "LLM Requests/s by Stage & Outcome",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 6
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 8, "w": 6, "x": 7, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "targets": [
         {
           "refId": "A",
@@ -305,16 +180,8 @@
       "id": 13,
       "type": "timeseries",
       "title": "LLM Tokens/s by Direction",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 6
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 8, "w": 6, "x": 13, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "targets": [
         {
           "refId": "A",
@@ -324,35 +191,36 @@
       ]
     },
     {
+      "id": 26,
+      "type": "stat",
+      "title": "Estimated LLM Cost (USD, range)",
+      "gridPos": { "h": 8, "w": 5, "x": 19, "y": 6 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": { "unit": "currencyUSD", "decimals": 4 }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "range": false,
+          "expr": "sum(increase(ironscribe_llm_cost_usd_micros_total[$__range])) / 1000000"
+        }
+      ]
+    },
+    {
       "id": 20,
       "type": "row",
       "title": "Engine, Storage, Telegram & Dice Fairness",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 14
-      }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
     },
     {
       "id": 21,
       "type": "timeseries",
       "title": "Turn Resolution p95 & Sweeper Tick p95 (s)",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 15
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s"
-        }
-      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
       "targets": [
         {
           "refId": "A",
@@ -367,19 +235,41 @@
       ]
     },
     {
+      "id": 27,
+      "type": "timeseries",
+      "title": "DB Query Latency p95 (s) by Op",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, op) (rate(ironscribe_db_query_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{op}}"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Telegram API Latency p95 (s) by Method",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 15 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(ironscribe_tg_api_duration_seconds_bucket[5m])))",
+          "legendFormat": "{{method}}"
+        }
+      ]
+    },
+    {
       "id": 22,
       "type": "timeseries",
       "title": "DB Conflicts / Busy & Telegram 429",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 15
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "targets": [
         {
           "refId": "A",
@@ -402,21 +292,30 @@
       "id": 23,
       "type": "barchart",
       "title": "d20 Face Distribution",
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 15
-      },
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "transformations": [
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              { "targetField": "face", "destinationType": "number" }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [{ "field": "face", "desc": false }]
+          }
+        }
+      ],
       "targets": [
         {
           "refId": "A",
           "expr": "sum by (face) (ironscribe_d20_faces_total)",
-          "legendFormat": "{{face}}"
+          "instant": true,
+          "format": "table"
         }
       ]
     }

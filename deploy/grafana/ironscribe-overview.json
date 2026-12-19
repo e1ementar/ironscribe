@@ -1,16 +1,17 @@
 {
   "uid": "ironscribe-overview",
-  "title": "Ironscribe — Overview (Infinity + Loki)",
+  "title": "Ironscribe Overview (Infinity + Loki + Tempo)",
   "tags": [
     "ironscribe",
     "dnd",
     "telegram",
     "loki",
-    "infinity"
+    "infinity",
+    "tempo"
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "30s",
   "templating": {
     "list": [
@@ -27,12 +28,20 @@
         "label": "Loki"
       },
       {
+        "name": "DS_TEMPO",
+        "type": "datasource",
+        "query": "tempo",
+        "label": "Tempo"
+      },
+      {
         "name": "stats_url",
-        "type": "textbox",
+        "type": "constant",
+        "hide": 2,
         "label": "Stats URL",
+        "query": "http://127.0.0.1:9096/admin/stats",
         "current": {
-          "value": "http://ironscribe:9096/admin/stats",
-          "text": "http://ironscribe:9096/admin/stats"
+          "value": "http://127.0.0.1:9096/admin/stats",
+          "text": "http://127.0.0.1:9096/admin/stats"
         }
       },
       {
@@ -51,43 +60,45 @@
       "id": 1,
       "type": "row",
       "title": "Business KPIs (/admin/stats)",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 0
-      }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
     },
     {
       "id": 2,
       "type": "stat",
       "title": "Active Chats",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 0,
-        "y": 1
-      },
+      "gridPos": { "h": 4, "w": 3, "x": 0, "y": 1 },
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
         "uid": "${DS_INFINITY}"
       },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^active_chats$/",
+          "values": false
         }
       },
+      "fieldConfig": { "defaults": { "unit": "short" } },
       "targets": [
         {
           "refId": "A",
           "type": "json",
           "source": "url",
+          "parser": "backend",
           "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "active_chats",
-          "columns": []
+          "url_options": { "method": "GET" },
+          "root_selector": "",
+          "columns": [
+            { "selector": "active_chats", "text": "active_chats", "type": "number" },
+            { "selector": "chats_active_24h", "text": "chats_active_24h", "type": "number" },
+            { "selector": "chats_active_7d", "text": "chats_active_7d", "type": "number" },
+            { "selector": "chats_zero_turns", "text": "chats_zero_turns", "type": "number" },
+            { "selector": "total_campaigns", "text": "total_campaigns", "type": "number" },
+            { "selector": "total_resolved_turns", "text": "total_resolved_turns", "type": "number" },
+            { "selector": "open_windows", "text": "open_windows", "type": "number" },
+            { "selector": "outbox_pending", "text": "outbox_pending", "type": "number" },
+            { "selector": "outbox_dead", "text": "outbox_dead", "type": "number" }
+          ]
         }
       ]
     },
@@ -95,272 +106,163 @@
       "id": 3,
       "type": "stat",
       "title": "Active 24h",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 3,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^chats_active_24h$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "chats_active_24h",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 4,
       "type": "stat",
       "title": "Active 7d",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 6,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 3, "x": 6, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^chats_active_7d$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "chats_active_7d",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 5,
       "type": "stat",
       "title": "Zero-Turn Chats",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 9,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 3, "x": 9, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^chats_zero_turns$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "chats_zero_turns",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 6,
       "type": "stat",
       "title": "Campaigns",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 12,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 3, "x": 12, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^total_campaigns$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "total_campaigns",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 7,
       "type": "stat",
       "title": "Resolved Turns",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 15,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 3, "x": 15, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^total_resolved_turns$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "total_resolved_turns",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 8,
       "type": "stat",
       "title": "Open Windows",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 18,
-        "y": 1
-      },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short"
+      "gridPos": { "h": 4, "w": 2, "x": 18, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^open_windows$/",
+          "values": false
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "open_windows",
-          "columns": []
-        }
-      ]
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 9,
       "type": "stat",
       "title": "Outbox Pending",
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 21,
-        "y": 1
+      "gridPos": { "h": 4, "w": 2, "x": 20, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^outbox_pending$/",
+          "values": false
+        }
       },
-      "datasource": {
-        "type": "yesoreyeram-infinity-datasource",
-        "uid": "${DS_INFINITY}"
+      "fieldConfig": { "defaults": { "unit": "short" } },
+      "targets": [{ "refId": "A", "panelId": 2 }]
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "Outbox Dead",
+      "gridPos": { "h": 4, "w": 2, "x": 22, "y": 1 },
+      "datasource": { "type": "datasource", "uid": "-- Dashboard --" },
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "/^outbox_dead$/",
+          "values": false
+        }
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
         }
       },
-      "targets": [
-        {
-          "refId": "A",
-          "type": "json",
-          "source": "url",
-          "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
-          "root_selector": "outbox_pending",
-          "columns": []
-        }
-      ]
+      "targets": [{ "refId": "A", "panelId": 2 }]
     },
     {
       "id": 10,
       "type": "row",
       "title": "LLM Latency, Cost & Errors (Loki ironscribe::llm)",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 5
-      }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 }
     },
     {
       "id": 11,
       "type": "timeseries",
       "title": "LLM Latency p50 / p95 (ms)",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 6
-      },
-      "datasource": {
-        "type": "loki",
-        "uid": "${DS_LOKI}"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ms"
-        }
-      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
       "targets": [
         {
           "refId": "A",
-          "expr": "quantile_over_time(0.50, {job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap duration_ms [$__interval]) by (stage)",
+          "expr": "quantile_over_time(0.50, {job=\"$loki_job\"} | json target, stage, duration_ms | __error__=\"\" | target=\"ironscribe::llm\" | unwrap duration_ms [$__interval]) by (stage)",
           "legendFormat": "p50 {{stage}}"
         },
         {
           "refId": "B",
-          "expr": "quantile_over_time(0.95, {job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap duration_ms [$__interval]) by (stage)",
+          "expr": "quantile_over_time(0.95, {job=\"$loki_job\"} | json target, stage, duration_ms | __error__=\"\" | target=\"ironscribe::llm\" | unwrap duration_ms [$__interval]) by (stage)",
           "legendFormat": "p95 {{stage}}"
         }
       ]
@@ -369,26 +271,16 @@
       "id": 12,
       "type": "stat",
       "title": "Estimated LLM Cost (USD, range)",
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 12,
-        "y": 6
-      },
-      "datasource": {
-        "type": "loki",
-        "uid": "${DS_LOKI}"
-      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 6 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
       "fieldConfig": {
-        "defaults": {
-          "unit": "currencyUSD",
-          "decimals": 4
-        }
+        "defaults": { "unit": "currencyUSD", "decimals": 4 }
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap est_cost_micros [$__range])) / 1000000"
+          "queryType": "instant",
+          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json target, est_cost_micros | __error__=\"\" | target=\"ironscribe::llm\" | unwrap est_cost_micros [$__range])) / 1000000"
         }
       ]
     },
@@ -396,77 +288,56 @@
       "id": 13,
       "type": "timeseries",
       "title": "LLM Calls by Stage & Outcome",
-      "gridPos": {
-        "h": 4,
-        "w": 6,
-        "x": 18,
-        "y": 6
-      },
-      "datasource": {
-        "type": "loki",
-        "uid": "${DS_LOKI}"
-      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 6 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (stage, ok) (count_over_time({job=\"$loki_job\"} | json | target=\"ironscribe::llm\" [$__interval]))",
-          "legendFormat": "{{stage}} ok={{ok}}"
+          "expr": "sum by (stage, ok, error_kind) (count_over_time({job=\"$loki_job\"} | json target, stage, ok, error_kind | __error__=\"\" | target=\"ironscribe::llm\" [$__interval]))",
+          "legendFormat": "{{stage}} ok={{ok}} {{error_kind}}"
         }
       ]
     },
     {
       "id": 14,
       "type": "timeseries",
-      "title": "LLM Tokens (Input / Cached / Output)",
-      "gridPos": {
-        "h": 4,
-        "w": 12,
-        "x": 12,
-        "y": 10
-      },
-      "datasource": {
-        "type": "loki",
-        "uid": "${DS_LOKI}"
-      },
+      "title": "LLM Tokens (Input / Cached / Output / Reasoning)",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 10 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap input_tokens [$__interval]))",
+          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json target, input_tokens | __error__=\"\" | target=\"ironscribe::llm\" | unwrap input_tokens [$__interval]))",
           "legendFormat": "input"
         },
         {
           "refId": "B",
-          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap cached_tokens [$__interval]))",
+          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json target, cached_tokens | __error__=\"\" | target=\"ironscribe::llm\" | unwrap cached_tokens [$__interval]))",
           "legendFormat": "cached"
         },
         {
           "refId": "C",
-          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json | target=\"ironscribe::llm\" | unwrap output_tokens [$__interval]))",
+          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json target, output_tokens | __error__=\"\" | target=\"ironscribe::llm\" | unwrap output_tokens [$__interval]))",
           "legendFormat": "output"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(sum_over_time({job=\"$loki_job\"} | json target, reasoning_tokens | __error__=\"\" | target=\"ironscribe::llm\" | unwrap reasoning_tokens [$__interval]))",
+          "legendFormat": "reasoning"
         }
       ]
     },
     {
       "id": 20,
       "type": "row",
-      "title": "Chats & Campaigns (/admin/stats)",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 14
-      }
+      "title": "Chats, Campaigns & 7d LLM Spend (/admin/stats)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 }
     },
     {
       "id": 21,
       "type": "table",
       "title": "Chats",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 15
-      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 15 },
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
         "uid": "${DS_INFINITY}"
@@ -476,12 +347,20 @@
           "refId": "A",
           "type": "json",
           "source": "url",
+          "parser": "backend",
           "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
+          "url_options": { "method": "GET" },
           "root_selector": "chats",
-          "columns": []
+          "columns": [
+            { "selector": "chat_id", "text": "Chat ID", "type": "number" },
+            { "selector": "chat_type", "text": "Type", "type": "string" },
+            { "selector": "title", "text": "Title", "type": "string" },
+            { "selector": "status", "text": "Status", "type": "string" },
+            { "selector": "turns_count", "text": "Turns", "type": "number" },
+            { "selector": "rolls_count", "text": "Rolls", "type": "number" },
+            { "selector": "commands_count", "text": "Commands", "type": "number" },
+            { "selector": "last_activity_ms", "text": "Last Activity", "type": "timestamp_epoch" }
+          ]
         }
       ]
     },
@@ -489,12 +368,7 @@
       "id": 22,
       "type": "table",
       "title": "Recent Campaigns",
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 15
-      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 15 },
       "datasource": {
         "type": "yesoreyeram-infinity-datasource",
         "uid": "${DS_INFINITY}"
@@ -504,44 +378,93 @@
           "refId": "A",
           "type": "json",
           "source": "url",
+          "parser": "backend",
           "url": "${stats_url}",
-          "url_options": {
-            "method": "GET"
-          },
+          "url_options": { "method": "GET" },
           "root_selector": "recent_campaigns",
-          "columns": []
+          "columns": [
+            { "selector": "name", "text": "Campaign", "type": "string" },
+            { "selector": "chat_id", "text": "Chat ID", "type": "number" },
+            { "selector": "turn", "text": "Turn", "type": "number" },
+            { "selector": "members_count", "text": "Players", "type": "number" },
+            { "selector": "ruleset", "text": "Ruleset", "type": "string" },
+            { "selector": "updated_at", "text": "Updated", "type": "string" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "table",
+      "title": "LLM Usage & Spend (Last 7 Days)",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 23 },
+      "datasource": {
+        "type": "yesoreyeram-infinity-datasource",
+        "uid": "${DS_INFINITY}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "type": "json",
+          "source": "url",
+          "parser": "backend",
+          "url": "${stats_url}",
+          "url_options": { "method": "GET" },
+          "root_selector": "llm_usage_7d",
+          "columns": [
+            { "selector": "day_utc", "text": "Day (UTC)", "type": "string" },
+            { "selector": "chat_id", "text": "Chat ID", "type": "number" },
+            { "selector": "model", "text": "Model", "type": "string" },
+            { "selector": "stage", "text": "Stage", "type": "string" },
+            { "selector": "calls", "text": "Calls", "type": "number" },
+            { "selector": "errors", "text": "Errors", "type": "number" },
+            { "selector": "input_tokens", "text": "Input", "type": "number" },
+            { "selector": "cached_tokens", "text": "Cached", "type": "number" },
+            { "selector": "output_tokens", "text": "Output", "type": "number" },
+            { "selector": "est_cost_micros", "text": "Cost (uUSD)", "type": "number" }
+          ]
         }
       ]
     },
     {
       "id": 30,
       "type": "row",
-      "title": "Business Event Stream (Loki ironscribe::biz)",
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 23
-      }
+      "title": "Business Event Stream & Traces (Loki -> Tempo)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 }
     },
     {
       "id": 31,
       "type": "logs",
       "title": "Business Events",
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 24
-      },
-      "datasource": {
-        "type": "loki",
-        "uid": "${DS_LOKI}"
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 31 },
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "fieldConfig": {
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "trace_id" },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open trace in Tempo",
+                    "url": "",
+                    "internal": {
+                      "datasourceUid": "${DS_TEMPO}",
+                      "datasourceName": "Tempo",
+                      "query": { "query": "${__value.raw}", "queryType": "traceId" }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "{job=\"$loki_job\"} | json | target=\"ironscribe::biz\""
+          "expr": "{job=\"$loki_job\"} | json | __error__=\"\" | target=\"ironscribe::biz\""
         }
       ]
     }

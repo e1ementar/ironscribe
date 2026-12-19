@@ -1,0 +1,14 @@
+target/
+.git/
+.github/
+site/
+docs/
+deploy/
+scripts/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+.DS_Store

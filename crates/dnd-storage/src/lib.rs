@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{Campaign, CampaignId, CharacterSheet, UserId};
-use dnd_domain::window::{ActionWindow, WindowKind, WindowStatus};
+use dnd_domain::window::{ActionWindow, WindowId, WindowKind, WindowStatus};
 use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -74,6 +74,8 @@ pub struct BusinessStats {
     pub total_campaigns: i64,
     pub open_windows: i64,
     pub outbox_pending: i64,
+    #[serde(default)]
+    pub outbox_dead: i64,
     pub total_characters: i64,
     pub total_events: i64,
     pub total_turns: i64,
@@ -82,6 +84,8 @@ pub struct BusinessStats {
     pub chats_truncated: bool,
     pub chats: Vec<BotChatRecord>,
     pub recent_campaigns: Vec<CampaignStatRow>,
+    #[serde(default)]
+    pub llm_usage_7d: Vec<LlmUsageRecord>,
 }
 
 /// Daily per-chat LLM usage counter for cost & quota calibration.
@@ -92,6 +96,8 @@ pub struct LlmUsageRecord {
     pub model: String,
     pub stage: String,
     pub calls: i64,
+    #[serde(default)]
+    pub errors: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
@@ -124,7 +130,8 @@ impl Default for ChatSettings {
 ///
 /// `id` is the window-scoped dedup key: enqueueing the same id twice is a
 /// no-op. Rows are retried by the outbox sweeper until `mark_delivery_succeeded`
-/// removes them; `mark_delivery_failed` bumps `attempts` and reschedules.
+/// writes a `delivered` tombstone (pruned after retention); `mark_delivery_failed`
+/// bumps `attempts` and reschedules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingDelivery {
     pub id: String,
@@ -134,6 +141,33 @@ pub struct PendingDelivery {
     pub payload_json: serde_json::Value,
     pub attempts: u32,
     pub next_attempt_at_ms: u64,
+    #[serde(default)]
+    pub sent_parts: u32,
+}
+
+/// Atomic commit bundle for closing a resolved window and opening the next one.
+#[derive(Debug, Clone)]
+pub struct TurnCommit {
+    pub campaign_id: CampaignId,
+    pub expected_campaign_version: i64,
+    /// Closing window with its stored `version`; persisted as `Closed` with `version + 1`.
+    pub closed_window: ActionWindow,
+    /// Optional next window to insert as `Open` in the same transaction.
+    pub next_window: Option<ActionWindow>,
+    pub updated_characters: Vec<CharacterSheet>,
+    pub events: Vec<(GameEvent, u64)>,
+    pub snapshot: Option<TurnSnapshot>,
+    pub episode_summary: Option<EpisodeSummary>,
+    pub updated_scenario: Option<dnd_domain::scenario::ScenarioGraph>,
+    pub outbox_delivery: Option<PendingDelivery>,
+    pub advance_turn: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnCommitResult {
+    pub campaign: Campaign,
+    pub closed_window: ActionWindow,
+    pub next_window: Option<ActionWindow>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -192,6 +226,12 @@ pub trait Storage: Send + Sync {
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>>;
     async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>>;
     async fn migrate_chat_id(&self, id: &CampaignId, new_chat_id: i64) -> Result<()>;
+    /// Atomically migrate all chat-scoped state (`campaigns`, `bot_chats`, `pending_deliveries`,
+    /// `llm_usage_daily`) when Telegram upgrades a basic group into a supergroup.
+    async fn migrate_chat(&self, old_chat_id: i64, new_chat_id: i64) -> Result<u64>;
+    /// Atomically commit window close, sheet updates, events, snapshot, summary,
+    /// campaign turn bump, optional next window, and optional outbox delivery.
+    async fn commit_turn_resolution(&self, commit: &TurnCommit) -> Result<TurnCommitResult>;
     async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()>;
     async fn list_characters(&self, campaign_id: &CampaignId) -> Result<Vec<CharacterSheet>>;
     async fn append_event(&self, event: &GameEvent, at_ms: u64) -> Result<u64>;
@@ -199,6 +239,12 @@ pub trait Storage: Send + Sync {
         &self,
         campaign_id: &CampaignId,
         after_seq: u64,
+        limit: i64,
+    ) -> Result<Vec<RecordedEvent>>;
+    /// Returns up to `limit` most recent events for `campaign_id`, ordered ascending by `seq`.
+    async fn list_recent_events(
+        &self,
+        campaign_id: &CampaignId,
         limit: i64,
     ) -> Result<Vec<RecordedEvent>>;
     async fn save_snapshot(&self, snapshot: &TurnSnapshot) -> Result<()>;
@@ -225,7 +271,29 @@ pub trait Storage: Send + Sync {
     /// Scene of the active window, or the latest completed window if play has stopped.
     async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>>;
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>>;
+    /// Open windows whose deadline is within `(now_ms, now_ms + horizon_ms]` and not yet reminded.
+    async fn list_windows_needing_reminder(
+        &self,
+        now_ms: u64,
+        horizon_ms: u64,
+    ) -> Result<Vec<ActionWindow>>;
     async fn close_open_windows_for_campaign(&self, campaign_id: &CampaignId) -> Result<u64>;
+    /// Atomically mark an open window as reminded before deadline without overwriting slots.
+    /// Returns `true` only if this call transitioned `reminded_before_deadline` from `false` to `true`.
+    async fn mark_window_reminded(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+    ) -> Result<bool>;
+    /// Atomically update `scoreboard_message_id` on an active window without overwriting slots.
+    async fn set_window_scoreboard_message(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        message_id: i32,
+    ) -> Result<bool>;
+    /// Clear persisted per-slot `stakes_message_id` on any active window (e.g. after chat migration).
+    async fn clear_window_stakes_messages(&self, campaign_id: &CampaignId) -> Result<()>;
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()>;
     async fn get_latest_episode_summary(
         &self,
@@ -233,6 +301,18 @@ pub trait Storage: Send + Sync {
     ) -> Result<Option<EpisodeSummary>>;
     async fn put_ui_callback(&self, cb: &UiCallback) -> Result<()>;
     async fn get_ui_callback(&self, token: &str, now_ms: u64) -> Result<Option<UiCallback>>;
+    async fn consume_ui_callback(
+        &self,
+        token: &str,
+        user: UserId,
+        expected_action_kind: &str,
+        now_ms: u64,
+    ) -> Result<Option<UiCallback>>;
+    async fn extend_window_callbacks(
+        &self,
+        campaign_id: &CampaignId,
+        new_expires_at_ms: u64,
+    ) -> Result<u64>;
     async fn consume_oneshot_confirmation(
         &self,
         token: &str,
@@ -276,8 +356,19 @@ pub trait Storage: Send + Sync {
         max_attempts: u32,
         limit: i64,
     ) -> Result<Vec<PendingDelivery>>;
-    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()>;
+    /// Atomically claim due pending deliveries by advancing their lease (`next_attempt_at_ms = now_ms + lease_ms`).
+    async fn claim_due_deliveries(
+        &self,
+        now_ms: u64,
+        lease_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>>;
+    async fn mark_delivery_progress(&self, id: &str, sent_parts: u32) -> Result<()>;
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()>;
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()>;
+    async fn mark_delivery_dead(&self, id: &str) -> Result<()>;
+    async fn prune_delivered_outbox(&self, older_than_ms: u64) -> Result<u64>;
     async fn save_campaign_scenario(
         &self,
         campaign_id: &CampaignId,
@@ -293,6 +384,9 @@ pub trait Storage: Send + Sync {
         limit: i64,
     ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>>;
     async fn record_llm_usage(&self, rec: &LlmUsageRecord) -> Result<()>;
+    async fn get_llm_usage_summary(&self, days: i64) -> Result<Vec<LlmUsageRecord>>;
+    /// Gracefully checkpoint (SQLite WAL truncate) and close database pools on shutdown.
+    async fn close(&self) -> Result<()>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {
@@ -331,6 +425,121 @@ pub(crate) const fn window_status_str(status: WindowStatus) -> &'static str {
         WindowStatus::Open => "open",
         WindowStatus::Closing => "closing",
         WindowStatus::Closed => "closed",
+    }
+}
+
+pub(crate) fn parse_window_status(raw: &str) -> Option<WindowStatus> {
+    match raw {
+        "open" => Some(WindowStatus::Open),
+        "closing" => Some(WindowStatus::Closing),
+        "closed" => Some(WindowStatus::Closed),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_turn_commit(commit: &TurnCommit) -> Result<()> {
+    let cid = &commit.campaign_id;
+    if &commit.closed_window.campaign_id != cid {
+        return Err(StorageError::TenantMismatch {
+            entity_id: commit.closed_window.id.0.clone(),
+        });
+    }
+    if let Some(next) = &commit.next_window
+        && &next.campaign_id != cid
+    {
+        return Err(StorageError::TenantMismatch {
+            entity_id: next.id.0.clone(),
+        });
+    }
+    for sheet in &commit.updated_characters {
+        if &sheet.campaign_id != cid {
+            return Err(StorageError::TenantMismatch {
+                entity_id: sheet.id.0.clone(),
+            });
+        }
+    }
+    for (event, _) in &commit.events {
+        if event.campaign_id() != cid {
+            return Err(StorageError::TenantMismatch {
+                entity_id: format!("event:{}", event.campaign_id().0),
+            });
+        }
+    }
+    if let Some(snapshot) = &commit.snapshot
+        && &snapshot.campaign_id != cid
+    {
+        return Err(StorageError::TenantMismatch {
+            entity_id: format!("snapshot:{}", snapshot.campaign_id.0),
+        });
+    }
+    if let Some(summary) = &commit.episode_summary
+        && &summary.campaign_id != cid
+    {
+        return Err(StorageError::TenantMismatch {
+            entity_id: summary.id.clone(),
+        });
+    }
+    if let Some(delivery) = &commit.outbox_delivery
+        && &delivery.campaign_id != cid
+    {
+        return Err(StorageError::TenantMismatch {
+            entity_id: delivery.id.clone(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_create_oneshot(
+    campaign: &Campaign,
+    hero: &CharacterSheet,
+    window: &ActionWindow,
+    previous: Option<&Campaign>,
+    replaced: Option<&ActionWindow>,
+) -> Result<()> {
+    if hero.campaign_id != campaign.id {
+        return Err(StorageError::TenantMismatch {
+            entity_id: hero.id.0.clone(),
+        });
+    }
+    if window.campaign_id != campaign.id {
+        return Err(StorageError::TenantMismatch {
+            entity_id: window.id.0.clone(),
+        });
+    }
+    if let Some(old) = replaced {
+        let Some(prev) = previous else {
+            return Err(StorageError::TenantMismatch {
+                entity_id: old.id.0.clone(),
+            });
+        };
+        if old.campaign_id != prev.id {
+            return Err(StorageError::TenantMismatch {
+                entity_id: old.id.0.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
+pub(crate) fn strip_nul_json(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.contains('\0') {
+                *s = s.replace('\0', "");
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                strip_nul_json(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                strip_nul_json(v);
+            }
+        }
+        _ => {}
     }
 }
 

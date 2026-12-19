@@ -28,6 +28,10 @@ allow = [
     "CDLA-Permissive-2.0",
     "BSL-1.0",
 ]
+exceptions = [
+    # Required transitively by teloxide's `throttle` adaptor (FSF Free/Libre permissive license).
+    { allow = ["WTFPL"], crate = "vecrem" },
+]
 
 [bans]
 multiple-versions = "allow"

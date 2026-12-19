@@ -68,6 +68,7 @@ mod tests {
         CompletionResponse {
             text: Some(text.to_string()),
             tool_calls: vec![],
+            finish_reason: None,
             input_tokens: 1,
             output_tokens: 2,
             cached_tokens: 0,
@@ -79,6 +80,7 @@ mod tests {
         CompletionRequest {
             model: model.to_string(),
             stage: LlmStage::DmResolve,
+            chat_id: None,
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: content.to_string(),
@@ -86,6 +88,7 @@ mod tests {
                 tool_calls: Vec::new(),
             }],
             tools: vec![],
+            tool_choice: None,
             max_tokens: 256,
             reasoning_effort: None,
         }
@@ -103,6 +106,7 @@ mod tests {
                     arguments: serde_json::json!({"sides": 20}),
                     extra_content: None,
                 }],
+                finish_reason: None,
                 input_tokens: 3,
                 output_tokens: 4,
                 cached_tokens: 0,

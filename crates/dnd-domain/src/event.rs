@@ -124,6 +124,11 @@ pub enum GameEvent {
         hook_id: Option<String>,
         outcome: String,
     },
+    CampaignFinished {
+        campaign_id: CampaignId,
+        outcome: String,
+        summary: String,
+    },
 }
 
 impl GameEvent {
@@ -146,7 +151,8 @@ impl GameEvent {
             | Self::DmNarrated { campaign_id, .. }
             | Self::ItemUsed { campaign_id, .. }
             | Self::LeadPlanted { campaign_id, .. }
-            | Self::LeadResolved { campaign_id, .. } => campaign_id,
+            | Self::LeadResolved { campaign_id, .. }
+            | Self::CampaignFinished { campaign_id, .. } => campaign_id,
         }
     }
 }

@@ -1,5 +1,6 @@
 //! SQLite backend: WAL mode, foreign keys on, FTS5 full-text search over lore.
 
+use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -7,42 +8,97 @@ use chrono::Utc;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{Campaign, CampaignId, CharacterId, CharacterSheet, TurnNumber, UserId};
-use dnd_domain::window::{ActionWindow, WindowStatus};
+use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowStatus};
 use sqlx::migrate::Migrator;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 
 use crate::{
-    LoreHit, PendingDelivery, Result, Storage, StorageError, UiCallback, to_i32, to_i64, to_u64,
-    window_kind_str, window_status_str, window_write_error,
+    LlmUsageRecord, LoreHit, PendingDelivery, Result, Storage, StorageError, TurnCommit,
+    TurnCommitResult, UiCallback, parse_window_status, to_i32, to_i64, to_u64,
+    validate_create_oneshot, validate_turn_commit, window_kind_str, window_status_str,
+    window_write_error,
 };
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations/sqlite");
 
 pub struct SqliteStorage {
-    pool: SqlitePool,
+    writer: SqlitePool,
+    reader: SqlitePool,
+}
+
+fn utc_now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 impl SqliteStorage {
     pub async fn new(database_url: &str) -> Result<Self> {
-        let path = database_url
-            .strip_prefix("sqlite://")
-            .or_else(|| database_url.strip_prefix("sqlite:"))
-            .unwrap_or(database_url);
-        let path = path.split('?').next().unwrap_or(path);
+        let trimmed = database_url.trim();
+        let is_memory = trimmed == ":memory:"
+            || trimmed == "sqlite::memory:"
+            || trimmed.contains("mode=memory");
 
-        let options = SqliteConnectOptions::new()
-            .filename(path)
+        let parsed_opts = if trimmed.starts_with("sqlite:") {
+            SqliteConnectOptions::from_str(trimmed)
+        } else {
+            SqliteConnectOptions::from_str(&format!("sqlite://{trimmed}"))
+        };
+        let writer_options = parsed_opts
+            .unwrap_or_else(|_| {
+                let path = trimmed
+                    .strip_prefix("sqlite://")
+                    .or_else(|| trimmed.strip_prefix("sqlite:"))
+                    .unwrap_or(trimmed);
+                let path = path.split('?').next().unwrap_or(path);
+                SqliteConnectOptions::new().filename(path)
+            })
             .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_secs(5))
             .create_if_missing(true);
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
+        let writer_pool_opts = if is_memory {
+            SqlitePoolOptions::new()
+                .min_connections(1)
+                .max_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+        } else {
+            SqlitePoolOptions::new().max_connections(1)
+        };
+        let writer = writer_pool_opts
+            .connect_with(writer_options.clone())
             .await?;
-        Ok(Self { pool })
+
+        let reader = if is_memory {
+            writer.clone()
+        } else {
+            let reader_options = writer_options.read_only(true).create_if_missing(false);
+            SqlitePoolOptions::new()
+                .max_connections(4)
+                .connect_with(reader_options)
+                .await?
+        };
+        Ok(Self { writer, reader })
     }
+
+    pub async fn close_pools(&self) {
+        self.reader.close().await;
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.writer)
+            .await;
+        self.writer.close().await;
+    }
+}
+
+fn sync_window_columns(mut w: ActionWindow, col_version: i64, col_status: &str) -> ActionWindow {
+    w.version = col_version;
+    if let Some(st) = parse_window_status(col_status) {
+        w.status = st;
+    }
+    w
 }
 
 #[derive(sqlx::FromRow)]
@@ -166,6 +222,7 @@ struct PendingDeliveryRow {
     payload_json: String,
     attempts: i64,
     next_attempt_at_ms: i64,
+    sent_parts: i64,
 }
 
 impl PendingDeliveryRow {
@@ -179,7 +236,42 @@ impl PendingDeliveryRow {
             attempts: u32::try_from(self.attempts)
                 .map_err(|_| StorageError::OutOfRange(i128::from(self.attempts)))?,
             next_attempt_at_ms: to_u64(self.next_attempt_at_ms)?,
+            sent_parts: u32::try_from(self.sent_parts)
+                .map_err(|_| StorageError::OutOfRange(i128::from(self.sent_parts)))?,
         })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct LlmUsageRow {
+    chat_id: i64,
+    day_utc: String,
+    model: String,
+    stage: String,
+    calls: i64,
+    errors: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cached_tokens: i64,
+    reasoning_tokens: i64,
+    est_cost_micros: i64,
+}
+
+impl LlmUsageRow {
+    fn into_domain(self) -> LlmUsageRecord {
+        LlmUsageRecord {
+            chat_id: self.chat_id,
+            day_utc: self.day_utc,
+            model: self.model,
+            stage: self.stage,
+            calls: self.calls,
+            errors: self.errors,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            est_cost_micros: self.est_cost_micros,
+        }
     }
 }
 
@@ -194,7 +286,7 @@ fn fts_match_query(query: &str) -> String {
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn migrate(&self) -> Result<()> {
-        MIGRATOR.run(&self.pool).await?;
+        MIGRATOR.run(&self.writer).await?;
         Ok(())
     }
 
@@ -205,10 +297,11 @@ impl Storage for SqliteStorage {
         let initiative_json = serde_json::to_string(&campaign.initiative_order)?;
         let active = campaign.active_character.as_ref().map(|c| c.0.clone());
 
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let stored_version: Option<i64> =
             sqlx::query_as::<_, VersionRow>("SELECT version FROM campaigns WHERE id = ?1")
                 .bind(&id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?
                 .map(|row| row.version);
 
@@ -222,24 +315,23 @@ impl Storage for SqliteStorage {
                 });
             }
             let new_version = campaign.version + 1;
+            // Note: `telegram_chat_id` and `telegram_thread_id` are updated exclusively via
+            // `migrate_chat_id`/`migrate_chat`/`set_campaign_thread_id` so stale in-memory
+            // Campaign copies can never overwrite a concurrent chat/topic change.
             let result = sqlx::query(
                 "UPDATE campaigns
-                    SET telegram_chat_id = ?2,
-                        telegram_thread_id = COALESCE(?3, telegram_thread_id),
-                        name = ?4,
-                        settings_json = ?5,
-                        owner_id = ?6,
-                        members_json = ?7,
-                        turn = ?8,
-                        version = ?9,
-                        initiative_json = ?10,
-                        active_character = ?11,
+                    SET name = ?2,
+                        settings_json = ?3,
+                        owner_id = ?4,
+                        members_json = ?5,
+                        turn = ?6,
+                        version = ?7,
+                        initiative_json = ?8,
+                        active_character = ?9,
                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                  WHERE id = ?1 AND version = ?12",
+                  WHERE id = ?1 AND version = ?10",
             )
             .bind(&id)
-            .bind(campaign.telegram_chat_id)
-            .bind(campaign.telegram_thread_id)
             .bind(&campaign.name)
             .bind(settings_json)
             .bind(campaign.owner.0)
@@ -249,7 +341,7 @@ impl Storage for SqliteStorage {
             .bind(initiative_json)
             .bind(active)
             .bind(campaign.version)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
             if result.rows_affected() == 0 {
                 return Err(StorageError::VersionConflict {
@@ -278,7 +370,7 @@ impl Storage for SqliteStorage {
             .bind(campaign.version)
             .bind(initiative_json)
             .bind(active)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
             if result.rows_affected() == 0 {
                 return Err(StorageError::VersionConflict {
@@ -289,6 +381,7 @@ impl Storage for SqliteStorage {
             }
             updated = false;
         }
+        tx.commit().await?;
 
         let mut campaign = campaign.clone();
         if updated {
@@ -307,7 +400,12 @@ impl Storage for SqliteStorage {
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        validate_create_oneshot(campaign, hero, window, previous, replaced)?;
+        let mut window_open = window.clone();
+        window_open.status = WindowStatus::Open;
+        window_open.closing_started_at_ms = None;
+
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let current: Option<(String, i64)> = sqlx::query_as(
             "SELECT id, version FROM campaigns WHERE telegram_chat_id = ?1
              ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -324,12 +422,13 @@ impl Storage for SqliteStorage {
         if let Some(old) = replaced {
             let mut closed = old.clone();
             closed.status = WindowStatus::Closed;
+            closed.closing_started_at_ms = None;
             closed.version += 1;
             let result = sqlx::query(
                 "UPDATE action_windows SET status = 'closed', window_json = ?1,
                      version = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                  WHERE id = ?3 AND campaign_id = ?4
-                   AND status = 'open' AND version = ?5",
+                   AND status IN ('open', 'closing') AND version = ?5",
             )
             .bind(serde_json::to_string(&closed)?)
             .bind(closed.version)
@@ -373,8 +472,8 @@ impl Storage for SqliteStorage {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
         )
         .bind(&hero.id.0)
         .bind(&hero.campaign_id.0)
@@ -383,16 +482,17 @@ impl Storage for SqliteStorage {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
         )
-        .bind(&window.id.0)
-        .bind(&window.campaign_id.0)
-        .bind(&window.scene_id)
-        .bind(window_kind_str(window.kind))
-        .bind(to_i64(window.deadline_ms)?)
-        .bind(window.version)
-        .bind(serde_json::to_string(window)?)
+        .bind(&window_open.id.0)
+        .bind(&window_open.campaign_id.0)
+        .bind(&window_open.scene_id)
+        .bind(window_kind_str(window_open.kind))
+        .bind(to_i64(window_open.opens_at_ms)?)
+        .bind(to_i64(window_open.deadline_ms)?)
+        .bind(window_open.version)
+        .bind(serde_json::to_string(&window_open)?)
         .execute(&mut *tx)
         .await?;
         let event = GameEvent::TurnStarted {
@@ -408,7 +508,7 @@ impl Storage for SqliteStorage {
             .await?;
         sqlx::query(
             "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(campaign_id) DO UPDATE SET
                 scenario_id = excluded.scenario_id,
                 version = excluded.version,
@@ -432,7 +532,7 @@ impl Storage for SqliteStorage {
               WHERE id = ?1",
         )
         .bind(id.0.clone())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
         row.map(CampaignRow::into_model).transpose()
     }
@@ -447,7 +547,7 @@ impl Storage for SqliteStorage {
               LIMIT 1",
         )
         .bind(chat_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
         row.map(CampaignRow::into_model).transpose()
     }
@@ -456,12 +556,13 @@ impl Storage for SqliteStorage {
         let result = sqlx::query(
             "UPDATE campaigns
                 SET telegram_chat_id = ?2,
+                    version = version + 1,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
               WHERE id = ?1",
         )
         .bind(id.0.clone())
         .bind(new_chat_id)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         if result.rows_affected() == 0 {
             return Err(StorageError::CampaignNotFound(id.0.clone()));
@@ -469,21 +570,340 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn migrate_chat(&self, old_chat_id: i64, new_chat_id: i64) -> Result<u64> {
+        if old_chat_id == new_chat_id {
+            return Ok(0);
+        }
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let camps = sqlx::query(
+            "UPDATE campaigns
+                SET telegram_chat_id = ?2,
+                    version = version + 1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE telegram_chat_id = ?1",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Merge or move bot_chats row into new_chat_id.
+        sqlx::query(
+            "INSERT INTO bot_chats
+                (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
+                 turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
+                 last_announced_version, changelog_thread_id)
+             SELECT ?2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
+                    turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
+                    last_announced_version, changelog_thread_id
+               FROM bot_chats
+              WHERE chat_id = ?1
+             ON CONFLICT(chat_id) DO UPDATE SET
+                chat_type = 'supergroup',
+                title = COALESCE(bot_chats.title, excluded.title),
+                status = 'active',
+                left_at_ms = NULL,
+                turns_count = bot_chats.turns_count + excluded.turns_count,
+                rolls_count = bot_chats.rolls_count + excluded.rolls_count,
+                commands_count = bot_chats.commands_count + excluded.commands_count,
+                auto_cleanup_secs = excluded.auto_cleanup_secs,
+                changelog_enabled = excluded.changelog_enabled,
+                last_announced_version = COALESCE(bot_chats.last_announced_version, excluded.last_announced_version),
+                changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, excluded.changelog_thread_id)",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bot_chats WHERE chat_id = ?1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE pending_deliveries SET chat_id = ?2 WHERE chat_id = ?1")
+            .bind(old_chat_id)
+            .bind(new_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO llm_usage_daily
+                (chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                 cached_tokens, reasoning_tokens, est_cost_micros)
+             SELECT ?2, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                    cached_tokens, reasoning_tokens, est_cost_micros
+               FROM llm_usage_daily
+              WHERE chat_id = ?1
+             ON CONFLICT (chat_id, day_utc, model, stage) DO UPDATE SET
+                calls = llm_usage_daily.calls + excluded.calls,
+                errors = llm_usage_daily.errors + excluded.errors,
+                input_tokens = llm_usage_daily.input_tokens + excluded.input_tokens,
+                output_tokens = llm_usage_daily.output_tokens + excluded.output_tokens,
+                cached_tokens = llm_usage_daily.cached_tokens + excluded.cached_tokens,
+                reasoning_tokens = llm_usage_daily.reasoning_tokens + excluded.reasoning_tokens,
+                est_cost_micros = llm_usage_daily.est_cost_micros + excluded.est_cost_micros",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM llm_usage_daily WHERE chat_id = ?1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(camps.rows_affected())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn commit_turn_resolution(&self, commit: &TurnCommit) -> Result<TurnCommitResult> {
+        validate_turn_commit(commit)?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let camp_row = sqlx::query_as::<_, CampaignRow>(
+            "SELECT id, telegram_chat_id, telegram_thread_id, name, settings_json, owner_id, members_json,
+                    turn, version, initiative_json, active_character
+               FROM campaigns
+              WHERE id = ?1",
+        )
+        .bind(&commit.campaign_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StorageError::CampaignNotFound(commit.campaign_id.0.clone()))?;
+        let mut campaign = camp_row.into_model()?;
+        if campaign.version != commit.expected_campaign_version {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: campaign.version,
+                attempted: commit.expected_campaign_version,
+            });
+        }
+
+        let mut closed_window = commit.closed_window.clone();
+        let expected_win_ver = closed_window.version;
+        closed_window.status = WindowStatus::Closed;
+        closed_window.closing_started_at_ms = None;
+        closed_window.version = expected_win_ver + 1;
+        let now_iso = utc_now_iso();
+        let win_res = sqlx::query(
+            "UPDATE action_windows
+                SET scene_id = ?3, kind = ?4, status = 'closed', deadline_ms = ?5,
+                    window_json = ?6, updated_at = ?7, version = ?8
+              WHERE id = ?1 AND campaign_id = ?2 AND version = ?9",
+        )
+        .bind(&closed_window.id.0)
+        .bind(&commit.campaign_id.0)
+        .bind(&closed_window.scene_id)
+        .bind(window_kind_str(closed_window.kind))
+        .bind(to_i64(closed_window.deadline_ms)?)
+        .bind(serde_json::to_string(&closed_window)?)
+        .bind(&now_iso)
+        .bind(closed_window.version)
+        .bind(expected_win_ver)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| window_write_error(e, &commit.campaign_id))?;
+        if win_res.rows_affected() == 0 {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: expected_win_ver,
+                attempted: expected_win_ver,
+            });
+        }
+
+        for sheet in &commit.updated_characters {
+            let res = sqlx::query(
+                "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT (id) DO UPDATE SET
+                    owner_id = excluded.owner_id,
+                    sheet_json = excluded.sheet_json,
+                    updated_at = excluded.updated_at
+                 WHERE characters.campaign_id = excluded.campaign_id",
+            )
+            .bind(&sheet.id.0)
+            .bind(&sheet.campaign_id.0)
+            .bind(sheet.owner.0)
+            .bind(serde_json::to_string(sheet)?)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: sheet.id.0.clone(),
+                });
+            }
+        }
+
+        for (event, at_ms) in &commit.events {
+            sqlx::query(
+                "INSERT INTO game_events (campaign_id, at_ms, event_json) VALUES (?1, ?2, ?3)",
+            )
+            .bind(&event.campaign_id().0)
+            .bind(to_i64(*at_ms)?)
+            .bind(serde_json::to_string(event)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(snapshot) = &commit.snapshot {
+            sqlx::query(
+                "INSERT INTO turn_snapshots (campaign_id, turn, taken_at_ms, snapshot_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (campaign_id, turn) DO UPDATE SET
+                    taken_at_ms = excluded.taken_at_ms,
+                    snapshot_json = excluded.snapshot_json",
+            )
+            .bind(&snapshot.campaign_id.0)
+            .bind(i64::from(snapshot.turn.0))
+            .bind(to_i64(snapshot.taken_at_ms)?)
+            .bind(serde_json::to_string(snapshot)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(summary) = &commit.episode_summary {
+            sqlx::query(
+                "INSERT INTO episode_summaries
+                    (id, campaign_id, episode_number, summary_json, approved, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (campaign_id, episode_number) DO UPDATE SET
+                    id = excluded.id,
+                    summary_json = excluded.summary_json,
+                    approved = excluded.approved,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(&summary.id)
+            .bind(&summary.campaign_id.0)
+            .bind(to_i32(summary.episode_number)?)
+            .bind(serde_json::to_string(summary)?)
+            .bind(i32::from(summary.approved))
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(scenario) = &commit.updated_scenario {
+            sqlx::query(
+                "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(campaign_id) DO UPDATE SET
+                    scenario_id = excluded.scenario_id,
+                    version = excluded.version,
+                    scenario_json = excluded.scenario_json",
+            )
+            .bind(&commit.campaign_id.0)
+            .bind(&scenario.id)
+            .bind(i64::from(scenario.version))
+            .bind(serde_json::to_string(scenario)?)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if commit.advance_turn {
+            campaign.next_turn();
+        }
+        let expected_camp_ver = campaign.version;
+        campaign.version = expected_camp_ver + 1;
+        let camp_res = sqlx::query(
+            "UPDATE campaigns
+                SET turn = ?2,
+                    version = ?3,
+                    updated_at = ?4
+              WHERE id = ?1 AND version = ?5",
+        )
+        .bind(&campaign.id.0)
+        .bind(i64::from(campaign.turn.0))
+        .bind(campaign.version)
+        .bind(&now_iso)
+        .bind(expected_camp_ver)
+        .execute(&mut *tx)
+        .await?;
+        if camp_res.rows_affected() == 0 {
+            return Err(StorageError::VersionConflict {
+                campaign_id: commit.campaign_id.0.clone(),
+                stored: expected_camp_ver,
+                attempted: expected_camp_ver,
+            });
+        }
+
+        let next_window = if let Some(next) = &commit.next_window {
+            let mut next_open = next.clone();
+            next_open.status = WindowStatus::Open;
+            next_open.closing_started_at_ms = None;
+            sqlx::query(
+                "INSERT INTO action_windows
+                    (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?7, ?8, ?9)",
+            )
+            .bind(&next_open.id.0)
+            .bind(&next_open.campaign_id.0)
+            .bind(&next_open.scene_id)
+            .bind(window_kind_str(next_open.kind))
+            .bind(to_i64(next_open.opens_at_ms)?)
+            .bind(to_i64(next_open.deadline_ms)?)
+            .bind(next_open.version)
+            .bind(serde_json::to_string(&next_open)?)
+            .bind(&now_iso)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| window_write_error(e, &commit.campaign_id))?;
+            Some(next_open)
+        } else {
+            None
+        };
+
+        if let Some(delivery) = &commit.outbox_delivery {
+            // Use the authoritative chat_id / thread_id from the locked campaign row so a
+            // concurrent migrate_chat or /topic never routes this outbox row to a stale chat.
+            let target_chat_id = campaign.telegram_chat_id;
+            let target_thread_id = campaign.telegram_thread_id.or(delivery.thread_id);
+            sqlx::query(
+                "INSERT INTO pending_deliveries
+                    (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, created_at, status, sent_parts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&delivery.id)
+            .bind(&delivery.campaign_id.0)
+            .bind(target_chat_id)
+            .bind(target_thread_id)
+            .bind(serde_json::to_string(&delivery.payload_json)?)
+            .bind(i64::from(delivery.attempts))
+            .bind(to_i64(delivery.next_attempt_at_ms)?)
+            .bind(&now_iso)
+            .bind(i64::from(delivery.sent_parts))
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(TurnCommitResult {
+            campaign,
+            closed_window,
+            next_window,
+        })
+    }
+
     async fn upsert_character(&self, sheet: &CharacterSheet) -> Result<()> {
+        let now = utc_now_iso();
         let result = sqlx::query(
-            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            "INSERT INTO characters (id, campaign_id, owner_id, sheet_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT (id) DO UPDATE SET
                 owner_id = excluded.owner_id,
                 sheet_json = excluded.sheet_json,
-                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                updated_at = excluded.updated_at
              WHERE characters.campaign_id = excluded.campaign_id",
         )
         .bind(sheet.id.0.clone())
         .bind(sheet.campaign_id.0.clone())
         .bind(sheet.owner.0)
         .bind(serde_json::to_string(sheet)?)
-        .execute(&self.pool)
+        .bind(&now)
+        .execute(&self.writer)
         .await?;
         if result.rows_affected() == 0 {
             return Err(StorageError::TenantMismatch {
@@ -495,10 +915,10 @@ impl Storage for SqliteStorage {
 
     async fn list_characters(&self, campaign_id: &CampaignId) -> Result<Vec<CharacterSheet>> {
         let rows = sqlx::query_as::<_, SheetRow>(
-            "SELECT sheet_json FROM characters WHERE campaign_id = ?1 ORDER BY updated_at, id",
+            "SELECT sheet_json FROM characters WHERE campaign_id = ?1 ORDER BY created_at, id",
         )
         .bind(campaign_id.0.clone())
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter()
             .map(|row| Ok(serde_json::from_str(&row.sheet_json)?))
@@ -514,7 +934,7 @@ impl Storage for SqliteStorage {
         .bind(event.campaign_id().0.clone())
         .bind(to_i64(at_ms)?)
         .bind(serde_json::to_string(event)?)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.writer)
         .await?;
         to_u64(row.seq)
     }
@@ -534,8 +954,8 @@ impl Storage for SqliteStorage {
         )
         .bind(campaign_id.0.clone())
         .bind(to_i64(after_seq)?)
-        .bind(limit)
-        .fetch_all(&self.pool)
+        .bind(limit.clamp(0, 5_000))
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -546,6 +966,36 @@ impl Storage for SqliteStorage {
                 })
             })
             .collect()
+    }
+
+    async fn list_recent_events(
+        &self,
+        campaign_id: &CampaignId,
+        limit: i64,
+    ) -> Result<Vec<RecordedEvent>> {
+        let rows = sqlx::query_as::<_, EventRow>(
+            "SELECT seq, at_ms, event_json
+               FROM game_events
+              WHERE campaign_id = ?1
+              ORDER BY seq DESC
+              LIMIT ?2",
+        )
+        .bind(campaign_id.0.clone())
+        .bind(limit.max(0))
+        .fetch_all(&self.reader)
+        .await?;
+        let mut out: Vec<RecordedEvent> = rows
+            .into_iter()
+            .map(|row| {
+                Ok(RecordedEvent {
+                    seq: to_u64(row.seq)?,
+                    at_ms: to_u64(row.at_ms)?,
+                    event: serde_json::from_str(&row.event_json)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
     }
 
     async fn save_snapshot(&self, snapshot: &TurnSnapshot) -> Result<()> {
@@ -560,7 +1010,7 @@ impl Storage for SqliteStorage {
         .bind(i64::from(snapshot.turn.0))
         .bind(to_i64(snapshot.taken_at_ms)?)
         .bind(serde_json::to_string(snapshot)?)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -573,7 +1023,7 @@ impl Storage for SqliteStorage {
               RETURNING snapshot_json",
         )
         .bind(campaign_id.0.clone())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.writer)
         .await?;
         row.map(|row| Ok(serde_json::from_str(&row.snapshot_json)?))
             .transpose()
@@ -595,7 +1045,7 @@ impl Storage for SqliteStorage {
         .bind(title)
         .bind(body)
         .bind(is_secret)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.writer)
         .await?;
         Ok(row.id)
     }
@@ -624,7 +1074,7 @@ impl Storage for SqliteStorage {
             .bind(&cid)
             .bind(pattern)
             .bind(secret_flag)
-            .fetch_all(&self.pool)
+            .fetch_all(&self.reader)
             .await?;
             return Ok(rows.into_iter().map(LoreRow::into_hit).collect());
         }
@@ -642,22 +1092,23 @@ impl Storage for SqliteStorage {
         .bind(fts_match_query(trimmed))
         .bind(&cid)
         .bind(secret_flag)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         Ok(rows.into_iter().map(LoreRow::into_hit).collect())
     }
 
     async fn upsert_window(&self, window: &ActionWindow) -> Result<ActionWindow> {
+        let opens_at_ms = to_i64(window.opens_at_ms)?;
         let deadline_ms = to_i64(window.deadline_ms)?;
-        let updated_at = Utc::now().to_rfc3339();
+        let updated_at = utc_now_iso();
         let kind = window_kind_str(window.kind);
         let status = window_status_str(window.status);
         let campaign_id = window.campaign_id.clone();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
 
-        let stored: Option<i64> =
-            sqlx::query_scalar::<_, i64>("SELECT version FROM action_windows WHERE id = ?1")
+        let stored: Option<(String, i64)> =
+            sqlx::query_as("SELECT campaign_id, version FROM action_windows WHERE id = ?1")
                 .bind(&window.id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -668,14 +1119,15 @@ impl Storage for SqliteStorage {
                 let json = serde_json::to_string(&out)?;
                 sqlx::query(
                     "INSERT INTO action_windows
-                        (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )
                 .bind(&out.id.0)
                 .bind(&campaign_id.0)
                 .bind(&out.scene_id)
                 .bind(kind)
                 .bind(status)
+                .bind(opens_at_ms)
                 .bind(deadline_ms)
                 .bind(out.version)
                 .bind(&json)
@@ -684,26 +1136,33 @@ impl Storage for SqliteStorage {
                 .await
                 .map_err(|e| window_write_error(e, &campaign_id))?;
             }
-            Some(v) if v != window.version => {
+            Some((existing_cid, _)) if existing_cid != campaign_id.0 => {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: window.id.0.clone(),
+                });
+            }
+            Some((_, v)) if v != window.version => {
                 return Err(StorageError::VersionConflict {
                     campaign_id: campaign_id.0,
                     stored: v,
                     attempted: window.version,
                 });
             }
-            Some(v) => {
+            Some((_, v)) => {
                 out.version = v + 1;
                 let json = serde_json::to_string(&out)?;
                 let res = sqlx::query(
                     "UPDATE action_windows
-                        SET scene_id = ?2, kind = ?3, status = ?4, deadline_ms = ?5,
-                            window_json = ?6, updated_at = ?7, version = ?8
-                      WHERE id = ?1 AND version = ?9",
+                        SET scene_id = ?3, kind = ?4, status = ?5, opens_at_ms = ?6,
+                            deadline_ms = ?7, window_json = ?8, updated_at = ?9, version = ?10
+                      WHERE id = ?1 AND campaign_id = ?2 AND version = ?11 AND status <> 'closed'",
                 )
                 .bind(&out.id.0)
+                .bind(&campaign_id.0)
                 .bind(&out.scene_id)
                 .bind(kind)
                 .bind(status)
+                .bind(opens_at_ms)
                 .bind(deadline_ms)
                 .bind(&json)
                 .bind(&updated_at)
@@ -726,69 +1185,156 @@ impl Storage for SqliteStorage {
     }
 
     async fn get_open_window(&self, campaign_id: &CampaignId) -> Result<Option<ActionWindow>> {
-        let json: Option<String> = sqlx::query_scalar::<_, String>(
-            "SELECT window_json FROM action_windows
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT version, status, window_json FROM action_windows
               WHERE campaign_id = ?1 AND status IN ('open', 'closing')
               ORDER BY updated_at DESC LIMIT 1",
         )
         .bind(&campaign_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
-        json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
+        row.map(|(ver, status, j)| {
+            let w: ActionWindow = serde_json::from_str(&j)?;
+            Ok(sync_window_columns(w, ver, &status))
+        })
+        .transpose()
     }
 
     async fn get_last_closed_window(
         &self,
         campaign_id: &CampaignId,
     ) -> Result<Option<ActionWindow>> {
-        let row: Option<String> = sqlx::query_scalar(
-            "SELECT window_json FROM action_windows WHERE campaign_id = ?1 AND status = 'closed'
-             ORDER BY json_extract(window_json, '$.opens_at_ms') DESC, updated_at DESC, id DESC
+        let row: Option<(i64, String, String)> = sqlx::query_as(
+            "SELECT version, status, window_json FROM action_windows WHERE campaign_id = ?1 AND status = 'closed'
+             ORDER BY opens_at_ms DESC, updated_at DESC, id DESC
              LIMIT 1",
         )
         .bind(&campaign_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
-        row.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+        row.map(|(ver, status, json)| {
+            let w: ActionWindow = serde_json::from_str(&json)?;
+            Ok(sync_window_columns(w, ver, &status))
+        })
+        .transpose()
     }
 
     async fn get_current_scene_id(&self, campaign_id: &CampaignId) -> Result<Option<String>> {
         let scene_id = sqlx::query_scalar(
             "SELECT scene_id FROM action_windows WHERE campaign_id = ?1
               ORDER BY CASE WHEN status IN ('open', 'closing') THEN 0 ELSE 1 END,
-                       json_extract(window_json, '$.opens_at_ms') DESC,
+                       opens_at_ms DESC,
                        updated_at DESC, id DESC
               LIMIT 1",
         )
         .bind(&campaign_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
         Ok(scene_id)
     }
 
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
-        let rows = sqlx::query_scalar::<_, String>(
-            "SELECT w.window_json
+        // Explicit `w.status IN ('open', 'closing')` lets SQLite use `action_windows_active_deadline_idx`.
+        // Also includes early-close open windows whose `next_retry_at_ms <= now_ms` after a DM error.
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT w.id, w.version, w.status, w.window_json
                FROM action_windows w
                JOIN campaigns c ON c.id = w.campaign_id
                LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
-              WHERE (w.status = 'open' OR w.status = 'closing')
-                AND w.deadline_ms <= ?1
+              WHERE w.status IN ('open', 'closing')
+                AND (
+                    w.status = 'closing'
+                    OR w.deadline_ms <= ?1
+                    OR (
+                        json_valid(w.window_json) = 1
+                        AND json_extract(w.window_json, '$.next_retry_at_ms') IS NOT NULL
+                        AND CAST(json_extract(w.window_json, '$.next_retry_at_ms') AS INTEGER) <= ?1
+                    )
+                )
                 AND COALESCE(bc.status, 'active') = 'active'
-              ORDER BY w.deadline_ms",
+              ORDER BY w.deadline_ms
+              LIMIT 100",
         )
         .bind(to_i64(now_ms)?)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
-        rows.iter().map(|j| Ok(serde_json::from_str(j)?)).collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, ver, status, json) in rows {
+            match serde_json::from_str::<ActionWindow>(&json) {
+                Ok(w) => out.push(sync_window_columns(w, ver, &status)),
+                Err(err) => {
+                    tracing::error!(
+                        window_id = %id,
+                        error = %err,
+                        "skipping corrupt action_window row during deadline sweep"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_windows_needing_reminder(
+        &self,
+        now_ms: u64,
+        horizon_ms: u64,
+    ) -> Result<Vec<ActionWindow>> {
+        let upper = now_ms.saturating_add(horizon_ms);
+        let min_duration = horizon_ms.saturating_mul(2);
+        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT w.id, w.version, w.status, w.window_json
+               FROM action_windows w
+               JOIN campaigns c ON c.id = w.campaign_id
+               LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
+              WHERE w.status IN ('open', 'closing')
+                AND w.status = 'open'
+                AND w.deadline_ms > ?1
+                AND w.deadline_ms <= ?2
+                AND (w.deadline_ms - w.opens_at_ms) >= ?3
+                AND json_valid(w.window_json) = 1
+                AND COALESCE(json_extract(w.window_json, '$.reminded_before_deadline'), 0) = 0
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY w.deadline_ms
+              LIMIT 50",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(to_i64(upper)?)
+        .bind(to_i64(min_duration)?)
+        .fetch_all(&self.reader)
+        .await?;
+        let mut out = Vec::new();
+        for (id, ver, status, json) in rows {
+            match serde_json::from_str::<ActionWindow>(&json) {
+                Ok(w) => {
+                    let w = sync_window_columns(w, ver, &status);
+                    if !w.reminded_before_deadline
+                        && w.deadline_ms.saturating_sub(w.opens_at_ms) >= min_duration
+                    {
+                        out.push(w);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        window_id = %id,
+                        error = %err,
+                        "skipping corrupt action_window row during reminder sweep"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn close_open_windows_for_campaign(&self, campaign_id: &CampaignId) -> Result<u64> {
-        let now = Utc::now().to_rfc3339();
+        let now = utc_now_iso();
         let res = sqlx::query(
             "UPDATE action_windows
                 SET status = 'closed',
-                    window_json = json_set(window_json, '$.status', 'closed', '$.version', version + 1),
+                    window_json = CASE
+                        WHEN json_valid(window_json) = 1
+                            THEN json_set(window_json, '$.status', 'closed', '$.version', version + 1)
+                        ELSE window_json
+                    END,
                     version = version + 1,
                     updated_at = ?2
               WHERE campaign_id = ?1
@@ -796,9 +1342,115 @@ impl Storage for SqliteStorage {
         )
         .bind(&campaign_id.0)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(res.rows_affected())
+    }
+
+    async fn mark_window_reminded(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+    ) -> Result<bool> {
+        let now = utc_now_iso();
+        let res = sqlx::query(
+            "UPDATE action_windows
+                SET window_json = json_set(
+                        window_json,
+                        '$.reminded_before_deadline', json('true'),
+                        '$.version', version + 1
+                    ),
+                    version = version + 1,
+                    updated_at = ?3
+              WHERE id = ?1
+                AND campaign_id = ?2
+                AND status = 'open'
+                AND json_valid(window_json) = 1
+                AND COALESCE(json_extract(window_json, '$.reminded_before_deadline'), 0) = 0",
+        )
+        .bind(&window_id.0)
+        .bind(&campaign_id.0)
+        .bind(&now)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn set_window_scoreboard_message(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        message_id: i32,
+    ) -> Result<bool> {
+        let now = utc_now_iso();
+        let res = sqlx::query(
+            "UPDATE action_windows
+                SET window_json = json_set(
+                        window_json,
+                        '$.scoreboard_message_id', ?3,
+                        '$.version', version + 1
+                    ),
+                    version = version + 1,
+                    updated_at = ?4
+              WHERE id = ?1
+                AND campaign_id = ?2
+                AND status IN ('open', 'closing')
+                AND json_valid(window_json) = 1",
+        )
+        .bind(&window_id.0)
+        .bind(&campaign_id.0)
+        .bind(message_id)
+        .bind(&now)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn clear_window_stakes_messages(&self, campaign_id: &CampaignId) -> Result<()> {
+        let now = utc_now_iso();
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT id, version, status, window_json
+               FROM action_windows
+              WHERE campaign_id = ?1 AND status IN ('open', 'closing')
+              ORDER BY updated_at DESC LIMIT 1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((wid, ver, status, json)) = row
+            && let Ok(parsed) = serde_json::from_str::<ActionWindow>(&json)
+        {
+            let mut w = sync_window_columns(parsed, ver, &status);
+            let mut changed = false;
+            for slot in w.slots.values_mut() {
+                if let PlayerSlotState::ActionRecorded {
+                    stakes_message_id, ..
+                } = slot
+                    && stakes_message_id.take().is_some()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                w.version = ver + 1;
+                let updated_json = serde_json::to_string(&w)?;
+                sqlx::query(
+                    "UPDATE action_windows
+                        SET window_json = ?3, version = ?4, updated_at = ?5
+                      WHERE id = ?1 AND version = ?2",
+                )
+                .bind(&wid)
+                .bind(ver)
+                .bind(&updated_json)
+                .bind(w.version)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()> {
@@ -817,8 +1469,8 @@ impl Storage for SqliteStorage {
         .bind(to_i32(summary.episode_number)?)
         .bind(serde_json::to_string(summary)?)
         .bind(i32::from(summary.approved))
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
+        .bind(utc_now_iso())
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -833,7 +1485,7 @@ impl Storage for SqliteStorage {
               ORDER BY episode_number DESC LIMIT 1",
         )
         .bind(&campaign_id.0)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
         json.map(|j| Ok(serde_json::from_str(&j)?)).transpose()
     }
@@ -855,7 +1507,7 @@ impl Storage for SqliteStorage {
         .bind(&cb.action_kind)
         .bind(serde_json::to_string(&cb.payload)?)
         .bind(to_i64(cb.expires_at_ms)?)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -868,10 +1520,56 @@ impl Storage for SqliteStorage {
         )
         .bind(token)
         .bind(to_i64(now_ms)?)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?
         .map(UiCallbackRow::into_domain)
         .transpose()
+    }
+
+    async fn consume_ui_callback(
+        &self,
+        token: &str,
+        user: UserId,
+        expected_action_kind: &str,
+        now_ms: u64,
+    ) -> Result<Option<UiCallback>> {
+        let row = sqlx::query_as::<_, UiCallbackRow>(
+            "DELETE FROM ui_callbacks
+              WHERE token = ?1
+                AND user_id = ?2
+                AND action_kind = ?3
+                AND expires_at_ms > ?4
+              RETURNING token, campaign_id, user_id, action_kind, payload_json, expires_at_ms",
+        )
+        .bind(token)
+        .bind(user.0)
+        .bind(expected_action_kind)
+        .bind(to_i64(now_ms)?)
+        .fetch_optional(&self.writer)
+        .await?;
+        row.map(UiCallbackRow::into_domain).transpose()
+    }
+
+    async fn extend_window_callbacks(
+        &self,
+        campaign_id: &CampaignId,
+        new_expires_at_ms: u64,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE ui_callbacks
+                SET expires_at_ms = MAX(expires_at_ms, ?2)
+              WHERE campaign_id = ?1
+                AND action_kind IN (
+                    'roll_now', 'safe_fallback', 'confirm_action',
+                    'vote', 'vote_option',
+                    'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
+                )",
+        )
+        .bind(&campaign_id.0)
+        .bind(to_i64(new_expires_at_ms)?)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     async fn consume_oneshot_confirmation(
@@ -887,7 +1585,7 @@ impl Storage for SqliteStorage {
         .bind(token)
         .bind(user.0)
         .bind(to_i64(now_ms)?)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(result.rows_affected() == 1)
     }
@@ -895,13 +1593,13 @@ impl Storage for SqliteStorage {
     async fn prune_expired_callbacks(&self, now_ms: u64) -> Result<u64> {
         let res = sqlx::query("DELETE FROM ui_callbacks WHERE expires_at_ms <= ?1")
             .bind(to_i64(now_ms)?)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(res.rows_affected())
     }
 
     async fn ping(&self) -> Result<()> {
-        let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.pool).await?;
+        let _: (i64,) = sqlx::query_as("SELECT 1").fetch_one(&self.reader).await?;
         Ok(())
     }
 
@@ -919,7 +1617,7 @@ impl Storage for SqliteStorage {
             "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
              ON CONFLICT(chat_id) DO UPDATE SET
-               chat_type = excluded.chat_type,
+               chat_type = CASE WHEN excluded.chat_type = 'unknown' THEN bot_chats.chat_type ELSE excluded.chat_type END,
                title = COALESCE(excluded.title, bot_chats.title),
                status = excluded.status,
                last_activity_ms = CASE WHEN excluded.status = 'active' THEN excluded.last_activity_ms ELSE bot_chats.last_activity_ms END,
@@ -931,7 +1629,7 @@ impl Storage for SqliteStorage {
         .bind(status)
         .bind(now)
         .bind(left_at)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -958,7 +1656,7 @@ impl Storage for SqliteStorage {
         .bind(rolls_delta)
         .bind(commands_delta)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -1018,7 +1716,7 @@ impl Storage for SqliteStorage {
         )
         .bind(cutoff_24h)
         .bind(cutoff_7d)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.reader)
         .await?;
 
         let mut stats = crate::BusinessStats {
@@ -1041,7 +1739,7 @@ impl Storage for SqliteStorage {
               ORDER BY last_activity_ms DESC
               LIMIT 200",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
 
         for r in rows {
@@ -1060,26 +1758,32 @@ impl Storage for SqliteStorage {
         }
 
         stats.total_campaigns = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM campaigns")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.reader)
             .await?;
         stats.total_resolved_turns =
             sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(turn), 0) FROM campaigns")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.reader)
                 .await?;
         stats.open_windows = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM action_windows WHERE status = 'open'",
+            "SELECT COUNT(*) FROM action_windows WHERE status IN ('open', 'closing')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&self.reader)
         .await?;
-        stats.outbox_pending =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_deliveries")
-                .fetch_one(&self.pool)
-                .await?;
+        stats.outbox_pending = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_deliveries WHERE status = 'pending'",
+        )
+        .fetch_one(&self.reader)
+        .await?;
+        stats.outbox_dead = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM pending_deliveries WHERE status = 'dead'",
+        )
+        .fetch_one(&self.reader)
+        .await?;
         stats.total_characters = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM characters")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.reader)
             .await?;
         stats.total_events = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM game_events")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.reader)
             .await?;
 
         let camp_rows = sqlx::query_as::<_, CampRow>(
@@ -1090,7 +1794,7 @@ impl Storage for SqliteStorage {
               ORDER BY c.updated_at DESC
               LIMIT 50",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         for cr in camp_rows {
             let members_count = serde_json::from_str::<
@@ -1111,6 +1815,7 @@ impl Storage for SqliteStorage {
                 updated_at: cr.updated_at,
             });
         }
+        stats.llm_usage_7d = self.get_llm_usage_summary(7).await?;
         Ok(stats)
     }
 
@@ -1127,7 +1832,7 @@ impl Storage for SqliteStorage {
               WHERE chat_id = ?1",
         )
         .bind(chat_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.reader)
         .await?;
         Ok(match row {
             Some(r) => crate::ChatSettings {
@@ -1144,13 +1849,13 @@ impl Storage for SqliteStorage {
         let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
         sqlx::query(
             "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
-             VALUES (?1, 'group', 'active', ?2, ?2, ?3)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
              ON CONFLICT(chat_id) DO UPDATE SET auto_cleanup_secs = excluded.auto_cleanup_secs",
         )
         .bind(chat_id)
         .bind(now)
         .bind(secs_i64)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -1160,23 +1865,29 @@ impl Storage for SqliteStorage {
         let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
         sqlx::query(
             "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, changelog_enabled)
-             VALUES (?1, 'group', 'active', ?2, ?2, ?3)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
              ON CONFLICT(chat_id) DO UPDATE SET changelog_enabled = excluded.changelog_enabled",
         )
         .bind(chat_id)
         .bind(now)
         .bind(flag)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
 
     async fn set_campaign_thread_id(&self, id: &CampaignId, thread_id: Option<i32>) -> Result<()> {
-        sqlx::query("UPDATE campaigns SET telegram_thread_id = ?1 WHERE id = ?2")
-            .bind(thread_id)
-            .bind(&id.0)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE campaigns
+                SET telegram_thread_id = ?1,
+                    version = version + 1,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE id = ?2",
+        )
+        .bind(thread_id)
+        .bind(&id.0)
+        .execute(&self.writer)
+        .await?;
         Ok(())
     }
 
@@ -1184,7 +1895,7 @@ impl Storage for SqliteStorage {
         sqlx::query("UPDATE bot_chats SET changelog_thread_id = ?1 WHERE chat_id = ?2")
             .bind(thread_id)
             .bind(chat_id)
-            .execute(&self.pool)
+            .execute(&self.writer)
             .await?;
         Ok(())
     }
@@ -1211,15 +1922,15 @@ impl Storage for SqliteStorage {
               ORDER BY b.last_activity_ms DESC",
         )
         .bind(current_version)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
         Ok(rows)
     }
 
     async fn mark_chat_left(&self, chat_id: i64) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = utc_now_iso();
         let now_ms = Utc::now().timestamp_millis();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("UPDATE bot_chats SET status = 'left', left_at_ms = ?2 WHERE chat_id = ?1")
             .bind(chat_id)
             .bind(now_ms)
@@ -1228,7 +1939,11 @@ impl Storage for SqliteStorage {
         sqlx::query(
             "UPDATE action_windows
                 SET status = 'closed',
-                    window_json = json_set(window_json, '$.status', 'closed', '$.version', version + 1),
+                    window_json = CASE
+                        WHEN json_valid(window_json) = 1
+                            THEN json_set(window_json, '$.status', 'closed', '$.version', version + 1)
+                        ELSE window_json
+                    END,
                     version = version + 1,
                     updated_at = ?2
               WHERE status IN ('open', 'closing')
@@ -1238,7 +1953,7 @@ impl Storage for SqliteStorage {
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM pending_deliveries WHERE chat_id = ?1")
+        sqlx::query("DELETE FROM pending_deliveries WHERE chat_id = ?1 AND status = 'pending'")
             .bind(chat_id)
             .execute(&mut *tx)
             .await?;
@@ -1254,7 +1969,7 @@ impl Storage for SqliteStorage {
         )
         .bind(chat_id)
         .bind(version)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -1262,8 +1977,14 @@ impl Storage for SqliteStorage {
     async fn enqueue_pending_delivery(&self, delivery: &PendingDelivery) -> Result<()> {
         sqlx::query(
             "INSERT INTO pending_deliveries
-                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                (id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms, created_at, status, sent_parts)
+             VALUES (
+                ?1,
+                ?2,
+                COALESCE((SELECT telegram_chat_id FROM campaigns WHERE id = ?2), ?3),
+                COALESCE((SELECT telegram_thread_id FROM campaigns WHERE id = ?2), ?4),
+                ?5, ?6, ?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), 'pending', ?8
+             )
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&delivery.id)
@@ -1273,7 +1994,8 @@ impl Storage for SqliteStorage {
         .bind(serde_json::to_string(&delivery.payload_json)?)
         .bind(i64::from(delivery.attempts))
         .bind(to_i64(delivery.next_attempt_at_ms)?)
-        .execute(&self.pool)
+        .bind(i64::from(delivery.sent_parts))
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -1285,27 +2007,92 @@ impl Storage for SqliteStorage {
         limit: i64,
     ) -> Result<Vec<PendingDelivery>> {
         let rows = sqlx::query_as::<_, PendingDeliveryRow>(
-            "SELECT id, campaign_id, chat_id, thread_id, payload_json, attempts, next_attempt_at_ms
-               FROM pending_deliveries
-              WHERE next_attempt_at_ms <= ?1 AND attempts < ?2
-              ORDER BY next_attempt_at_ms ASC
+            "SELECT pd.id, pd.campaign_id, pd.chat_id, pd.thread_id, pd.payload_json, pd.attempts, pd.next_attempt_at_ms, pd.sent_parts
+               FROM pending_deliveries pd
+               LEFT JOIN bot_chats bc ON bc.chat_id = pd.chat_id
+              WHERE pd.status = 'pending'
+                AND pd.next_attempt_at_ms <= ?1
+                AND pd.attempts < ?2
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY pd.next_attempt_at_ms ASC
               LIMIT ?3",
         )
         .bind(to_i64(now_ms)?)
         .bind(i64::from(max_attempts))
-        .bind(limit)
-        .fetch_all(&self.pool)
+        .bind(limit.clamp(0, 500))
+        .fetch_all(&self.reader)
         .await?;
         rows.into_iter()
             .map(PendingDeliveryRow::into_domain)
             .collect()
     }
 
-    async fn mark_delivery_succeeded(&self, id: &str) -> Result<()> {
-        sqlx::query("DELETE FROM pending_deliveries WHERE id = ?1")
-            .bind(id)
-            .execute(&self.pool)
+    async fn claim_due_deliveries(
+        &self,
+        now_ms: u64,
+        lease_ms: u64,
+        max_attempts: u32,
+        limit: i64,
+    ) -> Result<Vec<PendingDelivery>> {
+        let lease_until = to_i64(now_ms.saturating_add(lease_ms))?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query_as::<_, PendingDeliveryRow>(
+            "SELECT pd.id, pd.campaign_id, pd.chat_id, pd.thread_id, pd.payload_json, pd.attempts, pd.next_attempt_at_ms, pd.sent_parts
+               FROM pending_deliveries pd
+               LEFT JOIN bot_chats bc ON bc.chat_id = pd.chat_id
+              WHERE pd.status = 'pending'
+                AND pd.next_attempt_at_ms <= ?1
+                AND pd.attempts < ?2
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY pd.next_attempt_at_ms ASC
+              LIMIT ?3",
+        )
+        .bind(to_i64(now_ms)?)
+        .bind(i64::from(max_attempts))
+        .bind(limit.clamp(0, 500))
+        .fetch_all(&mut *tx)
+        .await?;
+        for row in &rows {
+            sqlx::query(
+                "UPDATE pending_deliveries
+                    SET next_attempt_at_ms = ?2
+                  WHERE id = ?1 AND status = 'pending'",
+            )
+            .bind(&row.id)
+            .bind(lease_until)
+            .execute(&mut *tx)
             .await?;
+        }
+        tx.commit().await?;
+        rows.into_iter()
+            .map(PendingDeliveryRow::into_domain)
+            .collect()
+    }
+
+    async fn mark_delivery_progress(&self, id: &str, sent_parts: u32) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET sent_parts = MAX(sent_parts, ?2)
+              WHERE id = ?1 AND status = 'pending'",
+        )
+        .bind(id)
+        .bind(i64::from(sent_parts))
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries
+                SET status = 'delivered',
+                    delivered_at_ms = ?2
+              WHERE id = ?1 AND status = 'pending'",
+        )
+        .bind(id)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.writer)
+        .await?;
         Ok(())
     }
 
@@ -1313,13 +2100,36 @@ impl Storage for SqliteStorage {
         sqlx::query(
             "UPDATE pending_deliveries
                 SET attempts = attempts + 1, next_attempt_at_ms = ?2
-              WHERE id = ?1",
+              WHERE id = ?1 AND status = 'pending'",
         )
         .bind(id)
         .bind(to_i64(next_attempt_at_ms)?)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
+    }
+
+    async fn mark_delivery_dead(&self, id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_deliveries SET status = 'dead' WHERE id = ?1 AND status = 'pending'",
+        )
+        .bind(id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    async fn prune_delivered_outbox(&self, older_than_ms: u64) -> Result<u64> {
+        let res = sqlx::query(
+            "DELETE FROM pending_deliveries
+              WHERE status = 'delivered'
+                AND delivered_at_ms IS NOT NULL
+                AND delivered_at_ms <= ?1",
+        )
+        .bind(to_i64(older_than_ms)?)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     async fn save_campaign_scenario(
@@ -1330,7 +2140,7 @@ impl Storage for SqliteStorage {
         let json = serde_json::to_string(scenario)?;
         sqlx::query(
             "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             VALUES (?1, ?2, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(campaign_id) DO UPDATE SET
                 scenario_id = excluded.scenario_id,
                 version = excluded.version,
@@ -1340,7 +2150,7 @@ impl Storage for SqliteStorage {
         .bind(&scenario.id)
         .bind(i64::from(scenario.version))
         .bind(json)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
         Ok(())
     }
@@ -1352,7 +2162,7 @@ impl Storage for SqliteStorage {
         let row: Option<(String,)> =
             sqlx::query_as("SELECT scenario_json FROM campaign_scenarios WHERE campaign_id = ?1")
                 .bind(&campaign_id.0)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.reader)
                 .await?;
         match row {
             Some((json,)) => Ok(Some(serde_json::from_str(&json)?)),
@@ -1365,8 +2175,8 @@ impl Storage for SqliteStorage {
         chat_id: i64,
         limit: i64,
     ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT cs.scenario_json
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.id, cs.scenario_json
                FROM campaigns c
                JOIN campaign_scenarios cs ON cs.campaign_id = c.id
               WHERE c.telegram_chat_id = ?1
@@ -1375,21 +2185,33 @@ impl Storage for SqliteStorage {
         )
         .bind(chat_id)
         .bind(limit.max(0))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.reader)
         .await?;
-        rows.into_iter()
-            .map(|(json,)| Ok(serde_json::from_str(&json)?))
-            .collect()
+        let mut out = Vec::with_capacity(rows.len());
+        for (cid, json) in rows {
+            match serde_json::from_str::<dnd_domain::scenario::ScenarioGraph>(&json) {
+                Ok(s) => out.push(s),
+                Err(err) => {
+                    tracing::error!(
+                        campaign_id = %cid,
+                        error = %err,
+                        "skipping corrupt campaign_scenario row"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn record_llm_usage(&self, rec: &crate::LlmUsageRecord) -> Result<()> {
         sqlx::query(
             "INSERT INTO llm_usage_daily
-                (chat_id, day_utc, model, stage, calls, input_tokens, output_tokens,
+                (chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
                  cached_tokens, reasoning_tokens, est_cost_micros)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (chat_id, day_utc, model, stage) DO UPDATE SET
                 calls = llm_usage_daily.calls + excluded.calls,
+                errors = llm_usage_daily.errors + excluded.errors,
                 input_tokens = llm_usage_daily.input_tokens + excluded.input_tokens,
                 output_tokens = llm_usage_daily.output_tokens + excluded.output_tokens,
                 cached_tokens = llm_usage_daily.cached_tokens + excluded.cached_tokens,
@@ -1401,13 +2223,37 @@ impl Storage for SqliteStorage {
         .bind(&rec.model)
         .bind(&rec.stage)
         .bind(rec.calls)
+        .bind(rec.errors)
         .bind(rec.input_tokens)
         .bind(rec.output_tokens)
         .bind(rec.cached_tokens)
         .bind(rec.reasoning_tokens)
         .bind(rec.est_cost_micros)
-        .execute(&self.pool)
+        .execute(&self.writer)
         .await?;
+        Ok(())
+    }
+
+    async fn get_llm_usage_summary(&self, days: i64) -> Result<Vec<LlmUsageRecord>> {
+        let cutoff = (Utc::now() - chrono::Duration::days(days.max(1)))
+            .format("%Y-%m-%d")
+            .to_string();
+        let rows = sqlx::query_as::<_, LlmUsageRow>(
+            "SELECT chat_id, day_utc, model, stage, calls, errors, input_tokens, output_tokens,
+                    cached_tokens, reasoning_tokens, est_cost_micros
+               FROM llm_usage_daily
+              WHERE day_utc >= ?1
+              ORDER BY day_utc DESC, est_cost_micros DESC
+              LIMIT 200",
+        )
+        .bind(&cutoff)
+        .fetch_all(&self.reader)
+        .await?;
+        Ok(rows.into_iter().map(LlmUsageRow::into_domain).collect())
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.close_pools().await;
         Ok(())
     }
 }
@@ -1433,6 +2279,7 @@ mod tests {
                 turn_trigger: TurnTriggerMode::Explicit,
                 locale: Locale::Ru,
                 show_en_terms_hint: true,
+                window_preset: dnd_domain::window::WindowPreset::Standard12h,
             },
             owner: UserId(42),
             members: BTreeMap::from([
@@ -1732,11 +2579,15 @@ mod tests {
                     scoreboard_message_id: None,
                     slots: BTreeMap::new(),
                     vote: None,
+                    closing_started_at_ms: None,
+                    resolve_attempts: 0,
+                    next_retry_at_ms: None,
+                    reminded_before_deadline: false,
                 })
                 .await
                 .unwrap();
 
-            storage.pool.close().await;
+            storage.close().await.unwrap();
             storage = SqliteStorage::new(path).await.unwrap();
             assert_eq!(
                 storage
@@ -1750,7 +2601,7 @@ mod tests {
             storage.upsert_window(&window).await.unwrap();
         }
 
-        storage.pool.close().await;
+        storage.close().await.unwrap();
         storage = SqliteStorage::new(path).await.unwrap();
         assert_eq!(
             storage
@@ -1767,11 +2618,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        storage.pool.close().await;
+        storage.close().await.unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn windows_episode_summaries_and_ui_callbacks() {
         use dnd_domain::memory::{EpistemicEntry, EpistemicStatus};
         use dnd_domain::window::{PlayerSlotState, WindowId, WindowKind, WindowStatus};
@@ -1792,6 +2644,10 @@ mod tests {
             scoreboard_message_id: None,
             slots: BTreeMap::from([(UserId(42), PlayerSlotState::Pending)]),
             vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
         };
         let saved = storage.upsert_window(&w1).await.unwrap();
         assert_eq!(saved.version, 1);
@@ -1915,10 +2771,28 @@ mod tests {
             .set_campaign_thread_id(&saved.id, Some(42))
             .await
             .unwrap();
-        // Subsequent campaign upsert with `None` thread_id must preserve stored `Some(42)`.
+        // `set_campaign_thread_id` bumps campaign version so stale writers must reload,
+        // and even a fresh writer with `telegram_thread_id = None` preserves stored `Some(42)`.
         let mut stale = saved.clone();
-        stale.name = "Updated Tavern".to_owned();
-        storage.upsert_campaign(&stale).await.unwrap();
+        stale.name = "Stale Tavern".to_owned();
+        assert!(matches!(
+            storage.upsert_campaign(&stale).await.unwrap_err(),
+            StorageError::VersionConflict { .. }
+        ));
+        let mut fresh = storage.get_campaign(&saved.id).await.unwrap().unwrap();
+        assert_eq!(fresh.telegram_thread_id, Some(42));
+        fresh.name = "Updated Tavern".to_owned();
+        fresh.telegram_thread_id = None;
+        storage.upsert_campaign(&fresh).await.unwrap();
+        assert_eq!(
+            storage
+                .get_campaign(&saved.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .telegram_thread_id,
+            Some(42)
+        );
 
         let stats = storage.get_business_stats(now_ms).await.unwrap();
         assert_eq!(stats.total_chats, 2);
@@ -1977,6 +2851,7 @@ mod tests {
             payload_json: serde_json::json!({"text": "первое сообщение"}),
             attempts: 0,
             next_attempt_at_ms: 1_000,
+            sent_parts: 0,
         };
         let second = PendingDelivery {
             id: "win-42:msg-2".to_owned(),
@@ -1986,6 +2861,7 @@ mod tests {
             payload_json: serde_json::json!({"text": "второе сообщение"}),
             attempts: 0,
             next_attempt_at_ms: 500,
+            sent_parts: 0,
         };
 
         // Idempotent enqueue: repeating the same id keeps exactly one row.
@@ -1993,7 +2869,7 @@ mod tests {
         storage.enqueue_pending_delivery(&first).await.unwrap();
         storage.enqueue_pending_delivery(&second).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_deliveries")
-            .fetch_one(&storage.pool)
+            .fetch_one(&storage.reader)
             .await
             .unwrap();
         assert_eq!(count, 2);
@@ -2032,17 +2908,437 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, "win-42:msg-2");
 
-        // Success ack removes the row for good (second ack is a no-op).
+        // Success ack writes tombstone (re-enqueueing same id is a no-op!).
         storage
-            .mark_delivery_succeeded("win-42:msg-1")
+            .mark_delivery_succeeded("win-42:msg-1", 3_000)
             .await
             .unwrap();
-        storage
-            .mark_delivery_succeeded("win-42:msg-1")
-            .await
-            .unwrap();
+        storage.enqueue_pending_delivery(&first).await.unwrap();
         let remaining = storage.list_due_deliveries(5_000, 5, 10).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "win-42:msg-2");
+
+        // Atomic claim leases row so a concurrent worker sees nothing due.
+        let claimed = storage
+            .claim_due_deliveries(5_000, 30_000, 5, 10)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            storage
+                .list_due_deliveries(10_000, 5, 10)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            storage
+                .list_due_deliveries(35_000, 5, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_window_row_does_not_halt_sweeper_and_closing_is_unique() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+
+        let storage = memory_storage().await;
+        let c1 = campaign_fixture("camp-ok", 7001);
+        let c2 = campaign_fixture("camp-bad", 7002);
+        storage.upsert_campaign(&c1).await.unwrap();
+        storage.upsert_campaign(&c2).await.unwrap();
+
+        let w1 = ActionWindow {
+            id: WindowId("w-ok".into()),
+            campaign_id: c1.id.clone(),
+            scene_id: "tavern".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Closing,
+            opens_at_ms: 100,
+            deadline_ms: 500,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::new(),
+            vote: None,
+            closing_started_at_ms: Some(200),
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
+        };
+        storage.upsert_window(&w1).await.unwrap();
+
+        // Inserting a second open window while one is `closing` must fail with WindowAlreadyOpen.
+        let mut w_dup = w1.clone();
+        w_dup.id = WindowId("w-dup".into());
+        w_dup.status = WindowStatus::Open;
+        assert!(matches!(
+            storage.upsert_window(&w_dup).await.unwrap_err(),
+            StorageError::WindowAlreadyOpen(_)
+        ));
+
+        // Cross-tenant upsert_window on same window id must fail with TenantMismatch.
+        let mut hijack = w1.clone();
+        hijack.campaign_id = c2.id.clone();
+        assert!(matches!(
+            storage.upsert_window(&hijack).await.unwrap_err(),
+            StorageError::TenantMismatch { .. }
+        ));
+
+        // Inject a corrupt window_json row into c2; sweeper must still return c1's window.
+        sqlx::query(
+            "INSERT INTO action_windows
+                (id, campaign_id, scene_id, kind, status, opens_at_ms, deadline_ms, version, window_json, updated_at)
+             VALUES ('w-poison', 'camp-bad', 'tavern', 'action', 'open', 100, 400, 1, '{not-json', '2026-01-01T00:00:00.000Z')",
+        )
+        .execute(&storage.writer)
+        .await
+        .unwrap();
+
+        let expired = storage.list_expired_open_windows(1_000).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, w1.id);
+    }
+
+    #[tokio::test]
+    async fn atomic_commit_turn_resolution_rolls_back_on_campaign_version_conflict() {
+        use dnd_domain::window::{WindowId, WindowKind, WindowStatus};
+
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("camp-atomic", 8001))
+            .await
+            .unwrap();
+        let w1 = storage
+            .upsert_window(&ActionWindow {
+                id: WindowId("w-a1".into()),
+                campaign_id: camp.id.clone(),
+                scene_id: "tavern".into(),
+                kind: WindowKind::Action,
+                status: WindowStatus::Closing,
+                opens_at_ms: 100,
+                deadline_ms: 500,
+                version: 1,
+                scoreboard_message_id: None,
+                slots: BTreeMap::new(),
+                vote: None,
+                closing_started_at_ms: Some(400),
+                resolve_attempts: 0,
+                next_retry_at_ms: None,
+                reminded_before_deadline: false,
+            })
+            .await
+            .unwrap();
+
+        // Simulate concurrent /join bumping campaign.version from 1 -> 2.
+        let mut joined = camp.clone();
+        joined.members.insert(UserId(99), CampaignRole::Player);
+        let camp_v2 = storage.upsert_campaign(&joined).await.unwrap();
+        assert_eq!(camp_v2.version, 2);
+
+        let w2 = ActionWindow {
+            id: WindowId("w-a2".into()),
+            campaign_id: camp.id.clone(),
+            scene_id: "west-arch".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 600,
+            deadline_ms: 1_600,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::new(),
+            vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
+        };
+
+        // Attempt commit with stale expected_campaign_version = 1 -> must roll back completely!
+        let stale_commit = TurnCommit {
+            campaign_id: camp.id.clone(),
+            expected_campaign_version: 1,
+            closed_window: w1.clone(),
+            next_window: Some(w2.clone()),
+            updated_characters: Vec::new(),
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            outbox_delivery: None,
+            advance_turn: true,
+        };
+        assert!(matches!(
+            storage
+                .commit_turn_resolution(&stale_commit)
+                .await
+                .unwrap_err(),
+            StorageError::VersionConflict { .. }
+        ));
+        // w1 must STILL be Closing (NOT bricked to Closed!).
+        let still_closing = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+        assert_eq!(still_closing.id, w1.id);
+        assert_eq!(still_closing.status, WindowStatus::Closing);
+
+        // Retry with fresh campaign version = 2 -> succeeds atomically!
+        let fresh_commit = TurnCommit {
+            expected_campaign_version: camp_v2.version,
+            ..stale_commit
+        };
+        let res = storage.commit_turn_resolution(&fresh_commit).await.unwrap();
+        assert_eq!(res.campaign.turn, TurnNumber(2));
+        assert_eq!(res.campaign.version, 3);
+        assert_eq!(res.closed_window.status, WindowStatus::Closed);
+        assert_eq!(
+            storage.get_open_window(&camp.id).await.unwrap().unwrap().id,
+            w2.id
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_sweep_picks_up_early_close_retry_before_deadline() {
+        use dnd_domain::window::WindowKind;
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("c-retry", -901))
+            .await
+            .unwrap();
+        let w = ActionWindow {
+            id: WindowId("w-retry".into()),
+            campaign_id: camp.id.clone(),
+            scene_id: "s1".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 1_000,
+            deadline_ms: 43_200_000, // 12h away
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::new(),
+            vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 1,
+            next_retry_at_ms: Some(120_000),
+            reminded_before_deadline: false,
+        };
+        storage.upsert_window(&w).await.unwrap();
+
+        // Not due yet at 60_000ms.
+        assert_eq!(
+            storage
+                .list_expired_open_windows(60_000)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        // Due at 120_000ms even though deadline is 12h away!
+        let due = storage.list_expired_open_windows(120_000).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, w.id);
+    }
+
+    #[tokio::test]
+    async fn extend_window_callbacks_updates_vote_and_join_tokens() {
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("c-ext", -902))
+            .await
+            .unwrap();
+        for (tok, kind) in [
+            ("t-vote", "vote"),
+            ("t-join", "join_fighter"),
+            ("t-roll", "roll_now"),
+            ("t-repl", "replace_oneshot"),
+        ] {
+            storage
+                .put_ui_callback(&UiCallback {
+                    token: tok.into(),
+                    campaign_id: camp.id.clone(),
+                    user_id: UserId(1),
+                    action_kind: kind.into(),
+                    payload: serde_json::json!({}),
+                    expires_at_ms: 1_000,
+                })
+                .await
+                .unwrap();
+        }
+        let updated = storage
+            .extend_window_callbacks(&camp.id, 9_000)
+            .await
+            .unwrap();
+        assert_eq!(updated, 3);
+        assert_eq!(
+            storage
+                .get_ui_callback("t-vote", 5_000)
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at_ms,
+            9_000
+        );
+        assert_eq!(
+            storage
+                .get_ui_callback("t-join", 5_000)
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at_ms,
+            9_000
+        );
+        // replace_oneshot is intentionally not extended.
+        assert!(
+            storage
+                .get_ui_callback("t-repl", 5_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_window_reminded_is_atomic_and_idempotent() {
+        use dnd_domain::window::WindowKind;
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("c-rem", -903))
+            .await
+            .unwrap();
+        let w = ActionWindow {
+            id: WindowId("w-rem".into()),
+            campaign_id: camp.id.clone(),
+            scene_id: "s1".into(),
+            kind: WindowKind::Action,
+            status: WindowStatus::Open,
+            opens_at_ms: 0,
+            deadline_ms: 43_200_000,
+            version: 1,
+            scoreboard_message_id: None,
+            slots: BTreeMap::new(),
+            vote: None,
+            closing_started_at_ms: None,
+            resolve_attempts: 0,
+            next_retry_at_ms: None,
+            reminded_before_deadline: false,
+        };
+        storage.upsert_window(&w).await.unwrap();
+        assert!(storage.mark_window_reminded(&camp.id, &w.id).await.unwrap());
+        assert!(!storage.mark_window_reminded(&camp.id, &w.id).await.unwrap());
+        let fetched = storage.get_open_window(&camp.id).await.unwrap().unwrap();
+        assert!(fetched.reminded_before_deadline);
+        assert_eq!(fetched.version, 2);
+    }
+
+    #[tokio::test]
+    async fn commit_turn_resolution_rejects_cross_tenant_character() {
+        use dnd_domain::window::WindowKind;
+        let storage = memory_storage().await;
+        let camp_a = storage
+            .upsert_campaign(&campaign_fixture("c-ten-a", -904))
+            .await
+            .unwrap();
+        let camp_b = storage
+            .upsert_campaign(&campaign_fixture("c-ten-b", -905))
+            .await
+            .unwrap();
+        let w = storage
+            .upsert_window(&ActionWindow {
+                id: WindowId("w-ten".into()),
+                campaign_id: camp_a.id.clone(),
+                scene_id: "s1".into(),
+                kind: WindowKind::Action,
+                status: WindowStatus::Closing,
+                opens_at_ms: 0,
+                deadline_ms: 1000,
+                version: 1,
+                scoreboard_message_id: None,
+                slots: BTreeMap::new(),
+                vote: None,
+                closing_started_at_ms: Some(500),
+                resolve_attempts: 1,
+                next_retry_at_ms: None,
+                reminded_before_deadline: false,
+            })
+            .await
+            .unwrap();
+        let foreign_sheet = CharacterSheet::new(
+            CharacterId("ch-foreign".into()),
+            camp_b.id.clone(),
+            UserId(7),
+            "Чужак",
+            10,
+            12,
+        );
+        let commit = TurnCommit {
+            campaign_id: camp_a.id.clone(),
+            expected_campaign_version: camp_a.version,
+            closed_window: w,
+            next_window: None,
+            updated_characters: vec![foreign_sheet],
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            outbox_delivery: None,
+            advance_turn: true,
+        };
+        assert!(matches!(
+            storage.commit_turn_resolution(&commit).await.unwrap_err(),
+            StorageError::TenantMismatch { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn migration_0010_deduplicates_legacy_open_plus_closing_and_tolerates_corrupt_json() {
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        // Run migrations 0001..=0009 manually, then inject legacy dirty rows before running 0010.
+        for m in MIGRATOR.iter().filter(|m| m.version < 10) {
+            sqlx::raw_sql(m.sql.clone())
+                .execute(&storage.writer)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO campaigns
+                (id, telegram_chat_id, name, settings_json, owner_id, members_json, turn, version, initiative_json, created_at, updated_at)
+             VALUES ('c-mig', -999, 'Mig', '{}', 1, '{}', 1, 1, '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&storage.writer)
+        .await
+        .unwrap();
+        // Legacy v0.10.0 permitted one 'open' + one 'closing' row (and malformed JSON in a closed row).
+        sqlx::query(
+            "INSERT INTO action_windows (id, campaign_id, scene_id, kind, status, deadline_ms, version, window_json, updated_at)
+             VALUES
+               ('w-open', 'c-mig', 's1', 'action', 'open', 1000, 1, '{\"status\":\"open\",\"version\":1,\"opens_at_ms\":500}', '2026-01-01T00:00:02Z'),
+               ('w-closing', 'c-mig', 's1', 'action', 'closing', 900, 1, '{\"status\":\"closing\",\"version\":1,\"opens_at_ms\":400}', '2026-01-01T00:00:01Z'),
+               ('w-bad', 'c-mig', 's1', 'action', 'closed', 800, 1, '{corrupt-json', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&storage.writer)
+        .await
+        .unwrap();
+
+        let m10 = MIGRATOR.iter().find(|m| m.version == 10).unwrap();
+        sqlx::raw_sql(m10.sql.clone())
+            .execute(&storage.writer)
+            .await
+            .expect("migration 0010 must succeed on dirty legacy v0.10.0 DB");
+
+        let open_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM action_windows WHERE campaign_id = 'c-mig' AND status IN ('open', 'closing')",
+        )
+        .fetch_one(&storage.writer)
+        .await
+        .unwrap();
+        assert_eq!(open_count, 1);
+        let kept_id: String = sqlx::query_scalar(
+            "SELECT id FROM action_windows WHERE campaign_id = 'c-mig' AND status IN ('open', 'closing')",
+        )
+        .fetch_one(&storage.writer)
+        .await
+        .unwrap();
+        assert_eq!(kept_id, "w-open");
     }
 }

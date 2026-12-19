@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-axum.workspace = true
 dnd-domain.workspace = true
 dnd-engine.workspace = true
 dnd-map.workspace = true
@@ -21,6 +20,7 @@ teloxide.workspace = true
 tg-raw.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

@@ -18,6 +18,8 @@ pub enum RuleViolation {
     LevelOutOfRange { level: u8 },
     #[error("hp_max must be > 0")]
     HpMaxNotPositive,
+    #[error("hp_current {current} cannot be negative")]
+    HpCurrentNegative { current: i32 },
     #[error("hp_current {current} exceeds limit {limit} (hp_max + temp_hp)")]
     HpCurrentTooHigh { current: i32, limit: i32 },
     #[error("AC {ac} out of range 1..=30")]
@@ -107,6 +109,11 @@ fn validate_core(sheet: &CharacterSheet) -> Vec<RuleViolation> {
     if sheet.hp_max == 0 {
         v.push(RuleViolation::HpMaxNotPositive);
     }
+    if sheet.hp_current < 0 {
+        v.push(RuleViolation::HpCurrentNegative {
+            current: sheet.hp_current,
+        });
+    }
     let hp_limit = i32::from(sheet.hp_max) + i32::from(sheet.temp_hp);
     if sheet.hp_current > hp_limit {
         v.push(RuleViolation::HpCurrentTooHigh {
@@ -135,15 +142,17 @@ fn validate_core(sheet: &CharacterSheet) -> Vec<RuleViolation> {
             });
         }
     }
-    let exhaustion = sheet
-        .conditions
-        .iter()
-        .filter(|c| **c == Condition::Exhaustion)
-        .count();
+    let exhaustion_from_cond = u8::try_from(
+        sheet
+            .conditions
+            .iter()
+            .filter(|c| **c == Condition::Exhaustion)
+            .count(),
+    )
+    .unwrap_or(u8::MAX);
+    let exhaustion = sheet.exhaustion_level.max(exhaustion_from_cond);
     if exhaustion > 6 {
-        v.push(RuleViolation::ExhaustionTooHigh {
-            levels: u8::try_from(exhaustion).unwrap_or(u8::MAX),
-        });
+        v.push(RuleViolation::ExhaustionTooHigh { levels: exhaustion });
     }
     v
 }
@@ -156,6 +165,11 @@ pub trait Ruleset: Send + Sync {
     fn validate_sheet(&self, sheet: &CharacterSheet) -> Result<(), Vec<RuleViolation>>;
     fn exhaustion_penalty(&self, exhaustion_level: u8) -> i16;
     fn build_d20_formula(&self, modifier: i16, advantage: Advantage) -> String;
+    /// Whether the ruleset imposes disadvantage from exhaustion on ability checks or saves.
+    fn exhaustion_disadvantage(&self, exhaustion_level: u8, is_save: bool) -> bool {
+        self.kind() == RulesetKind::Srd2014
+            && ((!is_save && exhaustion_level >= 1) || (is_save && exhaustion_level >= 3))
+    }
 }
 
 fn proficient(sheet: &CharacterSheet, base: i16, is_proficient: bool) -> i16 {

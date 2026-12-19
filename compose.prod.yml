@@ -1,0 +1,39 @@
+name: ironscribe
+
+services:
+  ironscribe:
+    image: ghcr.io/${IRONSCRIBE_IMAGE_OWNER:-websanya}/ironscribe:${IRONSCRIBE_IMAGE_TAG:?set IRONSCRIBE_IMAGE_TAG in .env}@${IRONSCRIBE_IMAGE_DIGEST:?set IRONSCRIBE_IMAGE_DIGEST in .env}
+    init: true
+    stop_grace_period: 30s
+    env_file:
+      - .env
+    environment:
+      DATABASE_BACKEND: sqlite
+      DATABASE_URL: sqlite:///data/ironscribe.db?mode=rwc
+      METRICS_BIND: 0.0.0.0:9096
+      LOG_FORMAT: json
+    ports:
+      - "127.0.0.1:9096:9096"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ironscribe", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped

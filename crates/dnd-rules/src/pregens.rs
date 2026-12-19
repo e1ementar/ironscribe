@@ -72,21 +72,12 @@ pub fn build_themed_pregen(
             || pick_pregen_name(archetype, seed).to_owned(),
             ToOwned::to_owned,
         );
-    let default_notes: Vec<Option<String>> = sheet
-        .inventory
-        .iter()
-        .map(|item| item.notes.clone())
-        .collect();
     let gear: Vec<Item> = custom_gear
         .iter()
         .map(|g| g.trim())
         .filter(|g| !g.is_empty())
         .take(3)
-        .enumerate()
-        .map(|(idx, g)| {
-            let notes = default_notes.get(idx).cloned().flatten();
-            Item::new(g, 1, notes)
-        })
+        .map(|g| Item::new(g, 1, None))
         .collect();
     if !gear.is_empty() {
         sheet.inventory = gear;
@@ -104,6 +95,7 @@ pub fn build_pregen(
     match archetype {
         PregenArchetype::Fighter => {
             let mut s = CharacterSheet::new(id, campaign_id, owner, "Торин", 12, 16);
+            s.archetype = Some(archetype.id().to_owned());
             s.abilities = AbilityScores::new(16, 12, 14, 10, 12, 8);
             s.skill_proficiencies = vec![Skill::Athletics, Skill::Perception, Skill::Intimidation];
             s.saving_throw_proficiencies = vec![Ability::Str, Ability::Con];
@@ -115,6 +107,7 @@ pub fn build_pregen(
         }
         PregenArchetype::Rogue => {
             let mut s = CharacterSheet::new(id, campaign_id, owner, "Лира", 9, 14);
+            s.archetype = Some(archetype.id().to_owned());
             s.abilities = AbilityScores::new(8, 16, 12, 14, 12, 14);
             s.skill_proficiencies = vec![
                 Skill::Stealth,
@@ -131,6 +124,7 @@ pub fn build_pregen(
         }
         PregenArchetype::Cleric => {
             let mut s = CharacterSheet::new(id, campaign_id, owner, "Бран", 10, 16);
+            s.archetype = Some(archetype.id().to_owned());
             s.abilities = AbilityScores::new(14, 10, 14, 10, 16, 12);
             s.skill_proficiencies = vec![Skill::Insight, Skill::Medicine, Skill::Religion];
             s.saving_throw_proficiencies = vec![Ability::Wis, Ability::Cha];
@@ -147,6 +141,7 @@ pub fn build_pregen(
         }
         PregenArchetype::Wizard => {
             let mut s = CharacterSheet::new(id, campaign_id, owner, "Элара", 7, 12);
+            s.archetype = Some(archetype.id().to_owned());
             s.abilities = AbilityScores::new(8, 14, 12, 16, 12, 10);
             s.skill_proficiencies = vec![Skill::Arcana, Skill::Investigation, Skill::History];
             s.saving_throw_proficiencies = vec![Ability::Int, Ability::Wis];

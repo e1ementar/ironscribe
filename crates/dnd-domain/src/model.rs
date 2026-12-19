@@ -92,6 +92,8 @@ pub struct CampaignSettings {
     pub locale: Locale,
     #[serde(default)]
     pub show_en_terms_hint: bool,
+    #[serde(default)]
+    pub window_preset: crate::window::WindowPreset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +345,8 @@ pub struct CharacterSheet {
     pub campaign_id: CampaignId,
     pub owner: UserId,
     pub name: String,
+    #[serde(default)]
+    pub archetype: Option<String>,
     pub hp_current: i32,
     pub hp_max: u16,
     pub temp_hp: u16,
@@ -356,6 +360,8 @@ pub struct CharacterSheet {
     pub spell_slots: Vec<SpellSlotTier>,
     pub inventory: Vec<Item>,
     pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub exhaustion_level: u8,
     pub auto_roll: bool,
 }
 
@@ -374,6 +380,7 @@ impl CharacterSheet {
             campaign_id,
             owner,
             name: name.into(),
+            archetype: None,
             hp_current: i32::from(hp_max),
             hp_max,
             temp_hp: 0,
@@ -387,6 +394,7 @@ impl CharacterSheet {
             spell_slots: Vec::new(),
             inventory: Vec::new(),
             conditions: Vec::new(),
+            exhaustion_level: 0,
             auto_roll: false,
         }
     }
@@ -399,6 +407,26 @@ impl CharacterSheet {
     #[must_use]
     pub fn has_save_proficiency(&self, ability: Ability) -> bool {
         self.saving_throw_proficiencies.contains(&ability)
+    }
+
+    /// Effective exhaustion level (`0..=6`), reconciling the dedicated counter
+    /// with legacy `Condition::Exhaustion` entries.
+    #[must_use]
+    pub fn effective_exhaustion(&self) -> u8 {
+        let from_cond = u8::try_from(
+            self.conditions
+                .iter()
+                .filter(|c| **c == Condition::Exhaustion)
+                .count(),
+        )
+        .unwrap_or(6);
+        self.exhaustion_level.max(from_cond).min(6)
+    }
+
+    /// True if the hero is down (`hp_current <= 0`) or carries `Condition::Unconscious`.
+    #[must_use]
+    pub fn is_unconscious(&self) -> bool {
+        self.hp_current <= 0 || self.conditions.contains(&Condition::Unconscious)
     }
 }
 

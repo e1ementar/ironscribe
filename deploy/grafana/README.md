@@ -1,12 +1,13 @@
 # Grafana Dashboards for Ironscribe
 
-Ironscribe exposes dual-stack observability out of the box so you can plug it into whichever monitoring stack you run:
+Ironscribe exposes dual-stack observability out of the box so you can connect whichever monitoring stack you run:
 
 1. **`ironscribe-overview.json`** (Grafana Infinity + Loki + Tempo, no Prometheus required)
-   - Reads RAM-cached business KPIs, active chats, and recent campaigns from `GET /admin/stats` (refreshed every 30s in memory; optional `ADMIN_STATS_TOKEN` Bearer auth).
-   - Computes real-time LLM p50/p95 latency, error rate, token breakdown (input/cached/output), and estimated USD cost from flat JSON logs (`LOG_FORMAT=json`, `target="ironscribe::llm"` and `target="ironscribe::biz"`).
-   - Set the `stats_url` variable (default `http://ironscribe:9096/admin/stats`) and `loki_job` (default `ironscribe`).
+   - Fetches RAM-cached KPIs once per refresh using Infinity `parser: "backend"` from `GET /admin/stats` (shared across all KPI stat panels via `-- Dashboard --`), plus tables for chats, recent campaigns, and 7-day per-chat LLM usage/cost.
+   - `/admin/stats` is **fail-closed** by default: configure `ADMIN_STATS_TOKEN` in Ironscribe and set `Authorization: Bearer <token>` in your Grafana Infinity datasource headers (plus restrict `allowedHosts` in the Infinity datasource configuration), or set `ADMIN_STATS_INSECURE=true` only when bound to `127.0.0.1`. Set `PII_PSEUDONYM_KEY` for stable HMAC-SHA256 pseudonymization of private chat IDs across restarts when `LOG_PII=false`.
+   - Computes real-time LLM p50/p95 latency, error breakdown (`error_kind`), token mix (`input`/`cached`/`output`/`reasoning`), and estimated USD cost from flat JSON logs (`LOG_FORMAT=json`, `target="ironscribe::llm"` and `target="ironscribe::biz"`) using selective `| json <fields>` extraction to keep Loki series cardinality bounded. For one-click log-to-trace jumps in Grafana Logs panels, configure a Loki datasource Derived Field with regex `"trace_id":"([0-9a-f]{32})"` pointing to your Tempo datasource (`queryType: traceId`).
+   - Variables: `DS_INFINITY`, `DS_LOKI`, `DS_TEMPO`, `stats_url` (hidden constant, edit in dashboard settings if needed; default `http://127.0.0.1:9096/admin/stats`, or e.g. `http://ironscribe-sqlite:9096/admin/stats` in Docker networks), and `loki_job` (default `ironscribe`).
 
 2. **`ironscribe-prometheus.json`** (Prometheus / VictoriaMetrics / Mimir)
    - Scrapes cardinality-safe OpenMetrics from `GET /metrics`.
-   - Tracks business gauges, LLM latency/requests/tokens by stage, end-to-end turn resolution latency, sweeper tick duration, DB conflicts/busy errors, Telegram 429 rate limits, and d20 roll fairness.
+   - Tracks business gauges (`ironscribe_chats`, `ironscribe_outbox_dead_rows`, `ironscribe_llm_consecutive_errors`), LLM latency/requests/tokens/cost (`ironscribe_llm_cost_usd_micros_total`), turn resolution & sweeper tick latency, live database query latency (`ironscribe_db_query_duration_seconds`) & conflicts/busy counters, live Telegram Bot API latency (`ironscribe_tg_api_duration_seconds`) & 429 rate limits, and d20 roll fairness (`barchart` instant table).

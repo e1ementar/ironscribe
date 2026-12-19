@@ -95,6 +95,12 @@ pub enum ScenarioError {
     FieldTooLong { field: String },
     #[error("story hook {hook}: {reason}")]
     InvalidStoryHook { hook: String, reason: String },
+    #[error("scene map key {key} does not match node id {id}")]
+    SceneKeyMismatch { key: String, id: String },
+    #[error("start scene {scene} cannot be a vote-only fork")]
+    StartCannotBeVoteFork { scene: String },
+    #[error("invalid pregen: {reason}")]
+    InvalidPregen { reason: String },
 }
 
 const fn default_scenario_version() -> u32 {
@@ -203,7 +209,13 @@ impl ScenarioGraph {
             errors.push(ScenarioError::NoFinale);
         }
 
-        for node in self.scenes.values() {
+        for (key, node) in &self.scenes {
+            if key != &node.id {
+                errors.push(ScenarioError::SceneKeyMismatch {
+                    key: key.0.clone(),
+                    id: node.id.0.clone(),
+                });
+            }
             for edge in &node.edges {
                 if !self.scenes.contains_key(&edge.to) {
                     errors.push(ScenarioError::UnknownEdgeTarget {
@@ -328,6 +340,9 @@ impl ScenarioGraph {
                 });
             }
             let vote_edges = node.edges.iter().filter(|e| e.requires_vote).count();
+            if vote_edges > 0 && node.is_start {
+                errors.push(ScenarioError::StartCannotBeVoteFork { scene: sid.clone() });
+            }
             if vote_edges > 0 && vote_edges < node.edges.len() {
                 errors.push(ScenarioError::MixedVoteEdges { scene: sid.clone() });
             } else if vote_edges > 0 {
@@ -411,13 +426,34 @@ impl ScenarioGraph {
                     reason: "payoff_scenes must not be empty".into(),
                 });
             }
-            if let Some(setup) = &hook.setup_scene
-                && !self.scenes.contains_key(setup)
-            {
-                errors.push(ScenarioError::InvalidStoryHook {
-                    hook: hook.id.clone(),
-                    reason: format!("unknown setup_scene '{}'", setup.0),
-                });
+            if let Some(setup) = &hook.setup_scene {
+                match self.scenes.get(setup) {
+                    None => {
+                        errors.push(ScenarioError::InvalidStoryHook {
+                            hook: hook.id.clone(),
+                            reason: format!("unknown setup_scene '{}'", setup.0),
+                        });
+                    }
+                    Some(setup_node) if setup_node.edges.iter().any(|e| e.requires_vote) => {
+                        errors.push(ScenarioError::InvalidStoryHook {
+                            hook: hook.id.clone(),
+                            reason: format!(
+                                "setup_scene '{}' is a vote-only fork and has no Action window",
+                                setup.0
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(arch) = &hook.pregen_archetype {
+                let norm = arch.trim().to_ascii_lowercase();
+                if !matches!(norm.as_str(), "fighter" | "rogue" | "cleric" | "wizard") {
+                    errors.push(ScenarioError::InvalidStoryHook {
+                        hook: hook.id.clone(),
+                        reason: format!("unknown pregen_archetype '{arch}'"),
+                    });
+                }
             }
             for payoff in &hook.payoff_scenes {
                 if !self.scenes.contains_key(payoff) {
@@ -437,6 +473,20 @@ impl ScenarioGraph {
                         ),
                     });
                 }
+            }
+        }
+
+        for pregen in &self.pregens {
+            let norm = pregen.archetype.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "fighter" | "rogue" | "cleric" | "wizard") {
+                errors.push(ScenarioError::InvalidPregen {
+                    reason: format!("unknown archetype '{}'", pregen.archetype),
+                });
+            }
+            if pregen.name.trim().is_empty() {
+                errors.push(ScenarioError::InvalidPregen {
+                    reason: format!("empty name for archetype '{}'", pregen.archetype),
+                });
             }
         }
 
@@ -513,7 +563,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             is_start: false,
             is_finale: false,
             required: true,
-            player_intro: "Под западной аркой развилка. Слева тёмный ход, справа мост.".into(),
+            player_intro: "Под западной аркой развилка. Слева темный ход, справа мост.".into(),
             prompt_seed: "Западная арка уводит в два места: темный ход под стеной и мост к стражникам банды «Ржавых ключей».".into(),
             clues: vec![
                 "У моста дежурит дозорный из банды «Ржавых ключей»".into(),
@@ -633,9 +683,9 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 id: "watch-badge".into(),
                 kind: HookKind::Item,
                 title: "Старый жетон городской стражи".into(),
-                setup_scene: Some(SceneId("west-arch".into())),
+                setup_scene: Some(SceneId("tavern".into())),
                 pregen_archetype: None,
-                setup_hint: "Найти или перехватить жетон ночного патруля у арки или в дозорной переписке.".into(),
+                setup_hint: "Осмотреть забытый на стойке жетон или расспросить трактирщика о ночном патруле городской стражи.".into(),
                 payoff_scenes: vec![SceneId("negotiation".into()), SceneId("finale".into())],
                 payoff_effect: "Открывает быстрый проход через мост или дает рычаг давления на проводника и дозорных.".into(),
                 fallback_note: "Без жетона приходится обходить патруль скрытно или договариваться ценой времени.".into(),

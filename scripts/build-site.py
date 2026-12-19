@@ -26,8 +26,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.11.0"
-RELEASE_DATE = "2026-12-19"
+VERSION = "0.11.1"
+RELEASE_DATE = "2026-12-20"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -54,7 +54,7 @@ CONTENT = {
         "md_url": f"{BASE_URL}/index.md",
         "og_image": f"{BASE_URL}/og-image.png",
         "og_alt": "Ironscribe open-source Rust AI Dungeon Master for D&D 5e in Telegram",
-        "title": "Ironscribe — Open-Source Rust AI Dungeon Master for Telegram",
+        "title": "Ironscribe, Open-Source Rust AI Dungeon Master for Telegram",
         "title_clean": "Ironscribe, open-source Rust AI Dungeon Master for Telegram",
         "description": (
             "Self-hosted D&D 5e AI Dungeon Master bot in Rust for async Telegram groups. "
@@ -90,11 +90,11 @@ CONTENT = {
             ),
             (
                 "Stakes before you roll",
-                "Reply to a scene and the bot shows understood intent, check, DC, and failure cost before you lock the roll.",
+                "Reply to a scene (or write directly in DMs) and the bot shows understood intent, modifier breakdown, DC, failure cost, and an optional safe no-roll branch before you click roll.",
             ),
             (
                 "Windows that never stall",
-                "Pick 2h, 12h, or 24h windows. Silence never counts as a vote, and /pause lets anyone step away safely.",
+                "Pick 2h, 12h, or 24h windows with 1-hour reminders, /pause catch-ups, AFK auto-pause, and group votes where silence never blocks the party.",
             ),
             (
                 "Pure-Rust PNG battlemaps",
@@ -133,16 +133,17 @@ CONTENT = {
             "Real output from dnd-map (tiny-skia 0.12, 3.8 KB PNG). Built-in 3x5 bitmap labels (A-L, 1-10) "
             "need zero external font files."
         ),
-        "compare_h2": "What ships in v0.1 and what stays out",
+        "compare_h2": "What ships in v0.11 and what stays out",
         "compare_intro": (
             "Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred."
         ),
         "compare_rows": [
-            ("Storage backends", "SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)", "Tested in CI on every commit"),
-            ("Rules profiles", "SRD 2014, SRD 2024, Rules-Lite, concentration, reactions, 6-monster bestiary", "CC-BY-4.0 SRD only"),
-            ("LLM providers", "Any OpenAI-compatible API (OpenRouter, Google AI Studio, Ollama)", "Preserves Gemini thought_signature"),
-            ("Security controls", "XChaCha20-Poly1305 BYOK encryption, SSRF host guard, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Not in v0.1", "Telegram Mini App UI, voice-to-text, private GM whispers", "Deferred to Phase 3"),
+            ("Storage backends", "SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)", "Atomic turn commits + CI tests"),
+            ("Rules & scenarios", "Rules-Lite, SRD 2014/2024, /hero sheet, procedural oneshot builder, Chekhov hooks", "CC-BY-4.0 SRD only"),
+            ("Telegram UX", "Bot API 10.5 styled/disabled buttons (tg-raw), Throttle, Forum Topics, DM play, /cleanup", "Group Privacy stays ON"),
+            ("LLM & observability", "OpenAI-compatible APIs (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces", "Fail-closed /admin/stats"),
+            ("Security controls", "DNS/host SSRF guard, XChaCha20-Poly1305 BYOK encryption, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
+            ("Not in v0.11", "Telegram Mini App UI, voice-to-text, private GM whispers", "Intentionally deferred"),
         ],
         "install_h2": "Run your own instance in two minutes",
         "install_intro": (
@@ -215,7 +216,7 @@ CONTENT = {
         "title_clean": "Ironscribe, открытый ИИ-мастер для D&D 5e в Telegram на Rust",
         "description": (
             "Открытый ИИ-мастер для асинхронных партий D&D 5e в группах Telegram на Rust. "
-            "Честные кубы CSPRNG, окна хода, SQLite или Postgres 19 и PNG-карты боя."
+            "Честные кубы CSPRNG, асинхронные ходы, SQLite или Postgres 19 и PNG-карты боя."
         ),
         "skip": "Перейти к содержимому",
         "nav_features": "Возможности",
@@ -228,7 +229,7 @@ CONTENT = {
         "h1": "Честные кубы и спокойный ритм D&D в чате Telegram",
         "lead": (
             "Ironscribe четко разделяет роли. Языковая модель описывает сцены, "
-            "а детерминированный движок на Rust считает броски CSPRNG, сроки окон хода, "
+            "а детерминированный движок на Rust считает броски CSPRNG, сроки ходов, "
             "листы персонажей и рендерит 2D-карты боя в PNG."
         ),
         "cta_primary": "Запустить в Docker",
@@ -247,11 +248,11 @@ CONTENT = {
             ),
             (
                 "Ставки до броска",
-                "Ответьте реплаем на сцену, и бот покажет понятое намерение, проверку, DC и потолок цены провала до нажатия кнопки.",
+                "Ответьте реплаем на сцену (или напишите прямо в ЛС), и бот покажет понятое намерение, модификаторы героя, DC, цену провала и опциональный безопасный вариант без броска.",
             ),
             (
-                "Окна хода без зависаний",
-                "Пресеты 2ч, 12ч и 24ч, досрочное закрытие по готовности, голосования без учета молчунов и безопасная команда /pause.",
+                "Ходы без зависаний",
+                "Пресеты 2ч, 12ч и 24ч, напоминание за час до срока, досрочное закрытие, голосования без учета молчунов и безопасная команда /pause.",
             ),
             (
                 "2D-карты боя в PNG на Rust",
@@ -290,16 +291,17 @@ CONTENT = {
             "Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). "
             "Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов."
         ),
-        "compare_h2": "Что уже работает в v0.1 и что отложено",
+        "compare_h2": "Что уже работает в v0.11 и что отложено",
         "compare_intro": (
             "Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет."
         ),
         "compare_rows": [
-            ("Хранилище", "SQLite (WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)", "Проверено в CI на каждом коммите"),
-            ("Правила 5e", "SRD 2014, SRD 2024, Rules-Lite, концентрация, реакции, бестиарий из 6 монстров", "Только CC-BY-4.0 SRD"),
-            ("Провайдеры LLM", "Любой OpenAI-совместимый API (OpenRouter, Google AI Studio, Ollama)", "Поддержка Gemini thought_signature"),
-            ("Безопасность", "Шифрование BYOK XChaCha20-Poly1305, защита от SSRF, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Нет в v0.1", "Telegram Mini App, распознавание голоса, личные шепоты мастера", "Отложено на Phase 3"),
+            ("Хранилище", "SQLite (два пула WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)", "Атомарные коммиты и тесты в CI"),
+            ("Правила и сюжет", "Rules-Lite, SRD 2014/2024, карточка /hero, генератор ваншотов и сюжетные связки", "Только CC-BY-4.0 SRD"),
+            ("Telegram UX", "Цветные и неактивные кнопки Bot API 10.5 (tg-raw), Throttle, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен"),
+            ("LLM и мониторинг", "OpenAI-совместимые API (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы", "Защищенный /admin/stats"),
+            ("Безопасность", "Защита от SSRF и DNS rebinding, шифрование BYOK XChaCha20-Poly1305, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
+            ("Нет в v0.11", "Telegram Mini App, распознавание голоса, личные шепоты мастера", "Отложено на следующие этапы"),
         ],
         "install_h2": "Свой экземпляр за две минуты",
         "install_intro": (
@@ -345,7 +347,7 @@ CONTENT = {
             ),
             (
                 "Что будет, если участник пропал на пару дней?",
-                "Окно закроется по таймеру без штрафов и гибели персонажа. Когда участник вернется, команда /resume выдаст короткую догонялку.",
+                "Ход закроется по таймеру без штрафов и гибели персонажа. Когда участник вернется, команда /resume выдаст короткую догонялку.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION}, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.",
@@ -397,7 +399,7 @@ def build_json_ld(lang: str) -> str:
         "license": "https://opensource.org/license/mit",
         "downloadUrl": f"{REPO_URL}/releases",
         "installUrl": f"{c['canonical']}#install",
-        "softwareRequirements": "Docker or Rust 1.88+, Telegram Bot API token, OpenAI-compatible LLM API key",
+        "softwareRequirements": "Docker or Rust 1.94+, Telegram Bot API token, OpenAI-compatible LLM API key",
         "softwareHelp": f"{REPO_URL}/blob/main/{'README.ru.md' if is_ru else 'README.md'}",
         "screenshot": [f"{BASE_URL}/assets/hero.webp", f"{BASE_URL}/assets/tavern-map.png"],
         "featureList": [card[0] for card in c["cards"]],
