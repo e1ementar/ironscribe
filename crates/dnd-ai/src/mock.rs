@@ -62,7 +62,7 @@ impl LlmProvider for MockLlmProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{ChatMessage, ToolCall};
+    use crate::provider::{ChatMessage, LlmStage, ToolCall};
 
     fn text_response(text: &str) -> CompletionResponse {
         CompletionResponse {
@@ -70,12 +70,15 @@ mod tests {
             tool_calls: vec![],
             input_tokens: 1,
             output_tokens: 2,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
         }
     }
 
     fn request(model: &str, content: &str) -> CompletionRequest {
         CompletionRequest {
             model: model.to_string(),
+            stage: LlmStage::DmResolve,
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: content.to_string(),
@@ -102,6 +105,8 @@ mod tests {
                 }],
                 input_tokens: 3,
                 output_tokens: 4,
+                cached_tokens: 0,
+                reasoning_tokens: 0,
             },
         ]);
 

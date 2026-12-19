@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::Utc;
 use clap::Parser;
 use dnd_ai::openai::{OpenAiCompatibleProvider, OpenAiConfig};
 use dnd_ai::provider::{
@@ -11,10 +12,11 @@ use dnd_ai::provider::{
 };
 use dnd_domain::scenario::starter_oneshot_ashen_dawn;
 use dnd_engine::TurnCoordinator;
+use dnd_storage::{LlmUsageRecord, Storage};
 use dnd_telegram::bot::{BotContext, run_polling};
+use dnd_telegram::build_styled_bot;
 use dnd_telemetry::{Metrics, TelemetryConfig, init_telemetry, spawn_observability_server};
 use secrecy::SecretString;
-use teloxide::Bot;
 use tracing::{Instrument, info};
 
 #[derive(Debug, Parser)]
@@ -123,6 +125,14 @@ struct Cli {
     #[arg(long, env = "SENTRY_DSN")]
     sentry_dsn: Option<String>,
 
+    /// Optional Bearer token required to read `/admin/stats`
+    #[arg(long, env = "ADMIN_STATS_TOKEN")]
+    admin_stats_token: Option<String>,
+
+    /// Include chat titles in structured business logs (`false` redacts PII by default)
+    #[arg(long, env = "LOG_PII", default_value_t = false)]
+    log_pii: bool,
+
     /// Run database migrations and exit
     #[arg(long, default_value_t = false)]
     migrate_only: bool,
@@ -131,6 +141,15 @@ struct Cli {
 struct InstrumentedLlmProvider {
     inner: OpenAiCompatibleProvider,
     metrics: Arc<Metrics>,
+    storage: Arc<dyn Storage>,
+}
+
+struct InflightGuard(Arc<Metrics>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.dec_llm_inflight();
+    }
 }
 
 #[async_trait]
@@ -141,22 +160,46 @@ impl LlmProvider for InstrumentedLlmProvider {
 
     async fn complete(&self, request: CompletionRequest) -> Result<CompletionResponse, LlmError> {
         let model = request.model.clone();
+        let stage = request.stage.as_str();
+        self.metrics.inc_llm_inflight();
+        let _inflight = InflightGuard(self.metrics.clone());
         let t0 = Instant::now();
-        let span = tracing::info_span!("llm.complete", model = %model);
+        let span = tracing::info_span!("llm.complete", model = %model, stage = stage);
         let res = self.inner.complete(request).instrument(span).await;
         let elapsed = t0.elapsed().as_secs_f64();
         match &res {
             Ok(resp) => {
-                self.metrics.record_llm(
+                let est_cost_micros = self.metrics.record_llm_call(
                     &model,
+                    stage,
                     true,
                     elapsed,
                     resp.input_tokens,
                     resp.output_tokens,
+                    resp.cached_tokens,
+                    resp.reasoning_tokens,
                 );
+                let rec = LlmUsageRecord {
+                    chat_id: 0,
+                    day_utc: Utc::now().format("%Y-%m-%d").to_string(),
+                    model: dnd_telemetry::bucket_model_name(&model).to_owned(),
+                    stage: stage.to_owned(),
+                    calls: 1,
+                    input_tokens: i64::from(resp.input_tokens),
+                    output_tokens: i64::from(resp.output_tokens),
+                    cached_tokens: i64::from(resp.cached_tokens),
+                    reasoning_tokens: i64::from(resp.reasoning_tokens),
+                    est_cost_micros,
+                };
+                let storage = self.storage.clone();
+                tokio::spawn(async move {
+                    let _ = storage.record_llm_usage(&rec).await;
+                });
             }
             Err(_) => {
-                self.metrics.record_llm(&model, false, elapsed, 0, 0);
+                let _ = self
+                    .metrics
+                    .record_llm_call(&model, stage, false, elapsed, 0, 0, 0, 0);
             }
         }
         res
@@ -177,6 +220,7 @@ async fn main() -> Result<()> {
         sentry_dsn: cli.sentry_dsn.clone(),
         version: version.clone(),
         db_backend: cli.database_backend.clone(),
+        log_pii: cli.log_pii,
     });
 
     info!(
@@ -194,7 +238,12 @@ async fn main() -> Result<()> {
     }
 
     let metrics = Arc::new(Metrics::new(&version, &cli.database_backend));
-    spawn_observability_server(cli.metrics_bind, storage.clone(), metrics.clone());
+    spawn_observability_server(
+        cli.metrics_bind,
+        storage.clone(),
+        metrics.clone(),
+        cli.admin_stats_token.clone(),
+    );
 
     let bot_token = cli
         .telegram_bot_token
@@ -208,7 +257,13 @@ async fn main() -> Result<()> {
         .validate()
         .map_err(|errs| anyhow::anyhow!("invalid starter scenario: {errs:?}"))?;
 
-    let effective_proxy = cli
+    let llm_proxy = cli
+        .https_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let telegram_proxy = cli
         .telegram_proxy
         .as_deref()
         .or(cli.https_proxy.as_deref())
@@ -221,11 +276,12 @@ async fn main() -> Result<()> {
         api_key: SecretString::from(llm_api_key),
         allow_private_urls: cli.llm_allow_private_urls,
         timeout_secs: 120,
-        proxy_url: effective_proxy.clone(),
+        proxy_url: llm_proxy,
     })?;
     let llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
         inner: raw_llm,
         metrics: metrics.clone(),
+        storage: storage.clone(),
     });
 
     let normalized_dm_effort = cli
@@ -262,15 +318,13 @@ async fn main() -> Result<()> {
     }
     let coordinator = Arc::new(coordinator);
 
-    let bot = if let Some(proxy_url) = effective_proxy.as_deref() {
-        info!("Configuring outbound HTTP proxy for Telegram and LLM clients");
-        let client = teloxide::net::default_reqwest_settings()
-            .proxy(reqwest::Proxy::all(proxy_url)?)
-            .build()?;
-        Bot::with_client(bot_token, client)
-    } else {
-        Bot::new(bot_token)
-    };
+    let mut tg_client_builder =
+        teloxide::net::default_reqwest_settings().connect_timeout(Duration::from_secs(15));
+    if let Some(proxy_url) = telegram_proxy.as_deref() {
+        info!("Configuring outbound HTTP proxy for Telegram client");
+        tg_client_builder = tg_client_builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    let bot = build_styled_bot(bot_token, tg_client_builder.build()?, metrics.clone());
     let ctx = Arc::new(
         BotContext::new(coordinator, metrics)
             .with_donate_url(cli.donate_url)

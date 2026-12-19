@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use dnd_storage::Storage;
 use dnd_telemetry::{Metrics, log_biz_event};
-use teloxide::prelude::*;
 use tracing::{info, warn};
 
+use crate::TgBot;
 use crate::bot::escape_html;
 use crate::target::{ChatTarget, is_chat_gone, send_text_html};
 
@@ -162,7 +162,7 @@ pub fn format_release_announcement(version: &str) -> Option<String> {
 /// active group chats subscribed to changelog updates that have not yet seen
 /// `CURRENT_VERSION`.
 pub async fn announce_current_release(
-    bot: Bot,
+    bot: TgBot,
     storage: std::sync::Arc<dyn Storage>,
     metrics: std::sync::Arc<Metrics>,
 ) {

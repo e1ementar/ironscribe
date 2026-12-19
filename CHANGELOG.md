@@ -4,6 +4,24 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-19
+
+### Для пользователей
+
+- Переработан контракт ставок и бросков: теперь 4 прозрачных исхода (Критический успех, Полный успех, Частичный успех, Провал), в карточке видна расшифровка формулы от характеристик и состояний героя, а рядом с кнопкой `🎲 Рискнуть` появилась реальная кнопка `🛡 Безопасно`, чтобы пройти сцену без броска.
+- Появилась команда `/hero` (карточка героя с HP, AC, характеристиками и снаряжением), обновлено описание статов в `/rules`, а в Telegram заработали цветные и неактивные кнопки Bot API 10.5 (`tg-raw`) и быстрые реакции `👀` -> `🎲` на реплаи игроков.
+- Генератор ваншотов теперь строго держится заданной игроком темы, а при сбоях сети или ИИ состояние героев и ходов надежно откатывается без дублей.
+
+### Added
+
+- Integrated `websanya/tg-raw` (`v0.2.0`) with `IronscribeButtonPolicy` (Bot API 10.5 `Primary`/`Success`/`Danger` and `disabled` result buttons via prefixed callback tokens), `setMessageReaction` (`👀` -> `🎲`) on player replies, batch `deleteMessages`, `/hero` command, and `[Безопасно]` (`choose_safe_fallback`) flow.
+- Overhauled stakes & roll resolution: `RollOutcome` (`CriticalSuccess`, `FullSuccess`, `PartialSuccess`, `Failure`), `StakesChoice::SafeFallback`, `formula_breakdown`, condition `Disadvantage` (`Poisoned`/`Frightened`/`Blinded`/`Restrained`), `exhaustion_penalty`, full stakes contract in `actions_digest`, static-first `dm_system_prompt` for Gemini prefix caching, and per-window anti-spam caps for `answer_question` and edited-message stakes recalculations.
+- Upgraded dual-stack observability: `.flatten_event(true)` in JSON logs, unified `ironscribe::llm` + `ironscribe::biz` + OpenMetrics perf metrics (`llm_duration`/`tokens` by stage, `turn_resolution`, `db_query`, `tg_api`/`429`, `sweeper_tick`, `outbox_pending`), `llm_usage_daily` table (SQLite & Postgres), SQL `COUNT`/`SUM` in `get_business_stats`, 30s RAM-cached `/admin/stats` with optional `ADMIN_STATS_TOKEN` and `LOG_PII`, plus two portable Grafana dashboards (`ironscribe-overview.json` for Infinity+Loki and `ironscribe-prometheus.json` for Prometheus) with a CI sync test.
+
+### Fixed
+
+- Fixed critical concurrency & state bugs: double window resolution race in `close_and_resolve_window_inner`, in-memory character `EffectBuffer` rollback on DM loop failure, CAS retry + unique `RollId` in `confirm_and_roll_now`, `TELEGRAM_PROXY` isolation from LLM proxy (LLM now uses `HTTPS_PROXY` only), 15s Telegram connect timeout + connect-only retry, `starter_oneshot_ashen_dawn` hook scene IDs, `build_themed_pregen` gear notes preservation, and explicit user theme preservation in `scenario_gen`.
+
 ## [0.10.0] - 2026-12-19
 
 ### Для пользователей

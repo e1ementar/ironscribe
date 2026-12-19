@@ -1,10 +1,14 @@
 //! Telegram chat + Forum Topic addressing (`ChatTarget`) and fallback senders.
 
+use std::time::Duration;
+
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatId, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, Message, MessageId, ParseMode,
     ThreadId, UserId,
 };
+
+use crate::TgBot;
 
 /// Destination chat plus optional Forum Topic thread id.
 /// `thread_id: None` targets General or a non-forum chat.
@@ -92,38 +96,52 @@ pub(crate) fn is_topic_gone(err: &teloxide::RequestError) -> bool {
     is_topic_gone_str(&err.to_string())
 }
 
+fn is_transient_connect_error(err: &teloxide::RequestError) -> bool {
+    matches!(err, teloxide::RequestError::Network(net) if net.is_connect())
+}
+
 async fn dispatch_text(
-    bot: &Bot,
+    bot: &TgBot,
     target: ChatTarget,
     text: &str,
     html: bool,
     keyboard: Option<InlineKeyboardMarkup>,
     use_thread: bool,
 ) -> ResponseResult<Message> {
-    let mut req = bot
-        .send_message(target.chat_id, text)
-        .link_preview_options(LinkPreviewOptions {
-            is_disabled: true,
-            url: None,
-            prefer_small_media: false,
-            prefer_large_media: false,
-            show_above_text: false,
-        });
-    if html {
-        req = req.parse_mode(ParseMode::Html);
+    let mut attempt = 0u8;
+    loop {
+        let mut req =
+            bot.send_message(target.chat_id, text)
+                .link_preview_options(LinkPreviewOptions {
+                    is_disabled: true,
+                    url: None,
+                    prefer_small_media: false,
+                    prefer_large_media: false,
+                    show_above_text: false,
+                });
+        if html {
+            req = req.parse_mode(ParseMode::Html);
+        }
+        if let Some(kb) = keyboard.clone() {
+            req = req.reply_markup(kb);
+        }
+        if use_thread && let Some(thread_id) = target.thread_id {
+            req = req.message_thread_id(thread_id);
+        }
+        match req.await {
+            Ok(msg) => return Ok(msg),
+            Err(err) if attempt == 0 && is_transient_connect_error(&err) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            Err(err) => return Err(err),
+        }
     }
-    if let Some(kb) = keyboard {
-        req = req.reply_markup(kb);
-    }
-    if use_thread && let Some(thread_id) = target.thread_id {
-        req = req.message_thread_id(thread_id);
-    }
-    req.await
 }
 
 /// Send an HTML message to `target`, falling back to General if the topic is closed/deleted.
 pub async fn send_text_html(
-    bot: &Bot,
+    bot: &TgBot,
     target: ChatTarget,
     text: &str,
     keyboard: Option<InlineKeyboardMarkup>,
@@ -138,7 +156,7 @@ pub async fn send_text_html(
 }
 
 /// Send a plain-text message to `target`, falling back to General if the topic is closed/deleted.
-pub async fn send_plain(bot: &Bot, target: ChatTarget, text: &str) -> ResponseResult<Message> {
+pub async fn send_plain(bot: &TgBot, target: ChatTarget, text: &str) -> ResponseResult<Message> {
     match dispatch_text(bot, target, text, false, None, true).await {
         Ok(sent) => Ok(sent),
         Err(err) if target.thread_id.is_some() && is_topic_gone(&err) => {
@@ -150,7 +168,7 @@ pub async fn send_plain(bot: &Bot, target: ChatTarget, text: &str) -> ResponseRe
 
 /// Send a photo with HTML caption to `target`, with General fallback.
 pub async fn send_photo_html(
-    bot: &Bot,
+    bot: &TgBot,
     target: ChatTarget,
     bytes: Vec<u8>,
     filename: &'static str,
@@ -180,7 +198,7 @@ pub async fn send_photo_html(
 
 /// Send a document with caption to `target`, with General fallback.
 pub async fn send_document_plain(
-    bot: &Bot,
+    bot: &TgBot,
     target: ChatTarget,
     bytes: Vec<u8>,
     filename: &'static str,

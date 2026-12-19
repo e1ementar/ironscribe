@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+chrono.workspace = true
 clap.workspace = true
 dnd-ai.workspace = true
 dnd-domain.workspace = true

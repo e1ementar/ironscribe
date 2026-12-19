@@ -10,11 +10,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -32,9 +32,12 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 use serde::Serialize;
+use tokio::sync::RwLock;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
+
+static LOG_PII_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 pub struct TelemetryConfig {
@@ -45,6 +48,7 @@ pub struct TelemetryConfig {
     pub sentry_dsn: Option<String>,
     pub version: String,
     pub db_backend: String,
+    pub log_pii: bool,
 }
 
 pub struct TelemetryGuard {
@@ -83,6 +87,7 @@ pub fn normalize_otlp_traces_endpoint(endpoint: &str) -> String {
 /// Initialize tracing (JSON or pretty), optional OpenTelemetry OTLP exporter, and optional GlitchTip/Sentry.
 #[must_use]
 pub fn init_telemetry(cfg: &TelemetryConfig) -> TelemetryGuard {
+    LOG_PII_ENABLED.store(cfg.log_pii, Ordering::Relaxed);
     let sentry_guard = cfg
         .sentry_dsn
         .as_deref()
@@ -134,6 +139,7 @@ pub fn init_telemetry(cfg: &TelemetryConfig) -> TelemetryGuard {
     let fmt_layer = if cfg.log_format.eq_ignore_ascii_case("json") {
         tracing_subscriber::fmt::layer()
             .json()
+            .flatten_event(true)
             .with_current_span(true)
             .with_span_list(false)
             .boxed()
@@ -185,6 +191,7 @@ pub enum CommandLabel {
     Rules,
     NewOneshot,
     Join,
+    Hero,
     Rename,
     Pause,
     Resume,
@@ -222,6 +229,8 @@ pub enum WindowCloseLabel {
 pub enum TokenDirection {
     Input,
     Output,
+    Cached,
+    Reasoning,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
@@ -267,12 +276,26 @@ struct D20FaceLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct LlmRequestLabels {
     model: String,
+    stage: &'static str,
     outcome: OutcomeLabel,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct TokenLabels {
+    model: String,
+    stage: &'static str,
     direction: TokenDirection,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DbOpLabels {
+    op: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TgApiLabels {
+    method: &'static str,
+    outcome: OutcomeLabel,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -294,8 +317,11 @@ pub struct Metrics {
     membership_events: Family<MembershipLabels, Counter>,
     chats_gauge: Family<ChatStatusLabels, Gauge>,
     chats_active_gauge: Family<ActiveWindowLabels, Gauge>,
+    chats_zero_turns_gauge: Gauge,
     campaigns_gauge: Gauge,
+    resolved_turns_gauge: Gauge,
     open_windows_gauge: Gauge,
+    outbox_pending_gauge: Gauge,
     characters_gauge: Gauge,
     turns_submitted: Counter,
     actions_edited: Counter,
@@ -306,8 +332,16 @@ pub struct Metrics {
     map_renders: Counter,
     llm_requests: Family<LlmRequestLabels, Counter>,
     llm_tokens: Family<TokenLabels, Counter>,
-    llm_duration: Histogram,
+    llm_duration: Family<LlmRequestLabels, Histogram>,
+    llm_inflight: Gauge,
     llm_consecutive_errors: AtomicU64,
+    turn_resolution_duration: Histogram,
+    db_query_duration: Family<DbOpLabels, Histogram>,
+    db_conflicts: Counter,
+    db_busy: Counter,
+    tg_api_duration: Family<TgApiLabels, Histogram>,
+    tg_429: Counter,
+    sweeper_tick_duration: Histogram,
     cleanup_deleted: Counter,
     cleanup_cancelled: Counter,
     changelog_announced: Counter,
@@ -363,6 +397,13 @@ impl Metrics {
             chats_active_gauge.clone(),
         );
 
+        let chats_zero_turns_gauge = Gauge::default();
+        registry.register(
+            "ironscribe_chats_zero_turns",
+            "Active chats that have not played any turn yet",
+            chats_zero_turns_gauge.clone(),
+        );
+
         let campaigns_gauge = Gauge::default();
         registry.register(
             "ironscribe_campaigns",
@@ -370,11 +411,25 @@ impl Metrics {
             campaigns_gauge.clone(),
         );
 
+        let resolved_turns_gauge = Gauge::default();
+        registry.register(
+            "ironscribe_resolved_turns",
+            "Total resolved turns across all campaigns",
+            resolved_turns_gauge.clone(),
+        );
+
         let open_windows_gauge = Gauge::default();
         registry.register(
             "ironscribe_open_windows",
             "Currently open turn/vote windows",
             open_windows_gauge.clone(),
+        );
+
+        let outbox_pending_gauge = Gauge::default();
+        registry.register(
+            "ironscribe_outbox_pending_rows",
+            "Pending rows in the Telegram delivery outbox",
+            outbox_pending_gauge.clone(),
         );
 
         let characters_gauge = Gauge::default();
@@ -447,11 +502,73 @@ impl Metrics {
             llm_tokens.clone(),
         );
 
-        let llm_duration = Histogram::new(exponential_buckets(0.25, 2.0, 10));
+        let llm_duration = Family::<LlmRequestLabels, Histogram>::new_with_constructor(|| {
+            Histogram::new(exponential_buckets(0.25, 2.0, 10))
+        });
         registry.register(
             "ironscribe_llm_duration_seconds",
-            "LLM request latency in seconds",
+            "LLM request latency in seconds by model, stage and outcome",
             llm_duration.clone(),
+        );
+
+        let llm_inflight = Gauge::default();
+        registry.register(
+            "ironscribe_llm_inflight",
+            "Currently in-flight outbound LLM requests",
+            llm_inflight.clone(),
+        );
+
+        let turn_resolution_duration = Histogram::new(exponential_buckets(0.5, 2.0, 9));
+        registry.register(
+            "ironscribe_turn_resolution_seconds",
+            "End-to-end turn resolution duration in seconds",
+            turn_resolution_duration.clone(),
+        );
+
+        let db_query_duration = Family::<DbOpLabels, Histogram>::new_with_constructor(|| {
+            Histogram::new(exponential_buckets(0.001, 2.0, 10))
+        });
+        registry.register(
+            "ironscribe_db_query_duration_seconds",
+            "Database query latency in seconds by operation",
+            db_query_duration.clone(),
+        );
+
+        let db_conflicts = Counter::default();
+        registry.register(
+            "ironscribe_db_conflicts",
+            "Optimistic locking version conflicts in storage",
+            db_conflicts.clone(),
+        );
+
+        let db_busy = Counter::default();
+        registry.register(
+            "ironscribe_db_busy",
+            "Database busy/locked transient errors",
+            db_busy.clone(),
+        );
+
+        let tg_api_duration = Family::<TgApiLabels, Histogram>::new_with_constructor(|| {
+            Histogram::new(exponential_buckets(0.05, 2.0, 9))
+        });
+        registry.register(
+            "ironscribe_tg_api_duration_seconds",
+            "Telegram Bot API call latency in seconds",
+            tg_api_duration.clone(),
+        );
+
+        let tg_429 = Counter::default();
+        registry.register(
+            "ironscribe_tg_429",
+            "Telegram Bot API 429 Too Many Requests responses",
+            tg_429.clone(),
+        );
+
+        let sweeper_tick_duration = Histogram::new(exponential_buckets(0.01, 2.0, 10));
+        registry.register(
+            "ironscribe_sweeper_tick_seconds",
+            "Background deadline and outbox sweeper tick duration in seconds",
+            sweeper_tick_duration.clone(),
         );
 
         let cleanup_deleted = Counter::default();
@@ -484,8 +601,11 @@ impl Metrics {
             membership_events,
             chats_gauge,
             chats_active_gauge,
+            chats_zero_turns_gauge,
             campaigns_gauge,
+            resolved_turns_gauge,
             open_windows_gauge,
+            outbox_pending_gauge,
             characters_gauge,
             turns_submitted,
             actions_edited,
@@ -497,7 +617,15 @@ impl Metrics {
             llm_requests,
             llm_tokens,
             llm_duration,
+            llm_inflight,
             llm_consecutive_errors: AtomicU64::new(0),
+            turn_resolution_duration,
+            db_query_duration,
+            db_conflicts,
+            db_busy,
+            tg_api_duration,
+            tg_429,
+            sweeper_tick_duration,
             cleanup_deleted,
             cleanup_cancelled,
             changelog_announced,
@@ -565,14 +693,66 @@ impl Metrics {
         }
     }
 
-    pub fn record_llm(
+    pub fn inc_llm_inflight(&self) {
+        self.llm_inflight.inc();
+    }
+
+    pub fn dec_llm_inflight(&self) {
+        self.llm_inflight.dec();
+    }
+
+    pub fn record_turn_resolution(&self, duration_secs: f64) {
+        self.turn_resolution_duration.observe(duration_secs);
+    }
+
+    pub fn record_db_op(
+        &self,
+        op: &'static str,
+        duration_secs: f64,
+        is_conflict: bool,
+        is_busy: bool,
+    ) {
+        self.db_query_duration
+            .get_or_create(&DbOpLabels { op })
+            .observe(duration_secs);
+        if is_conflict {
+            self.db_conflicts.inc();
+        }
+        if is_busy {
+            self.db_busy.inc();
+        }
+    }
+
+    pub fn record_tg_api(&self, method: &'static str, ok: bool, duration_secs: f64, is_429: bool) {
+        let outcome = if ok {
+            OutcomeLabel::Ok
+        } else {
+            OutcomeLabel::Error
+        };
+        self.tg_api_duration
+            .get_or_create(&TgApiLabels { method, outcome })
+            .observe(duration_secs);
+        if is_429 {
+            self.tg_429.inc();
+        }
+    }
+
+    pub fn record_sweeper_tick(&self, duration_secs: f64) {
+        self.sweeper_tick_duration.observe(duration_secs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_llm_call(
         &self,
         model: &str,
+        stage: &'static str,
         ok: bool,
         duration_secs: f64,
         input_tokens: u32,
         output_tokens: u32,
-    ) {
+        cached_tokens: u32,
+        reasoning_tokens: u32,
+    ) -> i64 {
         let bucket = bucket_model_name(model).to_owned();
         let outcome = if ok {
             self.llm_consecutive_errors.store(0, Ordering::Relaxed);
@@ -581,16 +761,20 @@ impl Metrics {
             self.llm_consecutive_errors.fetch_add(1, Ordering::Relaxed);
             OutcomeLabel::Error
         };
-        self.llm_requests
-            .get_or_create(&LlmRequestLabels {
-                model: bucket,
-                outcome,
-            })
-            .inc();
-        self.llm_duration.observe(duration_secs);
+        let req_labels = LlmRequestLabels {
+            model: bucket.clone(),
+            stage,
+            outcome,
+        };
+        self.llm_requests.get_or_create(&req_labels).inc();
+        self.llm_duration
+            .get_or_create(&req_labels)
+            .observe(duration_secs);
         if input_tokens > 0 {
             self.llm_tokens
                 .get_or_create(&TokenLabels {
+                    model: bucket.clone(),
+                    stage,
                     direction: TokenDirection::Input,
                 })
                 .inc_by(u64::from(input_tokens));
@@ -598,10 +782,70 @@ impl Metrics {
         if output_tokens > 0 {
             self.llm_tokens
                 .get_or_create(&TokenLabels {
+                    model: bucket.clone(),
+                    stage,
                     direction: TokenDirection::Output,
                 })
                 .inc_by(u64::from(output_tokens));
         }
+        if cached_tokens > 0 {
+            self.llm_tokens
+                .get_or_create(&TokenLabels {
+                    model: bucket.clone(),
+                    stage,
+                    direction: TokenDirection::Cached,
+                })
+                .inc_by(u64::from(cached_tokens));
+        }
+        if reasoning_tokens > 0 {
+            self.llm_tokens
+                .get_or_create(&TokenLabels {
+                    model: bucket.clone(),
+                    stage,
+                    direction: TokenDirection::Reasoning,
+                })
+                .inc_by(u64::from(reasoning_tokens));
+        }
+
+        let est_cost_micros =
+            estimate_llm_cost_micros(&bucket, input_tokens, output_tokens, cached_tokens);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let duration_ms = (duration_secs * 1000.0).max(0.0) as u64;
+        tracing::info!(
+            target: "ironscribe::llm",
+            event = "llm_call",
+            model = %bucket,
+            stage = stage,
+            ok = ok,
+            duration_ms = duration_ms,
+            input_tokens = input_tokens,
+            output_tokens = output_tokens,
+            cached_tokens = cached_tokens,
+            reasoning_tokens = reasoning_tokens,
+            est_cost_micros = est_cost_micros,
+            "llm call"
+        );
+        est_cost_micros
+    }
+
+    pub fn record_llm(
+        &self,
+        model: &str,
+        ok: bool,
+        duration_secs: f64,
+        input_tokens: u32,
+        output_tokens: u32,
+    ) {
+        let _ = self.record_llm_call(
+            model,
+            "dm_resolve",
+            ok,
+            duration_secs,
+            input_tokens,
+            output_tokens,
+            0,
+            0,
+        );
     }
 
     pub fn refresh_from_stats(&self, stats: &BusinessStats) {
@@ -621,8 +865,11 @@ impl Metrics {
                 window: ActiveWindowLabel::D7,
             })
             .set(stats.chats_active_7d);
+        self.chats_zero_turns_gauge.set(stats.chats_zero_turns);
         self.campaigns_gauge.set(stats.total_campaigns);
+        self.resolved_turns_gauge.set(stats.total_resolved_turns);
         self.open_windows_gauge.set(stats.open_windows);
+        self.outbox_pending_gauge.set(stats.outbox_pending);
         self.characters_gauge.set(stats.total_characters);
     }
 
@@ -665,6 +912,29 @@ pub fn bucket_model_name(model: &str) -> &'static str {
     }
 }
 
+/// Rough cost estimate in micro-dollars (1e-6 USD) per LLM call for cost telemetry.
+#[must_use]
+pub fn estimate_llm_cost_micros(
+    model_bucket: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+    cached_tokens: u32,
+) -> i64 {
+    // Rates in micro-dollars per 1M tokens (= USD/1M * 1_000_000):
+    // e.g. $0.50 / 1M -> 500_000 micros per 1M -> 0.5 micros per token.
+    let (in_per_m, cached_per_m, out_per_m): (i64, i64, i64) = match model_bucket {
+        "gemini-flash" => (250_000, 25_000, 1_500_000),
+        "gemini-4" => (1_250_000, 125_000, 10_000_000),
+        "claude" => (3_000_000, 300_000, 15_000_000),
+        "gpt" => (2_500_000, 625_000, 10_000_000),
+        _ => (500_000, 100_000, 2_000_000),
+    };
+    let uncached = i64::from(input_tokens.saturating_sub(cached_tokens));
+    let cached = i64::from(cached_tokens);
+    let output = i64::from(output_tokens);
+    (uncached * in_per_m + cached * cached_per_m + output * out_per_m) / 1_000_000
+}
+
 /// Emit a structured business event to `target = "ironscribe::biz"` for Alloy -> Loki.
 pub fn log_biz_event(
     event: &'static str,
@@ -673,11 +943,16 @@ pub fn log_biz_event(
     campaign_id: Option<&str>,
     detail: &str,
 ) {
+    let safe_title = if LOG_PII_ENABLED.load(Ordering::Relaxed) {
+        chat_title.unwrap_or("")
+    } else {
+        ""
+    };
     tracing::info!(
         target: "ironscribe::biz",
         event = event,
         chat_id = chat_id,
-        chat_title = chat_title.unwrap_or(""),
+        chat_title = safe_title,
         campaign_id = campaign_id.unwrap_or(""),
         detail = detail,
         "business event"
@@ -688,6 +963,8 @@ pub fn log_biz_event(
 struct HttpState {
     storage: Arc<dyn Storage>,
     metrics: Arc<Metrics>,
+    cached_stats: Arc<RwLock<Option<BusinessStats>>>,
+    admin_stats_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -757,10 +1034,32 @@ async fn handle_healthz(State(state): State<HttpState>) -> impl IntoResponse {
     )
 }
 
-async fn handle_admin_stats(State(state): State<HttpState>) -> impl IntoResponse {
+async fn handle_admin_stats(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(expected) = state.admin_stats_token.as_deref() {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        if provided != Some(expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(cached) = state.cached_stats.read().await.clone() {
+        return (StatusCode::OK, Json(serde_json::json!(cached))).into_response();
+    }
+
     match state.storage.get_business_stats(now_ms()).await {
         Ok(summary) => {
             state.metrics.refresh_from_stats(&summary);
+            *state.cached_stats.write().await = Some(summary.clone());
             (StatusCode::OK, Json(serde_json::json!(summary))).into_response()
         }
         Err(err) => {
@@ -775,25 +1074,36 @@ async fn handle_admin_stats(State(state): State<HttpState>) -> impl IntoResponse
 }
 
 /// Spawn the observability HTTP server (`/metrics`, `/healthz`, `/admin/stats`)
-/// and a 30-second background DB gauge refresher.
+/// and a 30-second background DB gauge + RAM stats cache refresher.
 pub fn spawn_observability_server(
     bind: SocketAddr,
     storage: Arc<dyn Storage>,
     metrics: Arc<Metrics>,
+    admin_stats_token: Option<String>,
 ) {
+    let cached_stats: Arc<RwLock<Option<BusinessStats>>> = Arc::new(RwLock::new(None));
     let refresh_storage = storage.clone();
     let refresh_metrics = metrics.clone();
+    let refresh_cache = cached_stats.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(30));
         loop {
             ticker.tick().await;
             if let Ok(stats) = refresh_storage.get_business_stats(now_ms()).await {
                 refresh_metrics.refresh_from_stats(&stats);
+                *refresh_cache.write().await = Some(stats);
             }
         }
     });
 
-    let state = HttpState { storage, metrics };
+    let state = HttpState {
+        storage,
+        metrics,
+        cached_stats,
+        admin_stats_token: admin_stats_token
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    };
     let app = Router::new()
         .route("/metrics", get(handle_metrics))
         .route("/healthz", get(handle_healthz))
@@ -832,7 +1142,9 @@ mod tests {
         assert!(text.contains("ironscribe_build_info"));
         assert!(text.contains("ironscribe_d20_faces_total{face=\"20\"} 1"));
         assert!(text.contains("ironscribe_d20_faces_total{face=\"1\"} 1"));
-        assert!(text.contains("ironscribe_llm_tokens_total{direction=\"Input\"} 250"));
+        assert!(text.contains(
+            "ironscribe_llm_tokens_total{model=\"gemini-flash\",stage=\"dm_resolve\",direction=\"Input\"} 250"
+        ));
     }
 
     #[test]
@@ -899,5 +1211,62 @@ mod tests {
             received.starts_with("POST /v1/traces HTTP/"),
             "unexpected OTLP request: {received}"
         );
+    }
+
+    #[test]
+    fn grafana_dashboards_match_code_metrics_and_stats_schema() {
+        let overview_raw = include_str!("../../../deploy/grafana/ironscribe-overview.json");
+        let prom_raw = include_str!("../../../deploy/grafana/ironscribe-prometheus.json");
+        let overview: serde_json::Value =
+            serde_json::from_str(overview_raw).expect("valid ironscribe-overview.json");
+        let prom: serde_json::Value =
+            serde_json::from_str(prom_raw).expect("valid ironscribe-prometheus.json");
+
+        // Verify every /admin/stats root_selector in overview exists in BusinessStats JSON.
+        let sample_stats = serde_json::to_value(BusinessStats::default()).unwrap();
+        let stats_obj = sample_stats.as_object().unwrap();
+        for panel in overview["panels"].as_array().unwrap() {
+            if let Some(targets) = panel.get("targets").and_then(|t| t.as_array()) {
+                for target in targets {
+                    if let Some(sel) = target.get("root_selector").and_then(|s| s.as_str())
+                        && !sel.is_empty()
+                    {
+                        assert!(
+                            stats_obj.contains_key(sel),
+                            "overview dashboard root_selector '{sel}' missing from BusinessStats"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Populate every metric family and verify every ironscribe_* metric in prom dashboard exists.
+        let m = Metrics::new("0.11.0", "sqlite");
+        m.refresh_from_stats(&BusinessStats::default());
+        m.record_roll(Some(20));
+        let _ = m.record_llm_call("gemini-4", "dm_resolve", true, 1.2, 100, 50, 10, 5);
+        m.inc_llm_inflight();
+        m.record_turn_resolution(1.5);
+        m.record_db_op("upsert_window", 0.005, true, true);
+        m.record_tg_api("sendMessage", false, 0.2, true);
+        m.record_sweeper_tick(0.05);
+        let encoded = m.encode_openmetrics();
+
+        for panel in prom["panels"].as_array().unwrap() {
+            if let Some(targets) = panel.get("targets").and_then(|t| t.as_array()) {
+                for target in targets {
+                    if let Some(expr) = target.get("expr").and_then(|e| e.as_str()) {
+                        for token in expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                            if token.starts_with("ironscribe_") {
+                                assert!(
+                                    encoded.contains(token),
+                                    "prometheus dashboard metric '{token}' not found in /metrics output"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

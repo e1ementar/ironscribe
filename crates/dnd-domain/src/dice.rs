@@ -422,6 +422,24 @@ pub struct RollResult {
     pub total: i64,
 }
 
+impl RollResult {
+    /// Returns the kept natural d20 value if this roll is a single kept d20 check
+    /// (including `2d20kh1` advantage and `2d20kl1` disadvantage).
+    #[must_use]
+    pub fn natural_d20(&self) -> Option<u32> {
+        for term in &self.terms {
+            if matches!(term.term, Term::Dice { sides: 20, .. }) {
+                let mut kept = term.rolls.iter().filter(|r| r.kept).map(|r| r.value);
+                let first = kept.next()?;
+                if kept.next().is_none() {
+                    return Some(first);
+                }
+            }
+        }
+        None
+    }
+}
+
 impl fmt::Display for RollResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, term) in self.terms.iter().enumerate() {

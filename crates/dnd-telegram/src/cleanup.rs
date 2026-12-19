@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use dnd_telemetry::Metrics;
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardMarkup, MessageId};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tracing::debug;
+
+use crate::{CB_NOOP_DISABLED, TgBot};
 
 /// Minimum allowed non-zero auto-cleanup TTL (seconds).
 pub const MIN_CLEANUP_SECS: u64 = 10;
@@ -35,7 +37,7 @@ impl CleanupTracker {
     /// Passing a zero delay is a no-op.
     pub async fn schedule_delete(
         self: &Arc<Self>,
-        bot: Bot,
+        bot: TgBot,
         metrics: Arc<Metrics>,
         chat_id: ChatId,
         msg_id: MessageId,
@@ -88,9 +90,32 @@ impl CleanupTracker {
     }
 }
 
+/// Batch-delete up to 100 messages per Bot API `deleteMessages` call.
+pub async fn delete_messages_batch(
+    bot: &TgBot,
+    chat_id: ChatId,
+    msg_ids: &[MessageId],
+    metrics: &Metrics,
+) {
+    for chunk in msg_ids.chunks(100) {
+        if chunk.is_empty() {
+            continue;
+        }
+        if bot
+            .delete_messages(chat_id, chunk.iter().copied())
+            .await
+            .is_ok()
+        {
+            for _ in chunk {
+                metrics.record_cleanup_deleted();
+            }
+        }
+    }
+}
+
 /// Remove inline buttons from a closed scoreboard message so old history does
 /// not accumulate dead buttons. Errors are logged and ignored.
-pub async fn clear_inline_buttons(bot: &Bot, chat_id: ChatId, msg_id: MessageId) {
+pub async fn clear_inline_buttons(bot: &TgBot, chat_id: ChatId, msg_id: MessageId) {
     if let Err(err) = bot
         .edit_message_reply_markup(chat_id, msg_id)
         .reply_markup(InlineKeyboardMarkup::default())
@@ -102,6 +127,32 @@ pub async fn clear_inline_buttons(bot: &Bot, chat_id: ChatId, msg_id: MessageId)
             error = %err,
             "could not clear inline buttons on closed scoreboard"
         );
+    }
+}
+
+/// Replace inline buttons with a single Bot API 10.5 disabled result button (`disabled: true`).
+pub async fn set_disabled_result_button(
+    bot: &TgBot,
+    chat_id: ChatId,
+    msg_id: MessageId,
+    label: &str,
+) {
+    let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        label.to_owned(),
+        CB_NOOP_DISABLED,
+    )]]);
+    if let Err(err) = bot
+        .edit_message_reply_markup(chat_id, msg_id)
+        .reply_markup(kb)
+        .await
+    {
+        debug!(
+            chat_id = chat_id.0,
+            msg_id = msg_id.0,
+            error = %err,
+            "could not set disabled result button; falling back to clearing markup"
+        );
+        clear_inline_buttons(bot, chat_id, msg_id).await;
     }
 }
 

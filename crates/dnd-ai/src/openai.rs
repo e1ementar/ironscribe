@@ -175,9 +175,23 @@ struct WireToolCallFunction {
 }
 
 #[derive(Deserialize)]
+struct PromptTokensDetails {
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct CompletionTokensDetails {
+    reasoning_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct Usage {
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 impl OpenAiCompatibleProvider {
@@ -382,6 +396,16 @@ fn parse_chat_completion(json: &serde_json::Value) -> Result<CompletionResponse,
         output_tokens: usage
             .as_ref()
             .and_then(|u| u.completion_tokens)
+            .unwrap_or(0),
+        cached_tokens: usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .and_then(|d| d.cached_tokens)
+            .unwrap_or(0),
+        reasoning_tokens: usage
+            .as_ref()
+            .and_then(|u| u.completion_tokens_details.as_ref())
+            .and_then(|d| d.reasoning_tokens)
             .unwrap_or(0),
     })
 }

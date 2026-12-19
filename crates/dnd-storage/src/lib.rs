@@ -44,6 +44,8 @@ pub struct BotChatRecord {
     pub status: String,
     pub added_at_ms: u64,
     pub last_activity_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at_ms: Option<u64>,
     pub turns_count: i64,
     pub rolls_count: i64,
     pub commands_count: i64,
@@ -68,14 +70,33 @@ pub struct BusinessStats {
     pub left_chats: i64,
     pub chats_active_24h: i64,
     pub chats_active_7d: i64,
+    pub chats_zero_turns: i64,
     pub total_campaigns: i64,
     pub open_windows: i64,
+    pub outbox_pending: i64,
     pub total_characters: i64,
     pub total_events: i64,
     pub total_turns: i64,
+    pub total_resolved_turns: i64,
     pub total_rolls: i64,
+    pub chats_truncated: bool,
     pub chats: Vec<BotChatRecord>,
     pub recent_campaigns: Vec<CampaignStatRow>,
+}
+
+/// Daily per-chat LLM usage counter for cost & quota calibration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmUsageRecord {
+    pub chat_id: i64,
+    pub day_utc: String,
+    pub model: String,
+    pub stage: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub est_cost_micros: i64,
 }
 
 /// Per-chat service settings (message cleanup TTL and release changelog announcements).
@@ -271,6 +292,7 @@ pub trait Storage: Send + Sync {
         chat_id: i64,
         limit: i64,
     ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>>;
+    async fn record_llm_usage(&self, rec: &LlmUsageRecord) -> Result<()>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

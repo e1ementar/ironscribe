@@ -72,12 +72,21 @@ pub fn build_themed_pregen(
             || pick_pregen_name(archetype, seed).to_owned(),
             ToOwned::to_owned,
         );
+    let default_notes: Vec<Option<String>> = sheet
+        .inventory
+        .iter()
+        .map(|item| item.notes.clone())
+        .collect();
     let gear: Vec<Item> = custom_gear
         .iter()
         .map(|g| g.trim())
         .filter(|g| !g.is_empty())
         .take(3)
-        .map(|g| Item::new(g, 1, None))
+        .enumerate()
+        .map(|(idx, g)| {
+            let notes = default_notes.get(idx).cloned().flatten();
+            Item::new(g, 1, notes)
+        })
         .collect();
     if !gear.is_empty() {
         sheet.inventory = gear;

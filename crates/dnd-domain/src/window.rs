@@ -48,6 +48,66 @@ pub enum WindowStatus {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollOutcome {
+    CriticalSuccess,
+    FullSuccess,
+    PartialSuccess,
+    Failure,
+}
+
+impl RollOutcome {
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        !matches!(self, Self::Failure)
+    }
+
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::CriticalSuccess => "Критический успех",
+            Self::FullSuccess => "Успех",
+            Self::PartialSuccess => "Успех с ценой",
+            Self::Failure => "Провал",
+        }
+    }
+}
+
+/// Classify a d20 roll against `dc` into 4 transparent outcomes.
+/// - `CriticalSuccess`: natural 20 or `total >= dc + 5`
+/// - `FullSuccess`: `dc <= total < dc + 5` (and not natural 1)
+/// - `PartialSuccess`: `dc - 2 <= total < dc` (and not natural 1)
+/// - Failure: natural 1 or `total <= dc - 3`
+#[must_use]
+pub fn classify_roll_outcome(roll: &RollResult, dc: u8) -> RollOutcome {
+    let target = i64::from(dc);
+    let nat_d20 = roll.natural_d20();
+    if nat_d20 == Some(20) {
+        return RollOutcome::CriticalSuccess;
+    }
+    if nat_d20 == Some(1) {
+        return RollOutcome::Failure;
+    }
+    if roll.total >= target + 5 {
+        RollOutcome::CriticalSuccess
+    } else if roll.total >= target {
+        RollOutcome::FullSuccess
+    } else if roll.total >= target - 2 {
+        RollOutcome::PartialSuccess
+    } else {
+        RollOutcome::Failure
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StakesChoice {
+    #[default]
+    RiskyRoll,
+    SafeFallback,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StakesProposal {
     pub understood_intent: String,
@@ -60,6 +120,10 @@ pub struct StakesProposal {
     pub message_id: Option<i64>,
     #[serde(default)]
     pub leverage_label: Option<String>,
+    #[serde(default)]
+    pub formula_breakdown: Option<String>,
+    #[serde(default)]
+    pub chosen_branch: StakesChoice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -210,6 +274,45 @@ impl ActionWindow {
         Ok(())
     }
 
+    pub fn choose_safe_fallback(&mut self, user: UserId) -> Result<String, WindowError> {
+        if self.status != WindowStatus::Open {
+            return Err(WindowError::WindowNotOpen);
+        }
+        if self.kind != WindowKind::Action {
+            return Err(WindowError::WrongWindowKind);
+        }
+        match self.slots.get_mut(&user) {
+            Some(PlayerSlotState::ActionRecorded {
+                stakes,
+                confirmed,
+                locked_roll,
+                ready,
+                ..
+            }) => {
+                if locked_roll.is_some() || *ready {
+                    return Err(WindowError::RollAlreadyLocked);
+                }
+                let fallback_text = stakes
+                    .as_deref()
+                    .map(|s| s.safe_fallback.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or(WindowError::NoActionRecorded)?;
+                if let Some(st) = stakes.as_deref_mut() {
+                    st.dc = None;
+                    st.formula = None;
+                    st.chosen_branch = StakesChoice::SafeFallback;
+                }
+                *confirmed = true;
+                *locked_roll = None;
+                *ready = true;
+                Ok(fallback_text)
+            }
+            Some(PlayerSlotState::Paused { .. }) => Err(WindowError::PlayerPaused),
+            Some(PlayerSlotState::Pending) => Err(WindowError::NoActionRecorded),
+            None => Err(WindowError::SlotMissing(user)),
+        }
+    }
+
     pub fn confirm_and_lock_roll(
         &mut self,
         user: UserId,
@@ -228,7 +331,7 @@ impl ActionWindow {
                 ready,
                 ..
             }) => {
-                if locked_roll.is_some() {
+                if locked_roll.is_some() || *ready {
                     return Err(WindowError::RollAlreadyLocked);
                 }
                 *confirmed = true;

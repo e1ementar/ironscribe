@@ -890,20 +890,23 @@ impl Storage for PostgresStorage {
         now_ms: u64,
     ) -> Result<()> {
         let now = to_i64(now_ms)?;
+        let left_at = (status != "active").then_some(now);
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms)
-             VALUES ($1, $2, $3, $4, $5, $5)
+            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $5, $6)
              ON CONFLICT(chat_id) DO UPDATE SET
                chat_type = EXCLUDED.chat_type,
                title = COALESCE(EXCLUDED.title, bot_chats.title),
                status = EXCLUDED.status,
-               last_activity_ms = EXCLUDED.last_activity_ms",
+               last_activity_ms = CASE WHEN EXCLUDED.status = 'active' THEN EXCLUDED.last_activity_ms ELSE bot_chats.last_activity_ms END,
+               left_at_ms = CASE WHEN EXCLUDED.status = 'active' THEN NULL ELSE COALESCE(EXCLUDED.left_at_ms, bot_chats.left_at_ms) END",
         )
         .bind(chat_id)
         .bind(chat_type)
         .bind(title)
         .bind(status)
         .bind(now)
+        .bind(left_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -939,6 +942,17 @@ impl Storage for PostgresStorage {
     #[allow(clippy::too_many_lines)]
     async fn get_business_stats(&self, now_ms: u64) -> Result<crate::BusinessStats> {
         #[derive(sqlx::FromRow)]
+        struct ChatAggRow {
+            total_chats: i64,
+            active_chats: i64,
+            left_chats: i64,
+            chats_active_24h: i64,
+            chats_active_7d: i64,
+            chats_zero_turns: i64,
+            total_turns: i64,
+            total_rolls: i64,
+        }
+        #[derive(sqlx::FromRow)]
         struct ChatRow {
             chat_id: i64,
             chat_type: String,
@@ -946,6 +960,7 @@ impl Storage for PostgresStorage {
             status: String,
             added_at_ms: i64,
             last_activity_ms: i64,
+            left_at_ms: Option<i64>,
             turns_count: i64,
             rolls_count: i64,
             commands_count: i64,
@@ -962,9 +977,42 @@ impl Storage for PostgresStorage {
             chat_title: Option<String>,
         }
 
+        let day_ms: u64 = 86_400_000;
+        let cutoff_24h = to_i64(now_ms.saturating_sub(day_ms))?;
+        let cutoff_7d = to_i64(now_ms.saturating_sub(7 * day_ms))?;
+
+        let agg = sqlx::query_as::<_, ChatAggRow>(
+            "SELECT COUNT(*)::bigint AS total_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0)::bigint AS active_chats,
+                    COALESCE(SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END), 0)::bigint AS left_chats,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= $1 THEN 1 ELSE 0 END), 0)::bigint AS chats_active_24h,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND last_activity_ms >= $2 THEN 1 ELSE 0 END), 0)::bigint AS chats_active_7d,
+                    COALESCE(SUM(CASE WHEN status = 'active' AND turns_count = 0 THEN 1 ELSE 0 END), 0)::bigint AS chats_zero_turns,
+                    COALESCE(SUM(turns_count), 0)::bigint AS total_turns,
+                    COALESCE(SUM(rolls_count), 0)::bigint AS total_rolls
+               FROM bot_chats",
+        )
+        .bind(cutoff_24h)
+        .bind(cutoff_7d)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let mut stats = crate::BusinessStats {
+            total_chats: agg.total_chats,
+            active_chats: agg.active_chats,
+            left_chats: agg.left_chats,
+            chats_active_24h: agg.chats_active_24h,
+            chats_active_7d: agg.chats_active_7d,
+            chats_zero_turns: agg.chats_zero_turns,
+            total_turns: agg.total_turns,
+            total_rolls: agg.total_rolls,
+            chats_truncated: agg.total_chats > 200,
+            ..Default::default()
+        };
+
         let rows = sqlx::query_as::<_, ChatRow>(
             "SELECT chat_id, chat_type, title, status, added_at_ms, last_activity_ms,
-                    turns_count, rolls_count, commands_count
+                    left_at_ms, turns_count, rolls_count, commands_count
                FROM bot_chats
               ORDER BY last_activity_ms DESC
               LIMIT 200",
@@ -972,35 +1020,15 @@ impl Storage for PostgresStorage {
         .fetch_all(&self.pool)
         .await?;
 
-        let day_ms: u64 = 86_400_000;
-        let cutoff_24h = now_ms.saturating_sub(day_ms);
-        let cutoff_7d = now_ms.saturating_sub(7 * day_ms);
-
-        let mut stats = crate::BusinessStats::default();
         for r in rows {
-            let added = u64::try_from(r.added_at_ms).unwrap_or(0);
-            let last = u64::try_from(r.last_activity_ms).unwrap_or(0);
-            stats.total_chats += 1;
-            if r.status == "active" {
-                stats.active_chats += 1;
-            } else {
-                stats.left_chats += 1;
-            }
-            if last >= cutoff_24h {
-                stats.chats_active_24h += 1;
-            }
-            if last >= cutoff_7d {
-                stats.chats_active_7d += 1;
-            }
-            stats.total_turns += r.turns_count;
-            stats.total_rolls += r.rolls_count;
             stats.chats.push(crate::BotChatRecord {
                 chat_id: r.chat_id,
                 chat_type: r.chat_type,
                 title: r.title,
                 status: r.status,
-                added_at_ms: added,
-                last_activity_ms: last,
+                added_at_ms: u64::try_from(r.added_at_ms).unwrap_or(0),
+                last_activity_ms: u64::try_from(r.last_activity_ms).unwrap_or(0),
+                left_at_ms: r.left_at_ms.and_then(|v| u64::try_from(v).ok()),
                 turns_count: r.turns_count,
                 rolls_count: r.rolls_count,
                 commands_count: r.commands_count,
@@ -1010,11 +1038,19 @@ impl Storage for PostgresStorage {
         stats.total_campaigns = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM campaigns")
             .fetch_one(&self.pool)
             .await?;
+        stats.total_resolved_turns =
+            sqlx::query_scalar::<_, i64>("SELECT COALESCE(SUM(turn), 0)::bigint FROM campaigns")
+                .fetch_one(&self.pool)
+                .await?;
         stats.open_windows = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM action_windows WHERE status = 'open'",
         )
         .fetch_one(&self.pool)
         .await?;
+        stats.outbox_pending =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending_deliveries")
+                .fetch_one(&self.pool)
+                .await?;
         stats.total_characters = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM characters")
             .fetch_one(&self.pool)
             .await?;
@@ -1159,9 +1195,11 @@ impl Storage for PostgresStorage {
     }
 
     async fn mark_chat_left(&self, chat_id: i64) -> Result<()> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE bot_chats SET status = 'left' WHERE chat_id = $1")
+        sqlx::query("UPDATE bot_chats SET status = 'left', left_at_ms = $2 WHERE chat_id = $1")
             .bind(chat_id)
+            .bind(now_ms)
             .execute(&mut *tx)
             .await?;
         sqlx::query(
@@ -1322,6 +1360,35 @@ impl Storage for PostgresStorage {
         rows.into_iter()
             .map(|(json,)| Ok(serde_json::from_str(&json)?))
             .collect()
+    }
+
+    async fn record_llm_usage(&self, rec: &crate::LlmUsageRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO llm_usage_daily
+                (chat_id, day_utc, model, stage, calls, input_tokens, output_tokens,
+                 cached_tokens, reasoning_tokens, est_cost_micros)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (chat_id, day_utc, model, stage) DO UPDATE SET
+                calls = llm_usage_daily.calls + EXCLUDED.calls,
+                input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                cached_tokens = llm_usage_daily.cached_tokens + EXCLUDED.cached_tokens,
+                reasoning_tokens = llm_usage_daily.reasoning_tokens + EXCLUDED.reasoning_tokens,
+                est_cost_micros = llm_usage_daily.est_cost_micros + EXCLUDED.est_cost_micros",
+        )
+        .bind(rec.chat_id)
+        .bind(&rec.day_utc)
+        .bind(&rec.model)
+        .bind(&rec.stage)
+        .bind(rec.calls)
+        .bind(rec.input_tokens)
+        .bind(rec.output_tokens)
+        .bind(rec.cached_tokens)
+        .bind(rec.reasoning_tokens)
+        .bind(rec.est_cost_micros)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
 

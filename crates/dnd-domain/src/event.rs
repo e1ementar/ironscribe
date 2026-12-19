@@ -9,6 +9,7 @@ use crate::model::{
     CampaignId, CharacterId, CharacterSheet, Condition, Item, RollId, RollPurpose, TurnNumber,
     UserId,
 };
+use crate::window::RollOutcome;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -33,6 +34,8 @@ pub enum GameEvent {
         total: i64,
         success: Option<bool>,
         breakdown: RollResult,
+        #[serde(default)]
+        outcome: Option<RollOutcome>,
     },
     HpChanged {
         campaign_id: CampaignId,

@@ -47,9 +47,36 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmStage {
+    StakesRouter,
+    AnswerQuestion,
+    #[default]
+    DmResolve,
+    ScenarioPitch,
+    ScenarioGraph,
+    Summary,
+}
+
+impl LlmStage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StakesRouter => "stakes_router",
+            Self::AnswerQuestion => "answer_question",
+            Self::DmResolve => "dm_resolve",
+            Self::ScenarioPitch => "scenario_pitch",
+            Self::ScenarioGraph => "scenario_graph",
+            Self::Summary => "summary",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompletionRequest {
     pub model: String,
+    pub stage: LlmStage,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u32,
@@ -62,6 +89,8 @@ pub struct CompletionResponse {
     pub tool_calls: Vec<ToolCall>,
     pub input_tokens: u32,
     pub output_tokens: u32,
+    pub cached_tokens: u32,
+    pub reasoning_tokens: u32,
 }
 
 #[derive(Debug, Error)]

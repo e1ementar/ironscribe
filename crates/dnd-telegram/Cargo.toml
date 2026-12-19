@@ -18,6 +18,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 teloxide.workspace = true
+tg-raw.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
