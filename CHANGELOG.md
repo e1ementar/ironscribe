@@ -4,6 +4,16 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-19
+
+### Для пользователей
+
+- Повысили стабильность генерации новых приключений в `/new_oneshot`: бот теперь надежнее собирает 5-сценовый граф с развилкой голосования и корректными идентификаторами сцен с первой попытки.
+
+### Fixed
+
+- Tightened `generate_scenario` system prompt with an explicit 5-scene graph skeleton, non-mixed `requires_vote` fork rules, and `escalation_steps` count alignment; normalized underscores to hyphens in scene IDs and edge targets (`normalize_scene_id`); switched validation retry to proper `tool_call`/`tool_result` feedback; added `live_llm_generate_scenario_smoke` verified against live Gemini.
+
 ## [0.7.0] - 2026-12-19
 
 ### Для пользователей

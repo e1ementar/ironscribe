@@ -2007,16 +2007,20 @@ impl TurnCoordinator {
         theme: Option<&str>,
     ) -> Result<ScenarioGraph, EngineError> {
         let system = "Ты геймдизайнер коротких настольно-ролевых ваншотов Ironscribe на русском языке.\n\
-            Собери цельный ваншот на 4–6 сцен с конкретным конфликтом, целью, колоритными NPC, \
-            уликами, хотя бы одной развилкой с requires_vote = true (минимум 2 варианта), часами \
-            угрозы (max = 4) и достижимым финалом (is_finale = true).\n\
-            Строго разделяй:\n\
-            - player_intro: только наблюдаемые детали, которые герои видят и слышат сразу при входе \
-              в сцену. Без спойлеров, скрытых мотивов и тайн.\n\
-            - prompt_seed: закрытые заметки мастера (мотивы NPC, секреты, угрозы, правила развязки \
-              и возможные исходы).\n\
-            Убедись, что ровно у одной сцены is_start = true, хотя бы у одной is_finale = true, \
-            все переходы edges.to указывают на существующие id сцен и из каждой сцены можно добраться до финала.\n\
+            Собери цельный ваншот на 5 сцен по четкой структуре графа:\n\
+            1) start (is_start=true, is_finale=false): одно ребро с requires_vote=false -> fork.\n\
+            2) fork (is_start=false, is_finale=false): развилка голосования — РОВНО 2 или 3 ребра, \
+               у ВСЕХ requires_vote=true, у каждого свой уникальный to (на разные сцены-ветки) и свой label.\n\
+            3) 2 сцены-ветки (is_start=false, is_finale=false): из каждой ребро requires_vote=false -> finale.\n\
+            4) finale (is_start=false, is_finale=true): финальная развязка, edges=[].\n\
+            Обязательные правила:\n\
+            - id каждой сцены — только короткий латинский slug через дефис (a-z, 0-9, '-'), например: \
+              harbor-pier, customs-fork, dark-warehouse, dock-office, lighthouse-finale (до 32 символов, без пробелов и кириллицы).\n\
+            - Никогда не смешивай requires_vote=true и requires_vote=false в одной сцене; в сцене голосования минимум 2 разных ребра.\n\
+            - front_clock: max=4 и escalation_steps содержит РОВНО 4 непустые строки.\n\
+            - Строго разделяй player_intro (только наблюдаемые детали при входе, до 500 символов, без спойлеров и тайн) \
+              и prompt_seed (закрытые заметки мастера: мотивы NPC, секреты, угрозы, разгадка и варианты развязки).\n\
+            - title до 60 символов, clues — до 4 коротких улик на сцену.\n\
             Вызови ровно один инструмент create_scenario.";
         let sanitized_theme = theme.map(sanitize_theme).filter(|t| !t.is_empty());
         let user_prompt = match sanitized_theme {
@@ -2053,33 +2057,40 @@ impl TurnCoordinator {
                     max_tokens: 8192,
                 })
                 .await?;
-            let parsed = response
+            let matched_call = response
                 .tool_calls
                 .iter()
-                .find(|call| call.name == "create_scenario")
-                .map_or_else(
-                    || Err("модель не вызвала инструмент create_scenario".to_owned()),
-                    |call| parse_generated_scenario(&call.arguments),
-                );
+                .find(|call| call.name == "create_scenario");
+            let parsed = matched_call.map_or_else(
+                || Err("модель не вызвала инструмент create_scenario".to_owned()),
+                |call| parse_generated_scenario(&call.arguments),
+            );
             match parsed {
                 Ok(graph) => return Ok(graph),
                 Err(reason) => {
                     last_reason = reason;
                     if attempt == 0 {
-                        messages.push(ChatMessage {
-                            role: "assistant".into(),
-                            content: format!("Черновик отклонен: {last_reason}"),
-                            tool_call_id: None,
-                            tool_calls: Vec::new(),
-                        });
-                        messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: format!(
-                                "Граф не прошел проверку: {last_reason}. Исправь ошибки и снова вызови create_scenario."
-                            ),
-                            tool_call_id: None,
-                            tool_calls: Vec::new(),
-                        });
+                        if let Some(call) = matched_call {
+                            messages.push(ChatMessage {
+                                role: "assistant".into(),
+                                content: response.text.clone().unwrap_or_default(),
+                                tool_call_id: None,
+                                tool_calls: vec![call.clone()],
+                            });
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": last_reason, "instruction": "Исправь указанные ошибки графа и заново вызови create_scenario." }),
+                            ));
+                        } else {
+                            messages.push(ChatMessage {
+                                role: "user".into(),
+                                content: format!(
+                                    "Ошибка: {last_reason}. Вызови инструмент create_scenario с валидным графом."
+                                ),
+                                tool_call_id: None,
+                                tool_calls: Vec::new(),
+                            });
+                        }
                     }
                 }
             }
@@ -2115,6 +2126,10 @@ impl TurnCoordinator {
             .find(|sheet| sheet.owner == user)
             .map_or_else(|| CharacterId(format!("user-{}", user.0)), |s| s.id))
     }
+}
+
+fn normalize_scene_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
 }
 
 fn sanitize_theme(raw: &str) -> String {
@@ -2316,10 +2331,10 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
         let id = scene
             .get("id")
             .and_then(Value::as_str)
-            .map(str::trim)
+            .map(normalize_scene_id)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("{loc}.id: ожидается непустая строка"))?;
-        let scene_id = SceneId(id.to_owned());
+        let scene_id = SceneId(id.clone());
         if scenes.contains_key(&scene_id) {
             return Err(format!("{loc}.id: дубликат «{id}»"));
         }
@@ -2336,10 +2351,9 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
                         to: SceneId(
                             edge.get("to")
                                 .and_then(Value::as_str)
-                                .map(str::trim)
+                                .map(normalize_scene_id)
                                 .filter(|s| !s.is_empty())
-                                .ok_or_else(|| format!("{eloc}.to: ожидается id сцены"))?
-                                .to_owned(),
+                                .ok_or_else(|| format!("{eloc}.to: ожидается id сцены"))?,
                         ),
                         label: edge
                             .get("label")
@@ -4700,5 +4714,41 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, EngineError::ScenarioGenerationInProgress));
         assert!(storage.get_campaign_by_chat(-3104).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh or cargo test -- --ignored"]
+    async fn live_llm_generate_scenario_smoke() {
+        let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
+        let base_url = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| {
+            "https://ironscribe-gemini-proxy.luzlol17.workers.dev/v1beta/openai/".to_string()
+        });
+        let model =
+            std::env::var("LLM_MODEL").unwrap_or_else(|_| "gemini-flash-lite-latest".to_string());
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let llm = Arc::new(
+            dnd_ai::openai::OpenAiCompatibleProvider::new(dnd_ai::openai::OpenAiConfig {
+                base_url,
+                api_key: api_key.into(),
+                allow_private_urls: true,
+                timeout_secs: 60,
+                proxy_url: std::env::var("HTTP_PROXY").ok().filter(|s| !s.is_empty()),
+            })
+            .expect("build live LLM provider"),
+        );
+        let coordinator = TurnCoordinator::new(storage, llm, model, starter_oneshot_ashen_dawn());
+        let generated = coordinator
+            .generate_scenario(Some("мрачный детектив в портовом городе"))
+            .await
+            .expect("live LLM should generate a valid scenario");
+        eprintln!(
+            "GENERATED SCENARIO: {} ({} scenes, clock={}/{})",
+            generated.title,
+            generated.scenes.len(),
+            generated.front.name,
+            generated.front.max
+        );
+        assert!(generated.validate_generated().is_ok());
     }
 }
