@@ -84,6 +84,7 @@ mod tests {
             }],
             tools: vec![],
             max_tokens: 256,
+            reasoning_effort: None,
         }
     }
 

@@ -53,6 +53,7 @@ pub struct CompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +72,8 @@ pub enum LlmError {
     InvalidResponse(String),
     #[error("quota exceeded for campaign or user")]
     QuotaExceeded,
+    #[error("provider billing or quota exhausted: {0}")]
+    BillingExhausted(String),
 }
 
 #[async_trait]

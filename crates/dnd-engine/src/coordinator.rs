@@ -67,6 +67,13 @@ pub enum EngineError {
     ScenarioGenerationInProgress,
 }
 
+impl EngineError {
+    #[must_use]
+    pub fn is_billing_exhausted(&self) -> bool {
+        matches!(self, Self::Llm(LlmError::BillingExhausted(_)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OneshotMode<'a> {
     /// Built-in starter oneshot for onboarding or explicit fallback.
@@ -117,6 +124,8 @@ pub struct TurnCoordinator {
     pub storage: Arc<dyn Storage>,
     pub llm: Arc<dyn LlmProvider>,
     pub dm_model: String,
+    pub router_model: String,
+    pub dm_reasoning_effort: Option<String>,
     pub scenario: ScenarioGraph,
     generating_chats: Mutex<HashSet<i64>>,
 }
@@ -132,10 +141,28 @@ impl TurnCoordinator {
         Self {
             storage,
             llm,
+            router_model: dm_model.clone(),
             dm_model,
+            dm_reasoning_effort: None,
             scenario,
             generating_chats: Mutex::new(HashSet::new()),
         }
+    }
+
+    #[must_use]
+    pub fn with_router_model(mut self, router_model: String) -> Self {
+        if !router_model.trim().is_empty() {
+            self.router_model = router_model;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_dm_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.dm_reasoning_effort = effort
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     fn is_generating(&self, chat_id: i64) -> bool {
@@ -750,7 +777,7 @@ impl TurnCoordinator {
                    объясни видимое препятствие и предложи сначала выбрать маршрут кнопкой ниже.",
             );
             let request = CompletionRequest {
-                model: self.dm_model.clone(),
+                model: self.router_model.clone(),
                 messages: vec![
                     ChatMessage {
                         role: "system".into(),
@@ -767,6 +794,7 @@ impl TurnCoordinator {
                 ],
                 tools: vec![answer_question_tool()],
                 max_tokens: 2048,
+                reasoning_effort: None,
             };
             let response = self.llm.complete(request).await?;
             if let Some(answer) = response
@@ -804,7 +832,7 @@ impl TurnCoordinator {
              (10 легкая, 13 средняя, 16 сложная) — движок сам посчитает точный модификатор героя.",
         );
         let request = CompletionRequest {
-            model: self.dm_model.clone(),
+            model: self.router_model.clone(),
             messages: vec![
                 ChatMessage {
                     role: "system".into(),
@@ -821,6 +849,7 @@ impl TurnCoordinator {
             ],
             tools: vec![propose_stakes_tool(), answer_question_tool()],
             max_tokens: 4096,
+            reasoning_effort: None,
         };
         let response = self.llm.complete(request).await?;
         if let Some(answer) = response
@@ -1475,6 +1504,7 @@ impl TurnCoordinator {
                     messages: messages.clone(),
                     tools: tools.clone(),
                     max_tokens: 4096,
+                    reasoning_effort: self.dm_reasoning_effort.clone(),
                 })
                 .await?;
             if let Some(text) = response.text.as_deref().filter(|t| !t.trim().is_empty()) {
@@ -2055,6 +2085,7 @@ impl TurnCoordinator {
                     messages: messages.clone(),
                     tools: vec![create_scenario_tool()],
                     max_tokens: 8192,
+                    reasoning_effort: self.dm_reasoning_effort.clone(),
                 })
                 .await?;
             let matched_call = response

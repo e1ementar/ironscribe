@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cleanup::{
@@ -110,11 +111,25 @@ const RULES_GUIDE: &str = concat!(
 
 const INFO_RULES_CALLBACK: &str = "info:rules";
 
-fn welcome_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+fn welcome_keyboard(donate_url: Option<&str>) -> InlineKeyboardMarkup {
+    let mut rows = vec![vec![InlineKeyboardButton::callback(
         "Правила и как играть",
         INFO_RULES_CALLBACK,
-    )]])
+    )]];
+    if let Some(url) = donate_url.and_then(|u| reqwest::Url::parse(u).ok()) {
+        rows.push(vec![InlineKeyboardButton::url("Поддержать бота", url)]);
+    }
+    InlineKeyboardMarkup::new(rows)
+}
+
+fn rules_guide_html(donate_url: Option<&str>) -> String {
+    match donate_url {
+        Some(url) => format!(
+            "{RULES_GUIDE}\n\nПоддержать бота на оплату ИИ: <a href=\"{0}\">{0}</a>",
+            escape_html(url)
+        ),
+        None => RULES_GUIDE.to_owned(),
+    }
 }
 
 #[allow(unreachable_code)]
@@ -163,11 +178,24 @@ mod commands {
 
 pub use commands::Command;
 
+const BILLING_ALERT_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
+
+fn sanitize_donate_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    let parsed = reqwest::Url::parse(&trimmed).ok()?;
+    matches!(parsed.scheme(), "https" | "http").then(|| parsed.to_string())
+}
+
 pub struct BotContext {
     pub coordinator: Arc<TurnCoordinator>,
     pub metrics: Arc<Metrics>,
     pub cleanup: Arc<CleanupTracker>,
     pub stakes_messages: Mutex<HashMap<(CampaignId, UserId, WindowId), MessageId>>,
+    /// Optional validated HTTP(S) donation URL shown on billing exhaustion and `/start` / `/rules`.
+    pub donate_url: Option<String>,
+    /// Optional Telegram chat/topic for admin alerts (e.g. LLM balance/quota exhausted).
+    pub admin_alert_target: Option<ChatTarget>,
+    last_billing_alert_ms: AtomicU64,
 }
 
 impl BotContext {
@@ -178,7 +206,37 @@ impl BotContext {
             metrics,
             cleanup: Arc::new(CleanupTracker::new()),
             stakes_messages: Mutex::new(HashMap::new()),
+            donate_url: None,
+            admin_alert_target: None,
+            last_billing_alert_ms: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_donate_url(mut self, url: Option<String>) -> Self {
+        self.donate_url = sanitize_donate_url(url);
+        self
+    }
+
+    #[must_use]
+    pub fn with_admin_alert_target(mut self, chat_id: Option<i64>, thread_id: Option<i32>) -> Self {
+        self.admin_alert_target = chat_id.map(|cid| ChatTarget::from_db(cid, thread_id));
+        self
+    }
+
+    fn claim_billing_alert_slot(&self, now: u64) -> Option<u64> {
+        let prev = self.last_billing_alert_ms.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < BILLING_ALERT_COOLDOWN_MS {
+            return None;
+        }
+        self.last_billing_alert_ms
+            .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+            .ok()
+            .map(|_| prev)
+    }
+
+    fn rollback_billing_alert_slot(&self, prev: u64) {
+        self.last_billing_alert_ms.store(prev, Ordering::SeqCst);
     }
 }
 
@@ -311,6 +369,64 @@ fn friendly_error_message(err: &str) -> &'static str {
     }
 }
 
+fn is_billing_exhausted_str(err: &str) -> bool {
+    err.contains("billing or quota exhausted")
+}
+
+fn format_billing_exhausted_html(donate_url: Option<&str>, has_admin_alert: bool) -> String {
+    match donate_url {
+        Some(url) => format!(
+            "У ИИ-мастера закончился баланс или лимит API. Ход не потерян, попробуйте чуть позже.\n\n\
+             Поддержать бота на оплату ИИ: <a href=\"{0}\">{0}</a>",
+            escape_html(url)
+        ),
+        None if has_admin_alert => {
+            "У ИИ-мастера закончился баланс или лимит API. Ход не потерян, администратор уже уведомлен."
+                .to_owned()
+        }
+        None => {
+            "У ИИ-мастера закончился баланс или лимит API. Ход не потерян, попробуйте чуть позже."
+                .to_owned()
+        }
+    }
+}
+
+async fn maybe_notify_admin_billing_exhausted(
+    bot: &Bot,
+    ctx: &BotContext,
+    origin: ChatTarget,
+    raw_err: &str,
+) {
+    let Some(admin_target) = ctx.admin_alert_target else {
+        return;
+    };
+    let Some(prev_slot) = ctx.claim_billing_alert_slot(now_ms()) else {
+        return;
+    };
+    let snippet: String = raw_err.chars().take(240).collect();
+    let mut alert = format!(
+        "<b>Ironscribe: закончился баланс или квота LLM API</b>\n\
+         Модели: DM=<code>{}</code>, Router=<code>{}</code>\n\
+         Чат: <code>{}</code>\n\
+         Ответ API: <code>{}</code>",
+        escape_html(&ctx.coordinator.dm_model),
+        escape_html(&ctx.coordinator.router_model),
+        origin.chat_id.0,
+        escape_html(&snippet),
+    );
+    if let Some(url) = ctx.donate_url.as_deref() {
+        let _ = write!(
+            alert,
+            "\nСсылка на донаты в чате: <a href=\"{0}\">{0}</a>",
+            escape_html(url)
+        );
+    }
+    if let Err(err) = send_text_html(bot, admin_target, &alert, None).await {
+        ctx.rollback_billing_alert_slot(prev_slot);
+        tracing::warn!(error = %err, "failed to send admin billing alert");
+    }
+}
+
 async fn report_error<E: std::fmt::Display>(
     bot: &Bot,
     target: ChatTarget,
@@ -322,7 +438,34 @@ async fn report_error<E: std::fmt::Display>(
     Ok(())
 }
 
+async fn report_error_with_ctx<E: std::fmt::Display>(
+    bot: &Bot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    err: E,
+) -> ResponseResult<()> {
+    let raw = err.to_string();
+    tracing::warn!("bot error: {raw}");
+    if is_billing_exhausted_str(&raw) {
+        let html = format_billing_exhausted_html(
+            ctx.donate_url.as_deref(),
+            ctx.admin_alert_target.is_some(),
+        );
+        let _ = send_text_html(bot, target, &html, None).await;
+        maybe_notify_admin_billing_exhausted(bot, ctx, target, &raw).await;
+        return Ok(());
+    }
+    let _ = send_text_html(bot, target, friendly_error_message(&raw), None).await;
+    Ok(())
+}
+
 macro_rules! try_or_report {
+    ($res:expr, $bot:expr, $target:expr, $ctx:expr) => {
+        match $res {
+            Ok(value) => value,
+            Err(err) => return report_error_with_ctx(&$bot, $target, &$ctx, err).await,
+        }
+    };
     ($res:expr, $bot:expr, $target:expr) => {
         match $res {
             Ok(value) => value,
@@ -1122,11 +1265,23 @@ pub async fn handle_command(
 
     match cmd {
         Command::Start => {
-            send_text_html(&bot, target, WELCOME, Some(welcome_keyboard())).await?;
+            send_text_html(
+                &bot,
+                target,
+                WELCOME,
+                Some(welcome_keyboard(ctx.donate_url.as_deref())),
+            )
+            .await?;
             return Ok(());
         }
         Command::Help | Command::Rules => {
-            let sent = send_text_html(&bot, target, RULES_GUIDE, None).await?;
+            let sent = send_text_html(
+                &bot,
+                target,
+                &rules_guide_html(ctx.donate_url.as_deref()),
+                None,
+            )
+            .await?;
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
@@ -1272,7 +1427,7 @@ pub async fn handle_command(
                     )
                     .await?;
                 }
-                Err(err) => return report_error(&bot, target, err).await,
+                Err(err) => return report_error_with_ctx(&bot, target, &ctx, err).await,
             }
             return Ok(());
         }
@@ -1582,7 +1737,7 @@ pub async fn handle_reply_action(
             schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
-        Err(err) => return report_error(&bot, target, err).await,
+        Err(err) => return report_error_with_ctx(&bot, target, &ctx, err).await,
     };
 
     let token = short_token();
@@ -1677,7 +1832,13 @@ pub async fn handle_callback(
         if let Some(msg) = q.message {
             let target =
                 callback_target.unwrap_or_else(|| ChatTarget::from_db(msg.chat().id.0, None));
-            let sent = send_text_html(&bot, target, RULES_GUIDE, None).await?;
+            let sent = send_text_html(
+                &bot,
+                target,
+                &rules_guide_html(ctx.donate_url.as_deref()),
+                None,
+            )
+            .await?;
             schedule_service_cleanup(&bot, &ctx, target.chat_id, sent.id).await;
         }
         return Ok(());
@@ -1777,7 +1938,8 @@ pub async fn handle_callback(
                     )
                     .await,
                 bot,
-                target
+                target,
+                ctx
             );
             send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
         }
@@ -1803,7 +1965,8 @@ pub async fn handle_callback(
                     .confirm_and_roll_now(&cb.campaign_id, user, now)
                     .await,
                 bot,
-                target
+                target,
+                ctx
             );
             if let Some(msg_id) = callback_msg_id {
                 clear_inline_buttons(&bot, chat, msg_id).await;
@@ -1888,7 +2051,8 @@ pub async fn handle_callback(
                     .cast_vote(&cb.campaign_id, user, option_id, now)
                     .await,
                 bot,
-                target
+                target,
+                ctx
             );
             if let Some(res) = resolution {
                 if let Some(msg_id) = callback_msg_id {
@@ -2034,6 +2198,15 @@ async fn deadline_sweeper(bot: Bot, ctx: Arc<BotContext>) {
         let resolutions = match ctx.coordinator.sweep_expired_windows(now).await {
             Ok(resolutions) => resolutions,
             Err(err) => {
+                if err.is_billing_exhausted() {
+                    maybe_notify_admin_billing_exhausted(
+                        &bot,
+                        &ctx,
+                        ChatTarget::from_db(0, None),
+                        &err.to_string(),
+                    )
+                    .await;
+                }
                 tracing::warn!("sweep_expired_windows: {err}");
                 continue;
             }
@@ -2098,7 +2271,7 @@ pub async fn handle_my_chat_member(
             &bot,
             ChatTarget::from_db(update.chat.id.0, None),
             GROUP_JOIN_WELCOME,
-            Some(welcome_keyboard()),
+            Some(welcome_keyboard(ctx.donate_url.as_deref())),
         )
         .await
         {
@@ -2409,5 +2582,33 @@ mod tests {
 
         let waiting = format_waiting_summary(&window, &names);
         assert_eq!(waiting, "Готовы: Торин · Ждем: Лира, Бран");
+    }
+
+    #[test]
+    fn sanitize_donate_url_allows_only_http_and_https() {
+        assert_eq!(
+            sanitize_donate_url(Some(" https://boosty.to/ironscribe ".into())),
+            Some("https://boosty.to/ironscribe".into())
+        );
+        assert_eq!(
+            sanitize_donate_url(Some("javascript:alert(1)".into())),
+            None
+        );
+        assert_eq!(sanitize_donate_url(Some("   ".into())), None);
+        assert_eq!(sanitize_donate_url(None), None);
+    }
+
+    #[test]
+    fn format_billing_exhausted_html_includes_escaped_donate_link() {
+        let with_link =
+            format_billing_exhausted_html(Some("https://example.com/pay?a=1&b=2"), true);
+        assert!(with_link.contains("закончился баланс"));
+        assert!(with_link.contains("https://example.com/pay?a=1&amp;b=2"));
+
+        let without_link_alert = format_billing_exhausted_html(None, true);
+        assert!(without_link_alert.contains("администратор уже уведомлен"));
+
+        let without_link_no_alert = format_billing_exhausted_html(None, false);
+        assert!(!without_link_no_alert.contains("администратор уже уведомлен"));
     }
 }

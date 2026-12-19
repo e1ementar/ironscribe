@@ -98,6 +98,8 @@ struct ChatCompletionsRequest<'a> {
     tools: Vec<WireTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -222,7 +224,25 @@ impl OpenAiCompatibleProvider {
                 .await?;
 
             let status = resp.status();
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(LlmError::BillingExhausted(format!("{status}: {text}")));
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let text = resp.text().await.unwrap_or_default();
+                if is_billing_or_quota_error(status, &text) {
+                    return Err(LlmError::BillingExhausted(format!("{status}: {text}")));
+                }
+                attempt += 1;
+                if attempt > MAX_RETRIES {
+                    return Err(LlmError::InvalidResponse(format!(
+                        "provider returned {status} after {attempt} attempts: {text}"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(250 * 2u64.pow(attempt - 1))).await;
+                continue;
+            }
+            if status.is_server_error() {
                 attempt += 1;
                 if attempt > MAX_RETRIES {
                     let text = resp.text().await.unwrap_or_default();
@@ -236,6 +256,9 @@ impl OpenAiCompatibleProvider {
 
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                if is_billing_or_quota_error(status, &text) {
+                    return Err(LlmError::BillingExhausted(format!("{status}: {text}")));
+                }
                 return Err(LlmError::InvalidResponse(format!(
                     "provider returned {status}: {text}"
                 )));
@@ -296,12 +319,33 @@ impl LlmProvider for OpenAiCompatibleProvider {
             messages,
             tools,
             max_tokens: Some(request.max_tokens),
+            reasoning_effort: request
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
         })
         .map_err(|e| LlmError::InvalidResponse(format!("failed to encode request: {e}")))?;
 
         let json = self.send_with_retry(&body).await?;
         parse_chat_completion(&json)
     }
+}
+
+fn is_billing_or_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    let has_billing_hint = lower.contains("insufficient_quota")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("resource_exhausted")
+        || lower.contains("insufficient balance")
+        || lower.contains("credit balance")
+        || lower.contains("billing")
+        || lower.contains("payment");
+    (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status == reqwest::StatusCode::FORBIDDEN)
+        && has_billing_hint
 }
 
 fn parse_chat_completion(json: &serde_json::Value) -> Result<CompletionResponse, LlmError> {
@@ -414,5 +458,29 @@ mod tests {
         );
         assert_eq!(resp.input_tokens, 120);
         assert_eq!(resp.output_tokens, 35);
+    }
+
+    #[test]
+    fn detects_billing_and_quota_errors() {
+        assert!(is_billing_or_quota_error(
+            reqwest::StatusCode::PAYMENT_REQUIRED,
+            ""
+        ));
+        assert!(is_billing_or_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"You exceeded your current quota"}}"#
+        ));
+        assert!(is_billing_or_quota_error(
+            reqwest::StatusCode::FORBIDDEN,
+            "Billing account disabled"
+        ));
+        assert!(!is_billing_or_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "Rate limit per minute exceeded, retry in 5s"
+        ));
+        assert!(!is_billing_or_quota_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "billing service unavailable"
+        ));
     }
 }

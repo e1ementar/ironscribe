@@ -4,6 +4,18 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-19
+
+### Для пользователей
+
+- Бот переведен на гибридную схему моделей: быстрая модель отвечает за ставки и уточняющие вопросы, а старшая модель ведет повествование и генерирует новые приключения.
+- Если у бота закончится баланс или лимит API, игроки получат понятное сообщение (с опциональной ссылкой на поддержку проекта), а администратор сразу получит уведомление.
+
+### Added
+
+- Hybrid model routing (`LLM_MODEL_ROUTER` for `propose_stakes` / `answer_question`, `LLM_MODEL_DM` for `dm_resolution_loop` / `generate_scenario`) and optional `LLM_REASONING_EFFORT` passthrough (`ChatCompletionsRequest.reasoning_effort`) for thinking DM models such as `gemini-4-helium`.
+- Structured `LlmError::BillingExhausted` detection (HTTP `402`, billing `403`, quota `429`), rate-limited admin Telegram alerts (`ADMIN_ALERT_CHAT_ID` / `ADMIN_ALERT_THREAD_ID`), and optional validated `DONATE_URL` support in billing notices, `/start`, and `/rules`.
+
 ## [0.7.1] - 2026-12-19
 
 ### Для пользователей

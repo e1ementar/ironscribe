@@ -51,13 +51,33 @@ struct Cli {
     #[arg(long, env = "LLM_API_KEY")]
     llm_api_key: Option<String>,
 
-    /// Primary DM model identifier
+    /// Primary DM model identifier (narration and scenario generation)
     #[arg(
         long,
         env = "LLM_MODEL_DM",
         default_value = "anthropic/claude-sonnet-4"
     )]
     llm_model_dm: String,
+
+    /// Fast router model identifier (stakes proposals and clarifying questions; defaults to DM model)
+    #[arg(long, env = "LLM_MODEL_ROUTER")]
+    llm_model_router: Option<String>,
+
+    /// Optional reasoning effort for thinking DM models (e.g. `minimal`, `low`, `medium`)
+    #[arg(long, env = "LLM_REASONING_EFFORT")]
+    llm_reasoning_effort: Option<String>,
+
+    /// Optional donation/support URL shown when API balance runs out and in `/start` / `/rules`
+    #[arg(long, env = "DONATE_URL")]
+    donate_url: Option<String>,
+
+    /// Optional Telegram chat ID for admin alerts (e.g. when LLM API balance/quota is exhausted)
+    #[arg(long, env = "ADMIN_ALERT_CHAT_ID")]
+    admin_alert_chat_id: Option<i64>,
+
+    /// Optional Telegram forum topic/thread ID for admin alerts
+    #[arg(long, env = "ADMIN_ALERT_THREAD_ID")]
+    admin_alert_thread_id: Option<i32>,
 
     /// Allow private/localhost LLM URLs (e.g. local Ollama/vLLM)
     #[arg(long, env = "LLM_ALLOW_PRIVATE_URLS", default_value_t = false)]
@@ -199,12 +219,17 @@ async fn main() -> Result<()> {
         metrics: metrics.clone(),
     });
 
-    let coordinator = Arc::new(TurnCoordinator::new(
-        storage,
-        llm,
-        cli.llm_model_dm,
-        scenario,
-    ));
+    let mut coordinator = TurnCoordinator::new(storage, llm, cli.llm_model_dm.clone(), scenario)
+        .with_dm_reasoning_effort(cli.llm_reasoning_effort.clone());
+    if let Some(router_model) = cli
+        .llm_model_router
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        coordinator = coordinator.with_router_model(router_model.to_owned());
+    }
+    let coordinator = Arc::new(coordinator);
 
     let bot = if let Some(proxy_url) = effective_proxy.as_deref() {
         info!("Configuring outbound HTTP proxy for Telegram and LLM clients");
@@ -215,7 +240,11 @@ async fn main() -> Result<()> {
     } else {
         Bot::new(bot_token)
     };
-    let ctx = Arc::new(BotContext::new(coordinator, metrics));
+    let ctx = Arc::new(
+        BotContext::new(coordinator, metrics)
+            .with_donate_url(cli.donate_url)
+            .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id),
+    );
 
     info!("Starting Telegram long polling + deadline sweeper");
     run_polling(bot, ctx).await;
