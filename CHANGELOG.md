@@ -4,6 +4,21 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-19
+
+### Для пользователей
+
+- При генерации нового приключения бот теперь создает и 4 тематических героев под сеттинг (свои имена и снаряжение для Воина, Плута, Жреца и Мага, имена видны прямо на кнопках выбора класса).
+- При запуске `/new_oneshot` без указания темы бот теперь подбирает случайную комбинацию сеттинга, жанра и зацепки (768 вариантов), чтобы приключения не повторялись.
+- В стартовом ваншоте вместо одного и того же Торина теперь используется пул из 6 имен на каждый класс.
+- Появилась команда `/rename <имя>`, чтобы любой игрок мог переименовать своего героя прямо в чате.
+- Если бота удалили из чата, закрыли топик или за весь ход никто не заявил действие, партия аккуратно ставится на паузу без лишних обращений к ИИ и бесконечных повторов доставки.
+
+### Added
+
+- Added `ScenarioPregen` (`ScenarioGraph.pregens` with `#[serde(default)]` for full backward compatibility), `pregens` schema in `create_scenario` tool & prompt, `build_themed_pregen` + 6-name archetype pools in `dnd-rules`, `TurnCoordinator::rename_character`, thematic class button labels in `build_join_keyboard`, and `/rename <name>` command in Telegram.
+- Added P0 zombie-campaign and bot-removal protections: `list_expired_open_windows` skips `left` chats, `mark_chat_left` transactionally closes open windows and clears pending outbox deliveries (also invoked from `handle_my_chat_member`), expired empty `Action` windows close cleanly with zero LLM calls and no auto-reopened window, and outbox delivery classifies `is_chat_gone` / `is_topic_gone` permanent errors via `close_open_windows_for_campaign`.
+
 ## [0.8.1] - 2026-12-19
 
 ### Для пользователей

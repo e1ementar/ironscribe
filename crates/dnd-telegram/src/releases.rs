@@ -6,12 +6,7 @@ use teloxide::prelude::*;
 use tracing::{info, warn};
 
 use crate::bot::escape_html;
-use crate::target::{ChatTarget, send_text_html};
-
-fn is_chat_gone(err: &teloxide::RequestError) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("forbidden") || text.contains("chat not found") || text.contains("kicked")
-}
+use crate::target::{ChatTarget, is_chat_gone, send_text_html};
 
 const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 const CHANGELOG_LINK: &str = "<a href=\"https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md\">Полный список изменений</a>";

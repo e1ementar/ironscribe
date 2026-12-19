@@ -185,6 +185,7 @@ pub enum CommandLabel {
     Rules,
     NewOneshot,
     Join,
+    Rename,
     Pause,
     Resume,
     Status,

@@ -744,15 +744,39 @@ impl Storage for PostgresStorage {
 
     async fn list_expired_open_windows(&self, now_ms: u64) -> Result<Vec<ActionWindow>> {
         let rows = sqlx::query_scalar::<_, Json<ActionWindow>>(
-            "SELECT window_json FROM action_windows
-              WHERE (status = 'open' AND deadline_ms <= $1)
-                 OR (status = 'closing' AND deadline_ms <= $1)
-              ORDER BY deadline_ms",
+            "SELECT w.window_json
+               FROM action_windows w
+               JOIN campaigns c ON c.id = w.campaign_id
+               LEFT JOIN bot_chats bc ON bc.chat_id = c.telegram_chat_id
+              WHERE (w.status = 'open' OR w.status = 'closing')
+                AND w.deadline_ms <= $1
+                AND COALESCE(bc.status, 'active') = 'active'
+              ORDER BY w.deadline_ms",
         )
         .bind(to_i64(now_ms)?)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|Json(w)| w).collect())
+    }
+
+    async fn close_open_windows_for_campaign(&self, campaign_id: &CampaignId) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE action_windows
+                SET status = 'closed',
+                    window_json = jsonb_set(
+                        jsonb_set(window_json, '{status}', '\"closed\"'::jsonb),
+                        '{version}',
+                        to_jsonb(version + 1)
+                    ),
+                    version = version + 1,
+                    updated_at = now()
+              WHERE campaign_id = $1
+                AND status IN ('open', 'closing')",
+        )
+        .bind(&campaign_id.0)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     async fn save_episode_summary(&self, summary: &EpisodeSummary) -> Result<()> {
@@ -1135,10 +1159,32 @@ impl Storage for PostgresStorage {
     }
 
     async fn mark_chat_left(&self, chat_id: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE bot_chats SET status = 'left' WHERE chat_id = $1")
             .bind(chat_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "UPDATE action_windows
+                SET status = 'closed',
+                    window_json = jsonb_set(
+                        jsonb_set(window_json, '{status}', '\"closed\"'::jsonb),
+                        '{version}',
+                        to_jsonb(version + 1)
+                    ),
+                    version = version + 1,
+                    updated_at = now()
+              WHERE status IN ('open', 'closing')
+                AND campaign_id IN (SELECT id FROM campaigns WHERE telegram_chat_id = $1)",
+        )
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM pending_deliveries WHERE chat_id = $1")
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 

@@ -100,6 +100,20 @@ const fn default_scenario_version() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioPregen {
+    /// Archetype key: `"fighter"`, `"rogue"`, `"cleric"`, or `"wizard"`.
+    pub archetype: String,
+    /// Character name fitting the scenario setting.
+    pub name: String,
+    /// Optional short role label fitting the setting (e.g. "штурман-абордажник").
+    #[serde(default)]
+    pub role_label: String,
+    /// Thematic starting equipment items.
+    #[serde(default)]
+    pub gear: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioGraph {
     pub id: String,
     #[serde(default = "default_scenario_version")]
@@ -108,6 +122,8 @@ pub struct ScenarioGraph {
     pub max_windows: u16,
     pub front: FrontClock,
     pub scenes: BTreeMap<SceneId, SceneNode>,
+    #[serde(default)]
+    pub pregens: Vec<ScenarioPregen>,
 }
 
 impl ScenarioGraph {
@@ -445,6 +461,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             ],
         },
         scenes,
+        pregens: Vec::new(),
     }
 }
 
@@ -490,6 +507,7 @@ mod tests {
                 .into_iter()
                 .map(|node| (node.id.clone(), node))
                 .collect(),
+            pregens: Vec::new(),
         }
     }
 

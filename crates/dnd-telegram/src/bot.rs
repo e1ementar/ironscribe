@@ -12,7 +12,10 @@ use crate::cleanup::{
     parse_cleanup_arg,
 };
 use crate::releases::{CURRENT_VERSION, announce_current_release, format_recent_changelog};
-use crate::target::{ChatTarget, send_document_plain, send_photo_html, send_plain, send_text_html};
+use crate::target::{
+    ChatTarget, is_chat_gone, is_topic_gone, send_document_plain, send_photo_html, send_plain,
+    send_text_html,
+};
 
 use dnd_domain::CampaignId;
 use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
@@ -95,8 +98,9 @@ const RULES_GUIDE: &str = concat!(
     "Когда группе нужно выбрать один путь, бот запускает голосование кнопками. ",
     "Те, кто сейчас молчит, не тормозят выбор.\n\n",
     "<b>Команды в чате:</b>\n",
-    "/new_oneshot (начать стартовое приключение)\n",
+    "/new_oneshot (начать новое приключение или /new_oneshot старт)\n",
     "/join (вступить в игру и получить героя)\n",
+    "/rename (переименовать своего героя)\n",
     "/rules (показать эти правила)\n",
     "/status (кто уже сходил и сколько времени осталось)\n",
     "/summary (короткая сводка прошлых событий)\n",
@@ -149,6 +153,8 @@ mod commands {
         NewOneshot(String),
         #[command(description = "вступить в игру")]
         Join,
+        #[command(description = "переименовать своего героя")]
+        Rename(String),
         #[command(description = "поставить героя на паузу")]
         Pause,
         #[command(description = "вернуться в игру и узнать новости")]
@@ -328,6 +334,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Rules => CommandLabel::Rules,
         Command::NewOneshot(_) => CommandLabel::NewOneshot,
         Command::Join => CommandLabel::Join,
+        Command::Rename(_) => CommandLabel::Rename,
         Command::Pause => CommandLabel::Pause,
         Command::Resume => CommandLabel::Resume,
         Command::Status => CommandLabel::Status,
@@ -364,6 +371,8 @@ fn friendly_error_message(err: &str) -> &'static str {
         "Не удалось собрать корректное приключение. Активная партия не затронута. Попробуй еще раз или запусти /new_oneshot starter."
     } else if err.contains("already locked") {
         "Бросок по этому действию уже зафиксирован. Посмотри /status, кого еще ждет окно (или дождись доставки итога)."
+    } else if err.contains("hero name must be") {
+        "Имя героя должно быть от 2 до 32 символов."
     } else {
         "Не удалось выполнить действие. Проверь /status и попробуй еще раз."
     }
@@ -993,13 +1002,35 @@ async fn build_join_keyboard(
     campaign_id: &dnd_domain::CampaignId,
     now: u64,
 ) -> Result<InlineKeyboardMarkup, dnd_storage::StorageError> {
+    let scenario = ctx
+        .coordinator
+        .scenario_for_campaign(campaign_id)
+        .await
+        .ok();
     let mut rows = Vec::new();
     for pair in [
-        [("join_fighter", "Воин"), ("join_rogue", "Плут")],
-        [("join_cleric", "Жрец"), ("join_wizard", "Маг")],
+        [
+            ("join_fighter", "fighter", "Воин"),
+            ("join_rogue", "rogue", "Плут"),
+        ],
+        [
+            ("join_cleric", "cleric", "Жрец"),
+            ("join_wizard", "wizard", "Маг"),
+        ],
     ] {
         let mut row = Vec::new();
-        for (action, label) in pair {
+        for (action, arch_id, base_label) in pair {
+            let label = scenario
+                .as_ref()
+                .and_then(|s| {
+                    s.pregens
+                        .iter()
+                        .find(|p| p.archetype.eq_ignore_ascii_case(arch_id))
+                })
+                .map_or_else(
+                    || base_label.to_owned(),
+                    |p| format!("{base_label} · {}", p.name),
+                );
             let token = short_token();
             ctx.coordinator
                 .storage
@@ -1503,6 +1534,7 @@ pub async fn handle_command(
             return Ok(());
         }
         Command::Join
+        | Command::Rename(_)
         | Command::Pause
         | Command::Resume
         | Command::Status
@@ -1537,6 +1569,21 @@ pub async fn handle_command(
             let sheet = try_or_report!(
                 ctx.coordinator
                     .join_with_pregen(&campaign.id, user, archetype)
+                    .await,
+                bot,
+                target
+            );
+            send_text_html(&bot, target, &format_hero_card(&sheet), None).await?;
+        }
+        Command::Rename(raw_name) => {
+            if raw_name.trim().is_empty() {
+                let sent = send_plain(&bot, target, "Укажи новое имя героя: /rename Имя").await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                return Ok(());
+            }
+            let sheet = try_or_report!(
+                ctx.coordinator
+                    .rename_character(&campaign.id, user, &raw_name)
                     .await,
                 bot,
                 target
@@ -2192,17 +2239,37 @@ async fn deliver_resolution_with_outbox(
             }
         }
         Err(err) => {
-            tracing::warn!(
-                chat_id = target.chat_id.0,
-                window_id = %res.window_id.0,
-                "resolution delivery failed, queued for retry: {err}"
-            );
-            let next_at = now.saturating_add(delivery_retry_delay_ms(0));
-            if let Err(mark_err) = storage
-                .mark_delivery_failed(&res.window_id.0, next_at)
-                .await
-            {
-                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+            if is_chat_gone(&err) {
+                tracing::warn!(
+                    chat_id = target.chat_id.0,
+                    window_id = %res.window_id.0,
+                    "chat gone during delivery, marking chat left: {err}"
+                );
+                let _ = storage.mark_chat_left(target.chat_id.0).await;
+            } else if is_topic_gone(&err) {
+                tracing::warn!(
+                    chat_id = target.chat_id.0,
+                    campaign_id = %res.campaign_id.0,
+                    window_id = %res.window_id.0,
+                    "topic/write target unavailable during delivery, freezing campaign: {err}"
+                );
+                let _ = storage
+                    .close_open_windows_for_campaign(&res.campaign_id)
+                    .await;
+                let _ = storage.mark_delivery_succeeded(&res.window_id.0).await;
+            } else {
+                tracing::warn!(
+                    chat_id = target.chat_id.0,
+                    window_id = %res.window_id.0,
+                    "resolution delivery failed, queued for retry: {err}"
+                );
+                let next_at = now.saturating_add(delivery_retry_delay_ms(0));
+                if let Err(mark_err) = storage
+                    .mark_delivery_failed(&res.window_id.0, next_at)
+                    .await
+                {
+                    tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+                }
             }
         }
     }
@@ -2240,16 +2307,37 @@ async fn retry_pending_deliveries(bot: &Bot, ctx: &Arc<BotContext>, now: u64) {
                 );
             }
             Err(err) => {
-                let next_at = now.saturating_add(delivery_retry_delay_ms(delivery.attempts));
-                if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await {
-                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                if is_chat_gone(&err) {
+                    tracing::warn!(
+                        chat_id = delivery.chat_id,
+                        delivery_id = %delivery.id,
+                        "chat gone during outbox retry, marking chat left: {err}"
+                    );
+                    let _ = storage.mark_chat_left(delivery.chat_id).await;
+                } else if is_topic_gone(&err) {
+                    tracing::warn!(
+                        chat_id = delivery.chat_id,
+                        campaign_id = %delivery.campaign_id.0,
+                        delivery_id = %delivery.id,
+                        "topic/write target unavailable during outbox retry, freezing campaign: {err}"
+                    );
+                    let _ = storage
+                        .close_open_windows_for_campaign(&delivery.campaign_id)
+                        .await;
+                    let _ = storage.mark_delivery_succeeded(&delivery.id).await;
+                } else {
+                    let next_at = now.saturating_add(delivery_retry_delay_ms(delivery.attempts));
+                    if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await
+                    {
+                        tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                    }
+                    tracing::warn!(
+                        chat_id = delivery.chat_id,
+                        delivery_id = %delivery.id,
+                        attempts = delivery.attempts + 1,
+                        "outbox retry failed: {err}"
+                    );
                 }
-                tracing::warn!(
-                    chat_id = delivery.chat_id,
-                    delivery_id = %delivery.id,
-                    attempts = delivery.attempts + 1,
-                    "outbox retry failed: {err}"
-                );
             }
         }
     }
@@ -2360,6 +2448,11 @@ pub async fn handle_my_chat_member(
             .coordinator
             .storage
             .upsert_bot_chat(update.chat.id.0, chat_type_str, chat_title, "left", now)
+            .await;
+        let _ = ctx
+            .coordinator
+            .storage
+            .mark_chat_left(update.chat.id.0)
             .await;
         log_biz_event(
             "bot_removed_from_chat",

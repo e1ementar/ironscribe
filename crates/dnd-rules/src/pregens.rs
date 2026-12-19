@@ -37,6 +37,58 @@ impl PregenArchetype {
     }
 }
 
+const FIGHTER_NAMES: &[&str] = &["Торин", "Гаррик", "Бьорн", "Вальд", "Корвус", "Роланд"];
+const ROGUE_NAMES: &[&str] = &["Лира", "Никс", "Касси", "Векс", "Селина", "Джейд"];
+const CLERIC_NAMES: &[&str] = &["Бран", "Оливер", "Агнесса", "Теон", "Мира", "Север"];
+const WIZARD_NAMES: &[&str] = &["Элара", "Аларик", "Венда", "Сорен", "Ирис", "Кайден"];
+
+#[must_use]
+pub fn pick_pregen_name(archetype: PregenArchetype, seed: u64) -> &'static str {
+    let pool = match archetype {
+        PregenArchetype::Fighter => FIGHTER_NAMES,
+        PregenArchetype::Rogue => ROGUE_NAMES,
+        PregenArchetype::Cleric => CLERIC_NAMES,
+        PregenArchetype::Wizard => WIZARD_NAMES,
+    };
+    let idx = usize::try_from(seed % (pool.len() as u64)).unwrap_or(0);
+    pool[idx]
+}
+
+#[must_use]
+pub fn build_themed_pregen(
+    archetype: PregenArchetype,
+    id: CharacterId,
+    campaign_id: CampaignId,
+    owner: UserId,
+    custom_name: Option<&str>,
+    custom_gear: &[String],
+    seed: u64,
+) -> CharacterSheet {
+    let mut sheet = build_pregen(archetype, id, campaign_id, owner);
+    sheet.name = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || pick_pregen_name(archetype, seed).to_owned(),
+            ToOwned::to_owned,
+        );
+    let gear: Vec<Item> = custom_gear
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| !g.is_empty())
+        .take(3)
+        .map(|g| Item {
+            name: g.to_owned(),
+            quantity: 1,
+            notes: None,
+        })
+        .collect();
+    if !gear.is_empty() {
+        sheet.inventory = gear;
+    }
+    sheet
+}
+
 #[must_use]
 pub fn build_pregen(
     archetype: PregenArchetype,
@@ -156,5 +208,43 @@ mod tests {
             );
             assert_eq!(rules.validate_sheet(&sheet), Ok(()));
         }
+    }
+
+    #[test]
+    fn themed_pregen_applies_custom_name_gear_and_name_pool() {
+        let rules = Srd2024;
+        let themed = build_themed_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("p1".into()),
+            CampaignId("c1".into()),
+            UserId(1),
+            Some("Капитан Вэнс"),
+            &["Абордажная сабля".into(), "Сигнальный пистолет".into()],
+            0,
+        );
+        assert_eq!(themed.name, "Капитан Вэнс");
+        assert_eq!(themed.inventory.len(), 2);
+        assert_eq!(themed.inventory[0].name, "Абордажная сабля");
+        assert_eq!(rules.validate_sheet(&themed), Ok(()));
+
+        let pooled_a = build_themed_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("p2".into()),
+            CampaignId("c1".into()),
+            UserId(1),
+            None,
+            &[],
+            0,
+        );
+        let pooled_b = build_themed_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("p3".into()),
+            CampaignId("c1".into()),
+            UserId(1),
+            None,
+            &[],
+            1,
+        );
+        assert_ne!(pooled_a.name, pooled_b.name);
     }
 }

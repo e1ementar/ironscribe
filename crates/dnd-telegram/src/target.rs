@@ -63,9 +63,33 @@ pub fn is_real_reply_to_bot(msg: &Message, bot_id: UserId) -> bool {
         && !is_topic_root_reply
 }
 
-fn is_topic_gone(err: &teloxide::RequestError) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("message thread not found") || text.contains("topic_closed")
+#[must_use]
+pub(crate) fn is_chat_gone_str(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("forbidden")
+        || lower.contains("chat not found")
+        || lower.contains("kicked")
+        || lower.contains("bot was blocked")
+        || lower.contains("group chat was deactivated")
+}
+
+#[must_use]
+pub(crate) fn is_chat_gone(err: &teloxide::RequestError) -> bool {
+    is_chat_gone_str(&err.to_string())
+}
+
+#[must_use]
+pub(crate) fn is_topic_gone_str(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("message thread not found")
+        || lower.contains("topic_closed")
+        || lower.contains("topic_deleted")
+        || lower.contains("not enough rights to send")
+}
+
+#[must_use]
+pub(crate) fn is_topic_gone(err: &teloxide::RequestError) -> bool {
+    is_topic_gone_str(&err.to_string())
 }
 
 async fn dispatch_text(
@@ -200,5 +224,24 @@ mod tests {
             Some(42)
         );
         assert_eq!(ChatTarget::from_db(-100, Some(1)).thread_id_i32(), None);
+    }
+
+    #[test]
+    fn classifies_chat_gone_and_topic_gone_errors() {
+        assert!(is_chat_gone_str(
+            "Forbidden: bot was kicked from the supergroup chat"
+        ));
+        assert!(is_chat_gone_str("Bad Request: chat not found"));
+        assert!(is_chat_gone_str("Forbidden: bot was blocked by the user"));
+        assert!(is_chat_gone_str("Forbidden: group chat was deactivated"));
+        assert!(!is_chat_gone_str("Too Many Requests: retry after 5"));
+
+        assert!(is_topic_gone_str("Bad Request: message thread not found"));
+        assert!(is_topic_gone_str("Bad Request: TOPIC_CLOSED"));
+        assert!(is_topic_gone_str("Bad Request: TOPIC_DELETED"));
+        assert!(is_topic_gone_str(
+            "Bad Request: not enough rights to send text messages to the chat"
+        ));
+        assert!(!is_topic_gone_str("Bad Gateway"));
     }
 }
