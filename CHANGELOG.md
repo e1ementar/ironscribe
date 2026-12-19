@@ -4,6 +4,19 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-19
+
+### Для пользователей
+
+- Принцип «ружья Чехова»: при генерации приключения бот сразу закладывает 2–4 сюжетные связки (коды, планы, ключевые предметы и стартовое снаряжение героев -> где и как они срабатывают, без тупиков, если партия пошла другой веткой).
+- Предметы и зацепки стали полноценными: в карточке `/hero` теперь видны заметки, коды и пометки `[ключ]` / `[использован]`, в `/summary` активные улики и планы выделены в отдельный блок и больше не стираются историей.
+- Инвентарь и найденные коды **всей партии** теперь реально работают в ставках: дают преимущество на бросок, снижают `DC` или открывают автоуспех, а мастер видит «ружья на стене» для текущей сцены и финала.
+
+### Added
+
+- Added `StoryHook` (`HookKind`, topological validation in `ScenarioGraph::validate_generated`, starter hooks in `starter_oneshot_ashen_dawn`), `Item` (`is_key`, `hook_id`, `status: ItemStatus`), `EpistemicEntry` (`kind`, `hook_id`, `resolved`, `resolution`, `pinned` with FIFO protection in `merge_summary_entries`), and `GameEvent::{ItemUsed, LeadPlanted, LeadResolved}`.
+- Added DM tools `use_item`, `plant_lead`, `resolve_lead`, extended `grant_item` (`notes`, `is_key`, `hook_id`, case-insensitive dedup), added cross-party verified `leverage` (`advantage`, `dc_minus`, `auto_success`) in `propose_stakes`, added the «Ружья на стене» tracker in `dm_system_prompt`, target-scene hook hints in `advance_scene`, soft-gate unfired-hook check in `finish_campaign`, and updated `/hero`, `/summary`, and stakes cards in Telegram.
+
 ## [0.9.1] - 2026-12-19
 
 ### Для пользователей

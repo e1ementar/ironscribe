@@ -97,6 +97,30 @@ pub enum GameEvent {
         scene_id: String,
         text: String,
     },
+    ItemUsed {
+        campaign_id: CampaignId,
+        character: CharacterId,
+        item_name: String,
+        #[serde(default)]
+        hook_id: Option<String>,
+        outcome: String,
+    },
+    LeadPlanted {
+        campaign_id: CampaignId,
+        lead_id: String,
+        kind: String,
+        #[serde(default)]
+        hook_id: Option<String>,
+        text: String,
+        scene_id: String,
+    },
+    LeadResolved {
+        campaign_id: CampaignId,
+        lead_id: String,
+        #[serde(default)]
+        hook_id: Option<String>,
+        outcome: String,
+    },
 }
 
 impl GameEvent {
@@ -116,7 +140,10 @@ impl GameEvent {
             | Self::DmWhisperSent { campaign_id, .. }
             | Self::ManualOverride { campaign_id, .. }
             | Self::ClockAdvanced { campaign_id, .. }
-            | Self::DmNarrated { campaign_id, .. } => campaign_id,
+            | Self::DmNarrated { campaign_id, .. }
+            | Self::ItemUsed { campaign_id, .. }
+            | Self::LeadPlanted { campaign_id, .. }
+            | Self::LeadResolved { campaign_id, .. } => campaign_id,
         }
     }
 }

@@ -18,8 +18,8 @@ use crate::target::{
 };
 
 use dnd_domain::CampaignId;
-use dnd_domain::memory::{EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::{Ability, Campaign, CampaignRole, CharacterSheet, UserId};
+use dnd_domain::memory::{EntryKind, EpisodeSummary, EpistemicStatus};
+use dnd_domain::model::{Ability, Campaign, CampaignRole, CharacterSheet, ItemStatus, UserId};
 use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -583,6 +583,9 @@ fn format_stakes_card(stakes: &StakesProposal) -> String {
         "<b>Ставки за действие</b>\nПонял так: {}\n",
         escape_html(&stakes.understood_intent),
     );
+    if let Some(leverage) = stakes.leverage_label.as_deref() {
+        let _ = writeln!(card, "Бонус от детали: {}", escape_html(leverage));
+    }
     if let Some(label) = stakes.check_label.as_deref() {
         let _ = writeln!(card, "Проверка: {}", escape_html(label));
     }
@@ -901,13 +904,54 @@ fn format_resolution(res: &WindowResolution) -> String {
 
 fn format_summary(summary: &EpisodeSummary) -> String {
     let mut out = format!("<b>Сводка эпизода #{}</b>\n", summary.episode_number);
-    for entry in &summary.entries {
-        let label = match entry.status {
-            EpistemicStatus::ObservedFact => "Факт",
-            EpistemicStatus::Hypothesis => "Предположение",
-            EpistemicStatus::OpenQuestion => "Открытый вопрос",
-        };
-        let _ = writeln!(out, "- [{label}] {}", escape_html(&entry.text));
+    let active_leads: Vec<&dnd_domain::memory::EpistemicEntry> = summary
+        .entries
+        .iter()
+        .filter(|entry| {
+            !entry.resolved
+                && (entry.pinned
+                    || entry.hook_id.is_some()
+                    || matches!(
+                        entry.kind,
+                        EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
+                    ))
+        })
+        .collect();
+    if !active_leads.is_empty() {
+        out.push_str("\n<b>Активные улики, коды и планы</b>\n");
+        for entry in &active_leads {
+            let _ = writeln!(out, "- {}", escape_html(&entry.text));
+        }
+    }
+    let regular: Vec<&dnd_domain::memory::EpistemicEntry> = summary
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.resolved
+                || (!entry.pinned
+                    && entry.hook_id.is_none()
+                    && !matches!(
+                        entry.kind,
+                        EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
+                    ))
+        })
+        .collect();
+    if !regular.is_empty() {
+        if !active_leads.is_empty() {
+            out.push_str("\n<b>События и история</b>\n");
+        }
+        for entry in regular {
+            let label = if entry.resolved {
+                "Закрыто"
+            } else {
+                match entry.status {
+                    EpistemicStatus::ObservedFact => "Факт",
+                    EpistemicStatus::Hypothesis => "Предположение",
+                    EpistemicStatus::OpenQuestion => "Открытый вопрос",
+                }
+            };
+            let _ = writeln!(out, "- [{label}] {}", escape_html(&entry.text));
+        }
     }
     out
 }
@@ -970,11 +1014,30 @@ fn format_hero_card(sheet: &CharacterSheet) -> String {
             .inventory
             .iter()
             .map(|item| {
-                if item.quantity > 1 {
+                let mut part = if item.quantity > 1 {
                     format!("{} x{}", escape_html(&item.name), item.quantity)
                 } else {
                     escape_html(&item.name)
+                };
+                if item.is_key {
+                    part.push_str(" [ключ]");
                 }
+                if item.status == ItemStatus::Used {
+                    part.push_str(" [использован]");
+                } else if item.status == ItemStatus::Lost {
+                    part.push_str(" [утерян]");
+                }
+                if let Some(notes) = item
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    part.push_str(" (");
+                    part.push_str(&escape_html(notes));
+                    part.push(')');
+                }
+                part
             })
             .collect::<Vec<_>>()
             .join(", ")

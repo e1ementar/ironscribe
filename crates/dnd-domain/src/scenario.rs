@@ -93,6 +93,8 @@ pub enum ScenarioError {
     ClockStepsMismatch,
     #[error("field {field} exceeds max length")]
     FieldTooLong { field: String },
+    #[error("story hook {hook}: {reason}")]
+    InvalidStoryHook { hook: String, reason: String },
 }
 
 const fn default_scenario_version() -> u32 {
@@ -133,6 +135,42 @@ pub struct ScenarioConcept {
     pub seed_tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookKind {
+    #[default]
+    Item,
+    CodeOrIntel,
+    PlanOrMap,
+    NpcDebt,
+    Secret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoryHook {
+    /// Short slug (`a-z`, `0-9`, `-`).
+    pub id: String,
+    #[serde(default)]
+    pub kind: HookKind,
+    pub title: String,
+    /// Scene where the party can discover this detail (`None` if carried as starting gear).
+    #[serde(default)]
+    pub setup_scene: Option<SceneId>,
+    /// Optional pregen archetype carrying this item at game start (`fighter`, `rogue`, `cleric`, `wizard`).
+    #[serde(default)]
+    pub pregen_archetype: Option<String>,
+    #[serde(default)]
+    pub setup_hint: String,
+    /// One or more scenes where this detail pays off.
+    #[serde(default)]
+    pub payoff_scenes: Vec<SceneId>,
+    #[serde(default)]
+    pub payoff_effect: String,
+    /// Soft-gating fallback if the party arrives without this detail.
+    #[serde(default)]
+    pub fallback_note: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioGraph {
     pub id: String,
@@ -146,6 +184,8 @@ pub struct ScenarioGraph {
     pub pregens: Vec<ScenarioPregen>,
     #[serde(default)]
     pub concept: Option<ScenarioConcept>,
+    #[serde(default)]
+    pub story_hooks: Vec<StoryHook>,
 }
 
 impl ScenarioGraph {
@@ -332,11 +372,103 @@ impl ScenarioGraph {
             }
         }
 
+        // Validate Chekhov's gun story hooks (if present).
+        if self.story_hooks.len() > 6 {
+            errors.push(ScenarioError::FieldTooLong {
+                field: "story_hooks".into(),
+            });
+        }
+        let mut seen_hooks: BTreeSet<&str> = BTreeSet::new();
+        for hook in &self.story_hooks {
+            let valid_id = !hook.id.is_empty()
+                && hook.id.len() <= 32
+                && !hook.id.starts_with('-')
+                && !hook.id.ends_with('-')
+                && hook
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid_id {
+                errors.push(ScenarioError::InvalidStoryHook {
+                    hook: hook.id.clone(),
+                    reason: "invalid slug id".into(),
+                });
+            } else if !seen_hooks.insert(hook.id.as_str()) {
+                errors.push(ScenarioError::InvalidStoryHook {
+                    hook: hook.id.clone(),
+                    reason: "duplicate hook id".into(),
+                });
+            }
+            if hook.title.trim().is_empty() || hook.payoff_effect.trim().is_empty() {
+                errors.push(ScenarioError::InvalidStoryHook {
+                    hook: hook.id.clone(),
+                    reason: "title and payoff_effect must be non-empty".into(),
+                });
+            }
+            if hook.payoff_scenes.is_empty() {
+                errors.push(ScenarioError::InvalidStoryHook {
+                    hook: hook.id.clone(),
+                    reason: "payoff_scenes must not be empty".into(),
+                });
+            }
+            if let Some(setup) = &hook.setup_scene
+                && !self.scenes.contains_key(setup)
+            {
+                errors.push(ScenarioError::InvalidStoryHook {
+                    hook: hook.id.clone(),
+                    reason: format!("unknown setup_scene '{}'", setup.0),
+                });
+            }
+            for payoff in &hook.payoff_scenes {
+                if !self.scenes.contains_key(payoff) {
+                    errors.push(ScenarioError::InvalidStoryHook {
+                        hook: hook.id.clone(),
+                        reason: format!("unknown payoff_scene '{}'", payoff.0),
+                    });
+                } else if let Some(setup) = &hook.setup_scene
+                    && self.scenes.contains_key(setup)
+                    && !self.is_reachable(setup, payoff)
+                {
+                    errors.push(ScenarioError::InvalidStoryHook {
+                        hook: hook.id.clone(),
+                        reason: format!(
+                            "payoff_scene '{}' is not reachable from setup_scene '{}'",
+                            payoff.0, setup.0
+                        ),
+                    });
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// True if `target` is reachable from `from` along directed scene edges (including `from == target`).
+    #[must_use]
+    pub fn is_reachable(&self, from: &SceneId, target: &SceneId) -> bool {
+        if from == target {
+            return true;
+        }
+        let mut visited: BTreeSet<&SceneId> = BTreeSet::new();
+        let mut stack = vec![from];
+        visited.insert(from);
+        while let Some(cur) = stack.pop() {
+            if let Some(node) = self.scenes.get(cur) {
+                for edge in &node.edges {
+                    if &edge.to == target {
+                        return true;
+                    }
+                    if self.scenes.contains_key(&edge.to) && visited.insert(&edge.to) {
+                        stack.push(&edge.to);
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -485,6 +617,30 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
         scenes,
         pregens: Vec::new(),
         concept: None,
+        story_hooks: vec![
+            StoryHook {
+                id: "raven-seal".into(),
+                kind: HookKind::CodeOrIntel,
+                title: "Метка ворона и ритуальный шифр".into(),
+                setup_scene: Some(SceneId("tavern".into())),
+                pregen_archetype: None,
+                setup_hint: "Осмотреть брошенную записку или примету курьера с татуировкой ворона в таверне.".into(),
+                payoff_scenes: vec![SceneId("ambush".into()), SceneId("mill-finale".into())],
+                payoff_effect: "Позволяет выдать себя за посланника культа или ослабить печать алтаря (преимущество или -3 к DC).".into(),
+                fallback_note: "Без шифра герои все равно прорываются силой или хитростью, но рискуют +1 к часам угрозы.".into(),
+            },
+            StoryHook {
+                id: "watch-badge".into(),
+                kind: HookKind::Item,
+                title: "Старый жетон городской стражи".into(),
+                setup_scene: Some(SceneId("west-arch".into())),
+                pregen_archetype: None,
+                setup_hint: "Найти или перехватить жетон ночного патруля у арки или в дозорной переписке.".into(),
+                payoff_scenes: vec![SceneId("bridge".into()), SceneId("mill-finale".into())],
+                payoff_effect: "Открывает быстрый проход через мост или дает рычаг давления на проводника и дозорных.".into(),
+                fallback_note: "Без жетона приходится обходить патруль скрытно или договариваться ценой времени.".into(),
+            },
+        ],
     }
 }
 
@@ -532,6 +688,7 @@ mod tests {
                 .collect(),
             pregens: Vec::new(),
             concept: None,
+            story_hooks: Vec::new(),
         }
     }
 

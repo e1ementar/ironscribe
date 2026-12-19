@@ -294,11 +294,40 @@ impl Condition {
     ];
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    #[default]
+    Active,
+    Used,
+    Lost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub name: String,
     pub quantity: u16,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub is_key: bool,
+    #[serde(default)]
+    pub hook_id: Option<String>,
+    #[serde(default)]
+    pub status: ItemStatus,
+}
+
+impl Item {
+    #[must_use]
+    pub fn new(name: impl Into<String>, quantity: u16, notes: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            quantity,
+            notes,
+            is_key: false,
+            hook_id: None,
+            status: ItemStatus::Active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

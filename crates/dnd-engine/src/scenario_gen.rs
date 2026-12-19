@@ -570,6 +570,11 @@ pub fn build_scenario_messages(
          - title до 60 символов, clues — до 4 коротких улик на сцену.\n\
          - pregens: обязательно верни 4 тематических героя под этот сеттинг (по одному на fighter, rogue, cleric, wizard) \
            с колоритными именами этого мира, короткой ролью (role_label) и 2 предметами снаряжения (gear).\n\
+         - story_hooks (принцип «ружья Чехова»): обязательно верни 2-4 сюжетные связки (минимум 1 код/план/секрет \
+           и минимум 1 привязку к стартовому предмету из pregens.gear). У каждой связки: короткий slug id, \
+           setup_scene (или null + pregen_archetype для стартового предмета), setup_hint, payoff_scenes \
+           (достижимы после setup_scene, в том числе финал), конкретный payoff_effect (преимущество, -DC, обход или автоуспех) \
+           и fallback_note (как партия пройдет без этой детали, чтобы не было тупиков).\n\
          Вызови ровно один инструмент create_scenario.",
         selection.topology.1
     );
@@ -681,6 +686,7 @@ mod tests {
                 seed_tags: seed_tags.into_iter().map(ToOwned::to_owned).collect(),
                 ..ScenarioConcept::default()
             }),
+            story_hooks: Vec::new(),
         }
     }
 

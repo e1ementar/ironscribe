@@ -77,11 +77,7 @@ pub fn build_themed_pregen(
         .map(|g| g.trim())
         .filter(|g| !g.is_empty())
         .take(3)
-        .map(|g| Item {
-            name: g.to_owned(),
-            quantity: 1,
-            notes: None,
-        })
+        .map(|g| Item::new(g, 1, None))
         .collect();
     if !gear.is_empty() {
         sheet.inventory = gear;
@@ -103,16 +99,8 @@ pub fn build_pregen(
             s.skill_proficiencies = vec![Skill::Athletics, Skill::Perception, Skill::Intimidation];
             s.saving_throw_proficiencies = vec![Ability::Str, Ability::Con];
             s.inventory = vec![
-                Item {
-                    name: "Длинный меч".into(),
-                    quantity: 1,
-                    notes: Some("1d8 рубящий".into()),
-                },
-                Item {
-                    name: "Щит".into(),
-                    quantity: 1,
-                    notes: Some("+2 к AC".into()),
-                },
+                Item::new("Длинный меч", 1, Some("1d8 рубящий".into())),
+                Item::new("Щит", 1, Some("+2 к AC".into())),
             ];
             s
         }
@@ -127,16 +115,8 @@ pub fn build_pregen(
             ];
             s.saving_throw_proficiencies = vec![Ability::Dex, Ability::Int];
             s.inventory = vec![
-                Item {
-                    name: "Кинжал".into(),
-                    quantity: 2,
-                    notes: Some("1d4 колющий".into()),
-                },
-                Item {
-                    name: "Воровские инструменты".into(),
-                    quantity: 1,
-                    notes: Some("Отмычки".into()),
-                },
+                Item::new("Кинжал", 2, Some("1d4 колющий".into())),
+                Item::new("Воровские инструменты", 1, Some("Отмычки".into())),
             ];
             s
         }
@@ -151,16 +131,8 @@ pub fn build_pregen(
                 used: 0,
             }];
             s.inventory = vec![
-                Item {
-                    name: "Булава".into(),
-                    quantity: 1,
-                    notes: Some("1d6 дробящий".into()),
-                },
-                Item {
-                    name: "Священный символ".into(),
-                    quantity: 1,
-                    notes: None,
-                },
+                Item::new("Булава", 1, Some("1d6 дробящий".into())),
+                Item::new("Священный символ", 1, None),
             ];
             s
         }
@@ -175,16 +147,8 @@ pub fn build_pregen(
                 used: 0,
             }];
             s.inventory = vec![
-                Item {
-                    name: "Книга заклинаний".into(),
-                    quantity: 1,
-                    notes: None,
-                },
-                Item {
-                    name: "Боевой посох".into(),
-                    quantity: 1,
-                    notes: Some("1d6 дробящий".into()),
-                },
+                Item::new("Книга заклинаний", 1, None),
+                Item::new("Боевой посох", 1, Some("1d6 дробящий".into())),
             ];
             s
         }

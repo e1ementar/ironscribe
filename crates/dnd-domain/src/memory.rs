@@ -14,6 +14,19 @@ pub enum EpistemicStatus {
     OpenQuestion,
 }
 
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    #[default]
+    Fact,
+    Npc,
+    Intel,
+    Promise,
+    Lead,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpistemicEntry {
     pub id: String,
@@ -23,6 +36,16 @@ pub struct EpistemicEntry {
     pub source_message_id: Option<i64>,
     pub turn: TurnNumber,
     pub contested: bool,
+    #[serde(default)]
+    pub kind: EntryKind,
+    #[serde(default)]
+    pub hook_id: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl EpistemicEntry {
@@ -42,6 +65,11 @@ impl EpistemicEntry {
             source_message_id: None,
             turn,
             contested: false,
+            kind: EntryKind::Fact,
+            hook_id: None,
+            resolved: false,
+            resolution: None,
+            pinned: false,
         }
     }
 }

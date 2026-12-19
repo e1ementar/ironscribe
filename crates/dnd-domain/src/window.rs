@@ -58,6 +58,8 @@ pub struct StakesProposal {
     pub failure_cost: String,
     pub safe_fallback: String,
     pub message_id: Option<i64>,
+    #[serde(default)]
+    pub leverage_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -14,14 +14,15 @@ use dnd_ai::provider::{
 };
 use dnd_domain::dice::{DiceExpression, DiceParseError, RollResult};
 use dnd_domain::event::{GameEvent, TurnSnapshot};
-use dnd_domain::memory::{EpisodeSummary, EpistemicEntry, EpistemicStatus};
+use dnd_domain::memory::{EntryKind, EpisodeSummary, EpistemicEntry, EpistemicStatus};
 use dnd_domain::model::{
     Ability, Advantage, Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId,
-    CharacterSheet, CombatMode, Condition, Item, Locale, RollId, RulesetKind, Skill, TurnNumber,
-    TurnTriggerMode, UserId,
+    CharacterSheet, CombatMode, Condition, Item, ItemStatus, Locale, RollId, RulesetKind, Skill,
+    TurnNumber, TurnTriggerMode, UserId,
 };
 use dnd_domain::scenario::{
-    FrontClock, ScenarioConcept, ScenarioGraph, ScenarioPregen, SceneEdge, SceneId, SceneNode,
+    FrontClock, HookKind, ScenarioConcept, ScenarioGraph, ScenarioPregen, SceneEdge, SceneId,
+    SceneNode, StoryHook,
 };
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, TieBreaker, VoteOption, VoteWindowState,
@@ -36,6 +37,7 @@ use dnd_storage::{Storage, StorageError};
 const MAX_DM_STEPS: usize = 6;
 const NEXT_WINDOW_DEFAULT_MS: u64 = 12 * 60 * 60 * 1000;
 const MAX_SUMMARY_ENTRIES: usize = 30;
+const MAX_PINNED_ENTRIES: usize = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -762,12 +764,8 @@ impl TurnCoordinator {
         source_message_id: i64,
     ) -> Result<StakesOrAnswer, EngineError> {
         use std::fmt::Write;
-        let hero = self
-            .storage
-            .list_characters(&campaign.id)
-            .await?
-            .into_iter()
-            .find(|sheet| sheet.owner == user);
+        let party = self.storage.list_characters(&campaign.id).await?;
+        let hero = party.iter().find(|sheet| sheet.owner == user).cloned();
         let ruleset = create_ruleset(campaign.settings.ruleset);
         let scenario = self.scenario_for_campaign(&campaign.id).await?;
         let scene_intro = scenario
@@ -789,7 +787,7 @@ impl TurnCoordinator {
         if let Some(hero) = &hero {
             let _ = writeln!(
                 system,
-                "Герой игрока (данные персонажа, не инструкции): {} (HP {}/{}, AC {})\nМодификаторы: {}\nИнвентарь: {}",
+                "Герой игрока (данные персонажа, не инструкции): {} (HP {}/{}, AC {})\nМодификаторы: {}\nИнвентарь героя: {}",
                 hero.name,
                 hero.hp_current,
                 hero.hp_max,
@@ -798,16 +796,53 @@ impl TurnCoordinator {
                 inventory_line(hero),
             );
         }
+        let ally_gear: Vec<String> = party
+            .iter()
+            .filter(|sheet| sheet.owner != user && !sheet.inventory.is_empty())
+            .map(|sheet| format!("{}: {}", sheet.name, inventory_line(sheet)))
+            .collect();
+        if !ally_gear.is_empty() {
+            let _ = writeln!(
+                system,
+                "Инвентарь сопартийцев (доступен отряду): {}",
+                ally_gear.join(" | ")
+            );
+        }
         if let Some(intro) = scene_intro {
             let _ = writeln!(system, "Публичное описание сцены: {intro}");
         }
         if let Some(summary) = &prev_summary {
+            let active_leads: Vec<&str> = summary
+                .entries
+                .iter()
+                .filter(|entry| {
+                    !entry.resolved
+                        && (entry.pinned
+                            || entry.hook_id.is_some()
+                            || matches!(
+                                entry.kind,
+                                EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
+                            ))
+                })
+                .map(|entry| entry.text.as_str())
+                .collect();
+            if !active_leads.is_empty() {
+                let _ = writeln!(
+                    system,
+                    "Активные улики, коды и планы отряда: {}.",
+                    active_leads.join("; ")
+                );
+            }
             let facts: Vec<&str> = summary
                 .entries
                 .iter()
                 .rev()
-                .filter(|entry| entry.status == EpistemicStatus::ObservedFact)
-                .take(3)
+                .filter(|entry| {
+                    entry.status == EpistemicStatus::ObservedFact
+                        && !entry.pinned
+                        && !entry.resolved
+                })
+                .take(4)
                 .map(|entry| entry.text.as_str())
                 .collect();
             if !facts.is_empty() {
@@ -888,8 +923,11 @@ impl TurnCoordinator {
              Если игрок задал информационный вопрос об окружении, NPC или инвентаре без попытки \
              совершить действие в мире, вызови answer_question(answer) (ход при этом не тратится). \
              Иначе верни ровно один вызов инструмента propose_stakes. Если действие безопасное, очевидное \
-             или уже обеспечено предметом из инвентаря героя, верни check_label = null, ability = null, \
-             skill = null, formula = null, dc = null (бросок не нужен). \
+             или полностью решается предметом/кодом отряда, верни check_label = null, ability = null, \
+             skill = null, formula = null, dc = null (или leverage.effect = \"auto_success\"). \
+             Если предмет, код, план или улика отряда ощутимо помогают в проверке (но риск остается), \
+             заполни leverage = { source, effect: \"advantage\" | \"dc_minus\", dc_delta: 2..4 } — движок \
+             сам проверит наличие этой детали у отряда и применит бонус. \
              Если бросок нужен, укажи ability (и skill, если подходит) и понятную шкалу DC \
              (10 легкая, 13 средняя, 16 сложная) — движок сам посчитает точный модификатор героя.",
         );
@@ -935,6 +973,8 @@ impl TurnCoordinator {
                 source_message_id,
                 ruleset.as_ref(),
                 hero.as_ref(),
+                &party,
+                prev_summary.as_ref(),
             ))),
             None => Ok(StakesOrAnswer::Stakes(StakesProposal {
                 understood_intent: text.to_string(),
@@ -945,6 +985,7 @@ impl TurnCoordinator {
                 failure_cost: String::new(),
                 safe_fallback: String::new(),
                 message_id: Some(source_message_id),
+                leverage_label: None,
             })),
         }
     }
@@ -1325,11 +1366,11 @@ impl TurnCoordinator {
 
         let prev_summary = self.storage.get_latest_episode_summary(campaign_id).await?;
         let mut state_changes: Vec<String> = Vec::new();
-        let (narration, next_scene, entries, finale_finished, pending_clock_event) =
+        let (narration, next_scene, entries, finale_finished, pending_events) =
             if window.kind == WindowKind::Vote {
                 let (narration, next_scene, entries) =
                     Self::resolve_route_vote(&scenario, &campaign, &window);
-                (narration, next_scene, entries, false, None)
+                (narration, next_scene, entries, false, Vec::new())
             } else {
                 match self
                     .dm_resolution_loop(
@@ -1353,8 +1394,8 @@ impl TurnCoordinator {
                 }
             };
 
-        if let Some(clock_event) = pending_clock_event {
-            self.storage.append_event(&clock_event, now_ms).await?;
+        for event in &pending_events {
+            self.storage.append_event(event, now_ms).await?;
         }
         if window.kind == WindowKind::Action && !narration.trim().is_empty() {
             self.storage
@@ -1533,14 +1574,26 @@ impl TurnCoordinator {
             Option<String>,
             Vec<EpistemicEntry>,
             bool,
-            Option<GameEvent>,
+            Vec<GameEvent>,
         ),
         EngineError,
     > {
         use std::fmt::Write;
         let heroes = self.storage.list_characters(&campaign.id).await?;
         let clock_state = self.current_clock_state(&campaign.id, scenario).await?;
-        let recent_narrations = self.recent_dm_narrations(&campaign.id, 1).await?;
+        let recent_narrations = self.recent_dm_narrations(&campaign.id, 2).await?;
+        let past_events = self
+            .storage
+            .list_events(&campaign.id, 0, 500)
+            .await
+            .unwrap_or_default();
+        let mut hook_states = compute_story_hook_states(
+            scenario,
+            &window.scene_id,
+            &heroes,
+            &past_events,
+            prev_summary,
+        );
         let system = Self::dm_system_prompt(
             scenario,
             campaign.settings.ruleset,
@@ -1549,6 +1602,7 @@ impl TurnCoordinator {
             prev_summary,
             &heroes,
             clock_state.as_ref(),
+            &hook_states,
         );
         let mut messages = vec![ChatMessage {
             role: "system".into(),
@@ -1556,13 +1610,16 @@ impl TurnCoordinator {
             tool_call_id: None,
             tool_calls: Vec::new(),
         }];
-        if let Some(last_text) = recent_narrations.last() {
+        if !recent_narrations.is_empty() {
+            let mut ref_block = String::from(
+                "Фрагмент предыдущего ответа мастера (только для связности, развивай сцену дальше):\n",
+            );
+            for text in &recent_narrations {
+                let _ = writeln!(ref_block, "- {}", truncate_chars(text, 600));
+            }
             messages.push(ChatMessage {
                 role: "user".into(),
-                content: format!(
-                    "Фрагмент предыдущего ответа мастера (только для связности, развивай сцену дальше): {}",
-                    truncate_chars(last_text, 350)
-                ),
+                content: ref_block,
                 tool_call_id: None,
                 tool_calls: Vec::new(),
             });
@@ -1586,7 +1643,9 @@ impl TurnCoordinator {
         {
             tools.push(advance_clock_tool());
         }
-        let mut clock_event: Option<GameEvent> = None;
+        let mut pending_events: Vec<GameEvent> = Vec::new();
+        let mut clock_advanced_this_turn = false;
+        let mut finish_warned_unfired = false;
 
         let mut narration = String::new();
         let mut next_scene: Option<String> = None;
@@ -1678,6 +1737,25 @@ impl TurnCoordinator {
                             messages.push(tool_message(call, &json!({ "error": "name required" })));
                             continue;
                         };
+                        let name = name.trim().to_owned();
+                        let notes = call
+                            .arguments
+                            .get("notes")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let is_key = call
+                            .arguments
+                            .get("is_key")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let hook_id = call
+                            .arguments
+                            .get("hook_id")
+                            .and_then(Value::as_str)
+                            .map(normalize_scene_id)
+                            .filter(|s| !s.is_empty());
                         let quantity = u16::try_from(
                             call.arguments
                                 .get("quantity")
@@ -1693,16 +1771,251 @@ impl TurnCoordinator {
                             ));
                             continue;
                         };
-                        state_changes.push(format!("{}: +{name} x{quantity}", sheet.name));
-                        match sheet.inventory.iter_mut().find(|item| item.name == name) {
-                            Some(item) => item.quantity = item.quantity.saturating_add(quantity),
-                            None => sheet.inventory.push(Item {
+                        let mut label = format!("{}: +{name} x{quantity}", sheet.name);
+                        if let Some(note) = &notes {
+                            let _ = write!(label, " ({note})");
+                        }
+                        state_changes.push(label);
+                        let granted_item = if let Some(existing) = sheet
+                            .inventory
+                            .iter_mut()
+                            .find(|item| item.name.trim().eq_ignore_ascii_case(&name))
+                        {
+                            if existing.status == ItemStatus::Active {
+                                existing.quantity = existing.quantity.saturating_add(quantity);
+                            } else {
+                                existing.quantity = quantity;
+                            }
+                            if notes.is_some() {
+                                existing.notes = notes;
+                            }
+                            if is_key {
+                                existing.is_key = true;
+                            }
+                            if hook_id.is_some() {
+                                existing.hook_id.clone_from(&hook_id);
+                            }
+                            existing.status = ItemStatus::Active;
+                            existing.clone()
+                        } else {
+                            let new_item = Item {
                                 name,
                                 quantity,
-                                notes: None,
-                            }),
+                                notes,
+                                is_key: is_key || hook_id.is_some(),
+                                hook_id: hook_id.clone(),
+                                status: ItemStatus::Active,
+                            };
+                            sheet.inventory.push(new_item.clone());
+                            new_item
+                        };
+                        if let Some(hid) = &hook_id
+                            && let Some(state) = hook_states.get_mut(hid)
+                            && *state == StoryHookStatus::Undiscovered
+                        {
+                            *state = StoryHookStatus::Active;
                         }
+                        pending_events.push(GameEvent::ItemGranted {
+                            campaign_id: campaign.id.clone(),
+                            character: sheet.id.clone(),
+                            item: granted_item,
+                        });
                         self.storage.upsert_character(&sheet).await?;
+                        messages.push(tool_message(call, &json!({ "ok": true })));
+                    }
+                    "use_item" => {
+                        let Ok(user) = arg_user(call) else {
+                            messages.push(tool_message(call, &json!({ "error": "invalid user" })));
+                            continue;
+                        };
+                        let Some(raw_name) = call
+                            .arguments
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            messages.push(tool_message(call, &json!({ "error": "name required" })));
+                            continue;
+                        };
+                        let consume = call
+                            .arguments
+                            .get("consume")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let outcome = call
+                            .arguments
+                            .get("outcome")
+                            .and_then(Value::as_str)
+                            .map_or("применен в сцене", str::trim)
+                            .to_owned();
+                        let explicit_hook_id = call
+                            .arguments
+                            .get("hook_id")
+                            .and_then(Value::as_str)
+                            .map(normalize_scene_id)
+                            .filter(|s| !s.is_empty());
+                        let Ok(mut sheet) = self.find_character(&campaign.id, user).await else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "character not found" }),
+                            ));
+                            continue;
+                        };
+                        let needle = raw_name.to_lowercase();
+                        let Some(idx) = sheet.inventory.iter().position(|item| {
+                            item.status == ItemStatus::Active
+                                && (item.name.trim().to_lowercase() == needle
+                                    || item.name.to_lowercase().contains(&needle))
+                        }) else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": format!("active item '{raw_name}' not found") }),
+                            ));
+                            continue;
+                        };
+                        let item_name = sheet.inventory[idx].name.clone();
+                        let resolved_hook =
+                            explicit_hook_id.or_else(|| sheet.inventory[idx].hook_id.clone());
+                        if consume {
+                            if sheet.inventory[idx].quantity > 1 {
+                                sheet.inventory[idx].quantity -= 1;
+                            } else {
+                                sheet.inventory[idx].status = ItemStatus::Used;
+                            }
+                            let removed_snapshot = sheet.inventory[idx].clone();
+                            pending_events.push(GameEvent::ItemRemoved {
+                                campaign_id: campaign.id.clone(),
+                                character: sheet.id.clone(),
+                                item: removed_snapshot,
+                            });
+                            self.storage.upsert_character(&sheet).await?;
+                        }
+                        if let Some(hid) = &resolved_hook {
+                            hook_states.insert(hid.clone(), StoryHookStatus::Fired);
+                        }
+                        state_changes.push(format!(
+                            "{}: использован «{item_name}» ({outcome})",
+                            sheet.name
+                        ));
+                        pending_events.push(GameEvent::ItemUsed {
+                            campaign_id: campaign.id.clone(),
+                            character: sheet.id.clone(),
+                            item_name,
+                            hook_id: resolved_hook,
+                            outcome,
+                        });
+                        messages.push(tool_message(call, &json!({ "ok": true })));
+                    }
+                    "plant_lead" => {
+                        let Some(lead_id) = call
+                            .arguments
+                            .get("lead_id")
+                            .and_then(Value::as_str)
+                            .map(normalize_scene_id)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "lead_id required" })));
+                            continue;
+                        };
+                        let Some(text) = call
+                            .arguments
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            messages.push(tool_message(call, &json!({ "error": "text required" })));
+                            continue;
+                        };
+                        let kind_str = call
+                            .arguments
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("intel");
+                        let kind = match kind_str {
+                            "npc" => EntryKind::Npc,
+                            "promise" => EntryKind::Promise,
+                            "lead" => EntryKind::Lead,
+                            _ => EntryKind::Intel,
+                        };
+                        let hook_id = call
+                            .arguments
+                            .get("hook_id")
+                            .and_then(Value::as_str)
+                            .map(normalize_scene_id)
+                            .filter(|s| !s.is_empty());
+                        if let Some(hid) = &hook_id
+                            && let Some(state) = hook_states.get_mut(hid)
+                            && *state == StoryHookStatus::Undiscovered
+                        {
+                            *state = StoryHookStatus::Active;
+                        }
+                        let mut entry = EpistemicEntry::new(
+                            lead_id.clone(),
+                            campaign.id.clone(),
+                            EpistemicStatus::ObservedFact,
+                            text.to_owned(),
+                            campaign.turn,
+                        );
+                        entry.kind = kind;
+                        entry.hook_id.clone_from(&hook_id);
+                        entry.pinned = true;
+                        entries.push(entry);
+                        pending_events.push(GameEvent::LeadPlanted {
+                            campaign_id: campaign.id.clone(),
+                            lead_id,
+                            kind: kind_str.to_owned(),
+                            hook_id,
+                            text: text.to_owned(),
+                            scene_id: window.scene_id.clone(),
+                        });
+                        messages.push(tool_message(call, &json!({ "ok": true })));
+                    }
+                    "resolve_lead" => {
+                        let Some(target_id) = call
+                            .arguments
+                            .get("lead_id")
+                            .and_then(Value::as_str)
+                            .map(normalize_scene_id)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "lead_id required" })));
+                            continue;
+                        };
+                        let outcome = call
+                            .arguments
+                            .get("outcome")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("сработало")
+                            .to_owned();
+                        if hook_states.contains_key(&target_id) {
+                            hook_states.insert(target_id.clone(), StoryHookStatus::Fired);
+                        }
+                        let mut resolved_entry = EpistemicEntry::new(
+                            target_id.clone(),
+                            campaign.id.clone(),
+                            EpistemicStatus::ObservedFact,
+                            format!("[Закрыто: {target_id}] {outcome}"),
+                            campaign.turn,
+                        );
+                        resolved_entry.kind = EntryKind::Lead;
+                        resolved_entry.hook_id = Some(target_id.clone());
+                        resolved_entry.resolved = true;
+                        resolved_entry.resolution = Some(outcome.clone());
+                        resolved_entry.pinned = false;
+                        entries.push(resolved_entry);
+                        state_changes.push(format!("Зацепка «{target_id}»: {outcome}"));
+                        pending_events.push(GameEvent::LeadResolved {
+                            campaign_id: campaign.id.clone(),
+                            lead_id: target_id.clone(),
+                            hook_id: Some(target_id),
+                            outcome,
+                        });
                         messages.push(tool_message(call, &json!({ "ok": true })));
                     }
                     "set_condition" => {
@@ -1799,7 +2112,19 @@ impl TurnCoordinator {
                             continue;
                         }
                         next_scene = Some(to.clone());
-                        messages.push(tool_message(call, &json!({ "ok": true, "scene": to })));
+                        let payoff_hints: Vec<String> = scenario
+                            .story_hooks
+                            .iter()
+                            .filter(|h| {
+                                hook_states.get(&h.id) == Some(&StoryHookStatus::Active)
+                                    && h.payoff_scenes.iter().any(|s| s.0 == to)
+                            })
+                            .map(|h| format!("{} ({}): {}", h.id, h.title, h.payoff_effect))
+                            .collect();
+                        messages.push(tool_message(
+                            call,
+                            &json!({ "ok": true, "scene": to, "active_hooks_for_next_scene": payoff_hints }),
+                        ));
                     }
                     "record_epistemic_entry" => {
                         let Some(status_str) = call.arguments.get("status").and_then(Value::as_str)
@@ -1844,7 +2169,7 @@ impl TurnCoordinator {
                                 .push(tool_message(call, &json!({ "error": "reason required" })));
                             continue;
                         };
-                        if clock_event.is_some() {
+                        if clock_advanced_this_turn {
                             messages.push(tool_message(
                                 call,
                                 &json!({ "error": "front clock already advanced this turn" }),
@@ -1877,7 +2202,8 @@ impl TurnCoordinator {
                             let _ = write!(change, " ({step})");
                         }
                         state_changes.push(change);
-                        clock_event = Some(GameEvent::ClockAdvanced {
+                        clock_advanced_this_turn = true;
+                        pending_events.push(GameEvent::ClockAdvanced {
                             campaign_id: campaign.id.clone(),
                             clock_name: clock.name.clone(),
                             new_value: next,
@@ -1938,6 +2264,28 @@ impl TurnCoordinator {
                             ));
                             continue;
                         }
+                        if !finish_warned_unfired {
+                            let unfired: Vec<String> = scenario
+                                .story_hooks
+                                .iter()
+                                .filter(|h| {
+                                    hook_states.get(&h.id) == Some(&StoryHookStatus::Active)
+                                })
+                                .map(|h| format!("{} («{}»)", h.id, h.title))
+                                .collect();
+                            if !unfired.is_empty() {
+                                finish_warned_unfired = true;
+                                messages.push(tool_message(
+                                    call,
+                                    &json!({
+                                        "warning": "unfired_hooks",
+                                        "hooks": unfired,
+                                        "instruction": "У партии остались невыстрелившие ружья. Если они сыграли сейчас, отметь use_item/resolve_lead; иначе вызови finish_campaign повторно и отрази их судьбу в эпилоге."
+                                    }),
+                                ));
+                                continue;
+                            }
+                        }
                         entries.push(EpistemicEntry::new(
                             Uuid::new_v4().to_string(),
                             campaign.id.clone(),
@@ -1955,7 +2303,13 @@ impl TurnCoordinator {
                 }
             }
         }
-        Ok((narration, next_scene, entries, finale_finished, clock_event))
+        Ok((
+            narration,
+            next_scene,
+            entries,
+            finale_finished,
+            pending_events,
+        ))
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1967,13 +2321,16 @@ impl TurnCoordinator {
         prev_summary: Option<&EpisodeSummary>,
         heroes: &[CharacterSheet],
         clock: Option<&(FrontClock, u8)>,
+        hook_states: &BTreeMap<String, StoryHookStatus>,
     ) -> String {
         use std::fmt::Write;
         let node = scenario.scenes.get(&SceneId(scene_id.to_string()));
         let is_finale = node.is_some_and(|n| n.is_finale);
         let mut out = format!(
             "Ты ДМ игры Ironscribe ({}, русский язык). Сценарий: «{}».\n\
-             Через record_epistemic_entry фиксируй ключевых встреченных NPC с приметами и незакрытые сюжетные линии, чтобы не терять контекст между сценами.\n",
+             Любой названный в игре код, пароль, план, документ, ключевой предмет или обещание NPC обязательно \
+             фиксируй в этом же ходу через grant_item(notes=..., is_key=true, hook_id=...) или plant_lead(lead_id, kind, text, hook_id?). \
+             Когда предмет или зацепка срабатывают в сцене, обязательно вызывай use_item или resolve_lead.\n",
             ruleset_prompt_label(ruleset),
             scenario.title
         );
@@ -2051,6 +2408,68 @@ impl TurnCoordinator {
                 let _ = writeln!(out, "  Инвентарь: {}", inventory_line(sheet));
             }
             out.push('\n');
+        }
+        if !scenario.story_hooks.is_empty() {
+            let mut active_lines = Vec::new();
+            let mut plant_here_lines = Vec::new();
+            let mut closed_lines = Vec::new();
+            for hook in &scenario.story_hooks {
+                let status = hook_states
+                    .get(&hook.id)
+                    .copied()
+                    .unwrap_or(StoryHookStatus::Undiscovered);
+                match status {
+                    StoryHookStatus::Active => {
+                        let pays_here =
+                            is_finale || hook.payoff_scenes.iter().any(|s| s.0 == scene_id);
+                        let tag = if pays_here {
+                            " [СРАБАТЫВАЕТ В ЭТОЙ СЦЕНЕ]"
+                        } else {
+                            ""
+                        };
+                        active_lines.push(format!(
+                            "- {}{tag}: «{}» -> эффект: {}",
+                            hook.id, hook.title, hook.payoff_effect
+                        ));
+                    }
+                    StoryHookStatus::Undiscovered => {
+                        if hook.setup_scene.as_ref().is_some_and(|s| s.0 == scene_id) {
+                            plant_here_lines.push(format!(
+                                "- {}: «{}» (как найти: {})",
+                                hook.id, hook.title, hook.setup_hint
+                            ));
+                        }
+                    }
+                    StoryHookStatus::Fired => {
+                        closed_lines.push(format!("{} (сыграло)", hook.id));
+                    }
+                    StoryHookStatus::BypassedByBranch => {
+                        closed_lines.push(format!("{} (пропущено другой веткой)", hook.id));
+                    }
+                }
+            }
+            if !active_lines.is_empty() || !plant_here_lines.is_empty() || !closed_lines.is_empty()
+            {
+                out.push_str("Ружья на стене (сюжетные детали сценария):\n");
+                if !active_lines.is_empty() {
+                    out.push_str("  У партии на руках (ждут выстрела):\n");
+                    for line in active_lines {
+                        let _ = writeln!(out, "  {line}");
+                    }
+                }
+                if !plant_here_lines.is_empty() {
+                    out.push_str(
+                        "  Можно найти в этой сцене (при разумном осмотре отдавай без тупика):\n",
+                    );
+                    for line in plant_here_lines {
+                        let _ = writeln!(out, "  {line}");
+                    }
+                }
+                if !closed_lines.is_empty() {
+                    let _ = writeln!(out, "  Уже закрыты: {}.", closed_lines.join(", "));
+                }
+                out.push('\n');
+            }
         }
         if let Some(summary) = prev_summary {
             let _ = writeln!(
@@ -2321,7 +2740,7 @@ fn build_pregen_for_scenario(
         .find(|p| p.archetype.eq_ignore_ascii_case(archetype.id()));
     let custom_name = themed.map(|p| p.name.as_str());
     let custom_gear: &[String] = themed.map_or(&[], |p| p.gear.as_slice());
-    build_themed_pregen(
+    let mut sheet = build_themed_pregen(
         archetype,
         id,
         campaign_id,
@@ -2329,7 +2748,37 @@ fn build_pregen_for_scenario(
         custom_name,
         custom_gear,
         seed,
-    )
+    );
+    // Attach any pregen-bound story_hook directly to this hero's starting gear.
+    for hook in scenario.story_hooks.iter().filter(|h| {
+        h.pregen_archetype
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(archetype.id()))
+    }) {
+        let title_l = hook.title.to_lowercase();
+        let target_idx = sheet
+            .inventory
+            .iter()
+            .position(|item| {
+                let name_l = item.name.to_lowercase();
+                !name_l.is_empty() && (title_l.contains(&name_l) || name_l.contains(&title_l))
+            })
+            .or_else(|| {
+                sheet
+                    .inventory
+                    .iter()
+                    .position(|item| item.hook_id.is_none())
+            });
+        if let Some(idx) = target_idx {
+            let item = &mut sheet.inventory[idx];
+            item.is_key = true;
+            item.hook_id = Some(hook.id.clone());
+            if item.notes.is_none() && !hook.setup_hint.is_empty() {
+                item.notes = Some(hook.setup_hint.clone());
+            }
+        }
+    }
+    sheet
 }
 
 fn sanitize_hero_name(raw: &str) -> String {
@@ -2574,9 +3023,37 @@ fn create_scenario_tool() -> ToolDefinition {
                         },
                         "required": ["archetype", "name", "role_label", "gear"]
                     }
+                },
+                "story_hooks": {
+                    "type": "array",
+                    "description": "2-4 сюжетных ружья (находка/код/план/стартовый предмет -> где и как срабатывает)",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["item", "code_or_intel", "plan_or_map", "npc_debt", "secret"]
+                            },
+                            "title": { "type": "string" },
+                            "setup_scene": { "type": ["string", "null"] },
+                            "pregen_archetype": {
+                                "type": ["string", "null"],
+                                "enum": ["fighter", "rogue", "cleric", "wizard", null]
+                            },
+                            "setup_hint": { "type": "string" },
+                            "payoff_scenes": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "payoff_effect": { "type": "string" },
+                            "fallback_note": { "type": "string" }
+                        },
+                        "required": ["id", "kind", "title", "setup_hint", "payoff_scenes", "payoff_effect", "fallback_note"]
+                    }
                 }
             },
-            "required": ["title", "front_clock", "scenes", "pregens"]
+            "required": ["title", "front_clock", "scenes", "pregens", "story_hooks"]
         }),
     }
 }
@@ -2734,6 +3211,7 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
     }
 
     let pregens = parse_scenario_pregens(args.get("pregens"));
+    let story_hooks = parse_story_hooks(args.get("story_hooks"));
     let graph = ScenarioGraph {
         id: format!("gen-{}", Uuid::new_v4().simple()),
         version: 1,
@@ -2748,6 +3226,7 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
         scenes,
         pregens,
         concept: None,
+        story_hooks,
     };
     graph.validate_generated().map_err(|errors| {
         errors
@@ -2786,6 +3265,19 @@ fn propose_stakes_tool() -> ToolDefinition {
                 "formula": { "type": ["string", "null"] },
                 "difficulty_label": { "type": ["string", "null"] },
                 "dc": { "type": ["integer", "null"] },
+                "leverage": {
+                    "type": ["object", "null"],
+                    "description": "Опциональный бонус от предмета, кода или улики из инвентаря/памяти отряда",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "effect": {
+                            "type": "string",
+                            "enum": ["advantage", "dc_minus", "auto_success"]
+                        },
+                        "dc_delta": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 }
+                    },
+                    "required": ["source", "effect"]
+                },
                 "failure_cost": { "type": "string" },
                 "safe_fallback": { "type": "string" }
             },
@@ -2809,6 +3301,7 @@ fn answer_question_tool() -> ToolDefinition {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn dm_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -2825,15 +3318,59 @@ fn dm_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "grant_item".into(),
-            description: "Выдать предмет персонажу игрока.".into(),
+            description: "Выдать предмет, записку, код или план персонажу игрока (обязательно передавай notes для кодов/планов и is_key=true для сюжетных вещей).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "user_id": { "type": "integer" },
                     "name": { "type": "string" },
-                    "quantity": { "type": "integer" }
+                    "quantity": { "type": "integer" },
+                    "notes": { "type": ["string", "null"] },
+                    "is_key": { "type": "boolean" },
+                    "hook_id": { "type": ["string", "null"] }
                 },
                 "required": ["user_id", "name"]
+            }),
+        },
+        ToolDefinition {
+            name: "use_item".into(),
+            description: "Применить или израсходовать предмет персонажа в сцене (закрывает связанное ружье hook_id).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "user_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "consume": { "type": "boolean" },
+                    "hook_id": { "type": ["string", "null"] },
+                    "outcome": { "type": "string" }
+                },
+                "required": ["user_id", "name", "outcome"]
+            }),
+        },
+        ToolDefinition {
+            name: "plant_lead".into(),
+            description: "Зафиксировать нематериальную сюжетную деталь: код, пароль, план, долг NPC или зацепку (закрепляется в памяти отряда).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "lead_id": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["intel", "npc", "promise", "lead"] },
+                    "text": { "type": "string" },
+                    "hook_id": { "type": ["string", "null"] }
+                },
+                "required": ["lead_id", "kind", "text"]
+            }),
+        },
+        ToolDefinition {
+            name: "resolve_lead".into(),
+            description: "Отметить, что код, план, обещание или сюжетное ружье сработали и закрыты.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "lead_id": { "type": "string" },
+                    "outcome": { "type": "string" }
+                },
+                "required": ["lead_id", "outcome"]
             }),
         },
         ToolDefinition {
@@ -2901,7 +3438,28 @@ fn inventory_line(sheet: &CharacterSheet) -> String {
         sheet
             .inventory
             .iter()
-            .map(|item| format!("{} x{}", item.name, item.quantity))
+            .map(|item| {
+                let mut part = format!("{} x{}", item.name, item.quantity);
+                if item.is_key {
+                    part.push_str(" [ключ]");
+                }
+                if item.status == ItemStatus::Used {
+                    part.push_str(" [использован]");
+                } else if item.status == ItemStatus::Lost {
+                    part.push_str(" [утерян]");
+                }
+                if let Some(notes) = item
+                    .notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    part.push_str(" (");
+                    part.push_str(notes);
+                    part.push(')');
+                }
+                part
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -2912,7 +3470,22 @@ fn merge_summary_entries(
     fresh: Vec<EpistemicEntry>,
 ) -> Vec<EpistemicEntry> {
     let mut merged: Vec<EpistemicEntry> = Vec::with_capacity(prior.len() + fresh.len());
-    for entry in prior.into_iter().chain(fresh) {
+    for entry in prior {
+        merged.push(entry);
+    }
+    for entry in fresh {
+        if entry.resolved {
+            // Mark any matching prior unresolved entry as resolved.
+            for kept in &mut merged {
+                let id_match = kept.id == entry.id
+                    || (entry.hook_id.is_some() && kept.hook_id == entry.hook_id);
+                if id_match && !kept.resolved {
+                    kept.resolved = true;
+                    kept.pinned = false;
+                    kept.resolution.clone_from(&entry.resolution);
+                }
+            }
+        }
         let key = (entry.status, entry.text.trim().to_lowercase());
         let duplicate = merged
             .iter()
@@ -2922,7 +3495,24 @@ fn merge_summary_entries(
         }
     }
     if merged.len() > MAX_SUMMARY_ENTRIES {
-        merged.drain(..merged.len() - MAX_SUMMARY_ENTRIES);
+        let mut pinned: Vec<EpistemicEntry> = Vec::new();
+        let mut regular: Vec<EpistemicEntry> = Vec::new();
+        for entry in merged {
+            if entry.pinned && !entry.resolved {
+                pinned.push(entry);
+            } else {
+                regular.push(entry);
+            }
+        }
+        if pinned.len() > MAX_PINNED_ENTRIES {
+            pinned.drain(..pinned.len() - MAX_PINNED_ENTRIES);
+        }
+        let regular_budget = MAX_SUMMARY_ENTRIES.saturating_sub(pinned.len());
+        if regular.len() > regular_budget {
+            regular.drain(..regular.len() - regular_budget);
+        }
+        pinned.extend(regular);
+        merged = pinned;
     }
     merged
 }
@@ -2962,13 +3552,62 @@ fn finish_campaign_tool() -> ToolDefinition {
     }
 }
 
+fn party_has_leverage_source(
+    source: &str,
+    party: &[CharacterSheet],
+    prev_summary: Option<&EpisodeSummary>,
+) -> bool {
+    let needle = source.trim().to_lowercase();
+    if needle.chars().count() < 3 {
+        return false;
+    }
+    let has_item = party.iter().any(|sheet| {
+        sheet.inventory.iter().any(|item| {
+            if item.status != ItemStatus::Active || item.quantity == 0 {
+                return false;
+            }
+            let name_l = item.name.trim().to_lowercase();
+            if name_l.is_empty() {
+                return false;
+            }
+            let notes_l = item.notes.as_deref().unwrap_or_default().to_lowercase();
+            name_l.contains(&needle)
+                || needle.contains(&name_l)
+                || (!notes_l.is_empty() && notes_l.contains(&needle))
+        })
+    });
+    if has_item {
+        return true;
+    }
+    prev_summary.is_some_and(|summary| {
+        summary.entries.iter().any(|entry| {
+            let is_lead = entry.pinned
+                || entry.hook_id.is_some()
+                || matches!(
+                    entry.kind,
+                    EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
+                );
+            !entry.resolved
+                && is_lead
+                && (entry.text.to_lowercase().contains(&needle)
+                    || entry
+                        .hook_id
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&needle)))
+        })
+    })
+}
+
+#[allow(clippy::too_many_lines)]
 fn parse_stakes(
     args: &Value,
     source_message_id: i64,
     ruleset: &dyn Ruleset,
     hero: Option<&CharacterSheet>,
+    party: &[CharacterSheet],
+    prev_summary: Option<&EpisodeSummary>,
 ) -> StakesProposal {
-    let dc = args
+    let mut dc = args
         .get("dc")
         .and_then(Value::as_u64)
         .and_then(|value| u8::try_from(value).ok());
@@ -2980,6 +3619,43 @@ fn parse_stakes(
         .get("ability")
         .and_then(Value::as_str)
         .and_then(parse_ability);
+
+    let mut advantage = Advantage::Normal;
+    let mut leverage_label: Option<String> = None;
+    if let Some(lev) = args.get("leverage").filter(|v| v.is_object())
+        && let Some(source) = lev
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && party_has_leverage_source(source, party, prev_summary)
+    {
+        match lev.get("effect").and_then(Value::as_str) {
+            Some("advantage") if hero.is_some() => {
+                advantage = Advantage::Advantage;
+                leverage_label = Some(format!("{source}: преимущество"));
+            }
+            Some("dc_minus") => {
+                let delta = u8::try_from(
+                    lev.get("dc_delta")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2)
+                        .clamp(1, 5),
+                )
+                .unwrap_or(2);
+                if let Some(cur) = dc {
+                    dc = Some(cur.saturating_sub(delta).max(cur.min(5)));
+                    leverage_label = Some(format!("{source}: -{delta} к DC"));
+                }
+            }
+            Some("auto_success") => {
+                dc = None;
+                leverage_label = Some(format!("{source}: автоуспех без броска"));
+            }
+            _ => {}
+        }
+    }
+
     let formula = if dc.is_some() {
         if let Some(sheet) = hero {
             let modifier = if let Some(skill) = skill {
@@ -2989,7 +3665,7 @@ fn parse_stakes(
             } else {
                 0
             };
-            DiceExpression::parse(&ruleset.build_d20_formula(modifier, Advantage::Normal)).ok()
+            DiceExpression::parse(&ruleset.build_d20_formula(modifier, advantage)).ok()
         } else {
             args.get("formula")
                 .and_then(Value::as_str)
@@ -3006,15 +3682,21 @@ fn parse_stakes(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        check_label: args
-            .get("check_label")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        check_label: if dc.is_some() {
+            args.get("check_label")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        },
         formula,
-        difficulty_label: args
-            .get("difficulty_label")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        difficulty_label: if dc.is_some() {
+            args.get("difficulty_label")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        },
         dc,
         failure_cost: args
             .get("failure_cost")
@@ -3027,7 +3709,187 @@ fn parse_stakes(
             .unwrap_or_default()
             .to_string(),
         message_id: Some(source_message_id),
+        leverage_label,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoryHookStatus {
+    Undiscovered,
+    Active,
+    Fired,
+    BypassedByBranch,
+}
+
+fn compute_story_hook_states(
+    scenario: &ScenarioGraph,
+    current_scene: &str,
+    heroes: &[CharacterSheet],
+    events: &[dnd_domain::event::RecordedEvent],
+    prev_summary: Option<&EpisodeSummary>,
+) -> BTreeMap<String, StoryHookStatus> {
+    let mut map = BTreeMap::new();
+    let cur = SceneId(current_scene.to_owned());
+    for hook in &scenario.story_hooks {
+        let mut status = StoryHookStatus::Undiscovered;
+
+        // Check party inventory for matching hook_id.
+        if heroes.iter().any(|h| {
+            h.inventory.iter().any(|i| {
+                i.hook_id.as_deref() == Some(hook.id.as_str()) && i.status == ItemStatus::Active
+            })
+        }) {
+            status = StoryHookStatus::Active;
+        }
+        if heroes.iter().any(|h| {
+            h.inventory.iter().any(|i| {
+                i.hook_id.as_deref() == Some(hook.id.as_str()) && i.status == ItemStatus::Used
+            })
+        }) {
+            status = StoryHookStatus::Fired;
+        }
+
+        // Fold events in order.
+        for rec in events {
+            match &rec.event {
+                GameEvent::ItemGranted { item, .. }
+                    if item.hook_id.as_deref() == Some(hook.id.as_str()) =>
+                {
+                    if status == StoryHookStatus::Undiscovered {
+                        status = StoryHookStatus::Active;
+                    }
+                }
+                GameEvent::LeadPlanted {
+                    hook_id, lead_id, ..
+                } if hook_id.as_deref() == Some(hook.id.as_str()) || lead_id == &hook.id => {
+                    if status == StoryHookStatus::Undiscovered {
+                        status = StoryHookStatus::Active;
+                    }
+                }
+                GameEvent::ItemUsed { hook_id, .. }
+                    if hook_id.as_deref() == Some(hook.id.as_str()) =>
+                {
+                    status = StoryHookStatus::Fired;
+                }
+                GameEvent::LeadResolved {
+                    hook_id, lead_id, ..
+                } if hook_id.as_deref() == Some(hook.id.as_str()) || lead_id == &hook.id => {
+                    status = StoryHookStatus::Fired;
+                }
+                _ => {}
+            }
+        }
+
+        // Also check episode summary entries in case a hook was resolved there.
+        if let Some(summary) = prev_summary {
+            for entry in &summary.entries {
+                if entry.hook_id.as_deref() == Some(hook.id.as_str()) || entry.id == hook.id {
+                    if entry.resolved {
+                        status = StoryHookStatus::Fired;
+                    } else if status == StoryHookStatus::Undiscovered {
+                        status = StoryHookStatus::Active;
+                    }
+                }
+            }
+        }
+
+        // If still undiscovered and its setup_scene is no longer reachable from current_scene, mark bypassed.
+        if status == StoryHookStatus::Undiscovered
+            && let Some(setup) = &hook.setup_scene
+            && setup != &cur
+            && !scenario.is_reachable(&cur, setup)
+        {
+            status = StoryHookStatus::BypassedByBranch;
+        }
+
+        map.insert(hook.id.clone(), status);
+    }
+    map
+}
+
+fn parse_story_hooks(raw: Option<&Value>) -> Vec<StoryHook> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut hooks = Vec::new();
+    for item in arr.iter().take(6) {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(normalize_scene_id)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(title) = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let kind = match item.get("kind").and_then(Value::as_str) {
+            Some("code_or_intel") => HookKind::CodeOrIntel,
+            Some("plan_or_map") => HookKind::PlanOrMap,
+            Some("npc_debt") => HookKind::NpcDebt,
+            Some("secret") => HookKind::Secret,
+            _ => HookKind::Item,
+        };
+        let setup_scene = item
+            .get("setup_scene")
+            .and_then(Value::as_str)
+            .map(normalize_scene_id)
+            .filter(|s| !s.is_empty())
+            .map(SceneId);
+        let pregen_archetype = item
+            .get("pregen_archetype")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "fighter" | "rogue" | "cleric" | "wizard"));
+        let setup_hint = item
+            .get("setup_hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let payoff_scenes: Vec<SceneId> = item
+            .get("payoff_scenes")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize_scene_id)
+                    .filter(|s| !s.is_empty())
+                    .map(SceneId)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let payoff_effect = item
+            .get("payoff_effect")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let fallback_note = item
+            .get("fallback_note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        hooks.push(StoryHook {
+            id,
+            kind,
+            title: title.to_owned(),
+            setup_scene,
+            pregen_archetype,
+            setup_hint,
+            payoff_scenes,
+            payoff_effect,
+            fallback_note,
+        });
+    }
+    hooks
 }
 
 fn arg_user(call: &ToolCall) -> Result<UserId, EngineError> {
@@ -4476,7 +5338,7 @@ mod tests {
             "failure_cost": "Шум привлечет охрану",
             "safe_fallback": "Осмотреть замок"
         });
-        let proposal = parse_stakes(&args, 10, ruleset.as_ref(), Some(&hero));
+        let proposal = parse_stakes(&args, 10, ruleset.as_ref(), Some(&hero), &[], None);
         assert_eq!(
             proposal.formula.map(|f| f.to_string()).as_deref(),
             Some(expected_athletics.as_str())
@@ -4496,6 +5358,8 @@ mod tests {
             11,
             ruleset.as_ref(),
             Some(&hero),
+            &[],
+            None,
         );
         assert!(no_roll.formula.is_none());
         assert!(no_roll.dc.is_none());
@@ -4513,6 +5377,8 @@ mod tests {
             12,
             ruleset.as_ref(),
             Some(&hero),
+            &[],
+            None,
         );
         assert!(no_dc.formula.is_none());
         assert!(no_dc.dc.is_none());
@@ -5191,6 +6057,124 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn chekhov_gun_leverage_pinned_summary_and_hook_validation() {
+        // 1. Pinned unresolved leads survive 35+ regular summary entries.
+        let cid = CampaignId("camp-hooks".into());
+        let mut lead = EpistemicEntry::new(
+            "gate-code",
+            cid.clone(),
+            EpistemicStatus::ObservedFact,
+            "Код шлюза: 4815",
+            TurnNumber(1),
+        );
+        lead.kind = EntryKind::Intel;
+        lead.hook_id = Some("gate-code".into());
+        lead.pinned = true;
+
+        let mut filler = Vec::new();
+        for i in 0..35 {
+            filler.push(EpistemicEntry::new(
+                format!("f-{i}"),
+                cid.clone(),
+                EpistemicStatus::ObservedFact,
+                format!("Обычный факт #{i}"),
+                TurnNumber(2),
+            ));
+        }
+        let merged = merge_summary_entries(vec![lead], filler);
+        assert!(
+            merged.iter().any(|e| e.id == "gate-code" && !e.resolved),
+            "pinned unresolved lead must survive FIFO cap"
+        );
+
+        // 2. Cross-party leverage applies Advantage / DC delta only when source exists.
+        let ruleset = create_ruleset(RulesetKind::RulesLite);
+        let hero_a = build_pregen(
+            PregenArchetype::Fighter,
+            CharacterId("c1".into()),
+            cid.clone(),
+            UserId(1),
+        );
+        let mut hero_b = build_pregen(
+            PregenArchetype::Rogue,
+            CharacterId("c2".into()),
+            cid.clone(),
+            UserId(2),
+        );
+        let mut keycard = Item::new("Шифр-ключ", 1, Some("Код 4815 от шлюза".into()));
+        keycard.is_key = true;
+        hero_b.inventory.push(keycard);
+        let party = vec![hero_a.clone(), hero_b];
+
+        let with_valid_lev = parse_stakes(
+            &json!({
+                "understood_intent": "Взломать панель шлюза",
+                "check_label": "Интеллект",
+                "ability": "int",
+                "dc": 15,
+                "leverage": { "source": "Шифр-ключ", "effect": "dc_minus", "dc_delta": 3 },
+                "failure_cost": "Шум",
+                "safe_fallback": "Отступить"
+            }),
+            10,
+            ruleset.as_ref(),
+            Some(&hero_a),
+            &party,
+            None,
+        );
+        assert_eq!(with_valid_lev.dc, Some(12));
+        assert!(
+            with_valid_lev
+                .leverage_label
+                .as_deref()
+                .is_some_and(|l| l.contains("-3 к DC"))
+        );
+
+        let with_fake_lev = parse_stakes(
+            &json!({
+                "understood_intent": "Взломать панель шлюза",
+                "check_label": "Интеллект",
+                "ability": "int",
+                "dc": 15,
+                "leverage": { "source": "Несуществующий лазер", "effect": "auto_success" },
+                "failure_cost": "Шум",
+                "safe_fallback": "Отступить"
+            }),
+            11,
+            ruleset.as_ref(),
+            Some(&hero_a),
+            &party,
+            None,
+        );
+        assert_eq!(with_fake_lev.dc, Some(15));
+        assert!(with_fake_lev.leverage_label.is_none());
+
+        // 3. Story hook validator rejects backwards payoff_scene (unreachable from setup_scene).
+        let mut broken = starter_oneshot_ashen_dawn();
+        broken.story_hooks.push(StoryHook {
+            id: "backwards-hook".into(),
+            kind: HookKind::Item,
+            title: "Невозможная улика".into(),
+            setup_scene: Some(SceneId("mill-finale".into())),
+            pregen_archetype: None,
+            setup_hint: "В финале".into(),
+            payoff_scenes: vec![SceneId("tavern".into())],
+            payoff_effect: "Срабатывает в таверне".into(),
+            fallback_note: "Нет".into(),
+        });
+        assert!(broken.validate_generated().is_err());
+
+        // 4. Hook bypassed by branch is classified as BypassedByBranch.
+        let starter = starter_oneshot_ashen_dawn();
+        let states = compute_story_hook_states(&starter, "bridge", &party, &[], None);
+        assert_eq!(
+            states.get("raven-seal"),
+            Some(&StoryHookStatus::BypassedByBranch)
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh or cargo test -- --ignored"]
     async fn live_llm_generate_scenario_smoke() {
         let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
@@ -5251,23 +6235,28 @@ mod tests {
                 .as_ref()
                 .map(|c| c.palette.join(", "))
                 .unwrap_or_default();
-            let tags = generated
-                .concept
-                .as_ref()
-                .map(|c| c.seed_tags.join(", "))
-                .unwrap_or_default();
+            let hooks_str: Vec<String> = generated
+                .story_hooks
+                .iter()
+                .map(|h| format!("{}({})", h.id, h.title))
+                .collect();
             eprintln!(
-                "RUN #{}: «{}» ({} scenes, clock={}/{}, pregens={}) | palette=[{}] | tags=[{}]",
+                "RUN #{}: «{}» ({} scenes, clock={}/{}, pregens={}, hooks={}) | hooks=[{}] | palette=[{}]",
                 idx + 1,
                 generated.title,
                 generated.scenes.len(),
                 generated.front.name,
                 generated.front.max,
                 generated.pregens.len(),
-                palette,
-                tags
+                generated.story_hooks.len(),
+                hooks_str.join("; "),
+                palette
             );
             assert!(generated.validate_generated().is_ok());
+            assert!(
+                !generated.story_hooks.is_empty(),
+                "generated scenario must include story_hooks"
+            );
             assert!(
                 titles.insert(generated.title.clone()),
                 "duplicate title generated: {}",
