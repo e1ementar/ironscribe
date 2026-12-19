@@ -4,6 +4,16 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-19
+
+### Для пользователей
+
+- Пока бот генерирует новое приключение в `/new_oneshot`, сообщение ожидания каждые несколько секунд обновляется забавными репликами мастера о подготовке ловушек, улик и кубиков, а после старта автоматически убирается за собой.
+
+### Added
+
+- Added `GenerationProgress` live-updating status message (`edit_message_text` every 3.5s with rotating D&D quips and automatic cleanup on completion/failure) for both `/new_oneshot` and `replace_oneshot`.
+
 ## [0.8.0] - 2026-12-19
 
 ### Для пользователей

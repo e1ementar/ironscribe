@@ -1019,6 +1019,73 @@ async fn build_join_keyboard(
     Ok(InlineKeyboardMarkup::new(rows))
 }
 
+const GENERATION_PROGRESS_QUIPS: &[&str] = &[
+    "Мастер тасует колоду случайных встреч и прячет ловушки...",
+    "Начищаю d20 до блеска и подкручиваю скрипящие двери в подземелье...",
+    "Договариваюсь с трактирщиком, чтобы не выдал весь сюжет на первом ходу...",
+    "Раскладываю улики так, чтобы вы точно нашли хотя бы половину...",
+    "Рисую тайные ходы и раздаю NPC подозрительные приметы...",
+    "Завожу часы угрозы и проверяю, чтобы до финала точно можно было дойти...",
+    "Подбираю погоду помрачнее и прячу засаду за поворотом...",
+    "Почти готово: сверяю карту локаций и протираю ширму мастера...",
+];
+
+fn format_generation_progress(step: usize, offset: usize) -> String {
+    let idx = (offset + step) % GENERATION_PROGRESS_QUIPS.len();
+    format!(
+        "<b>Генерирую новое приключение...</b>\n<i>{}</i>",
+        GENERATION_PROGRESS_QUIPS[idx]
+    )
+}
+
+struct GenerationProgress {
+    handle: tokio::task::JoinHandle<()>,
+    bot: Bot,
+    chat: ChatId,
+    msg_id: MessageId,
+}
+
+impl GenerationProgress {
+    async fn start(bot: &Bot, target: ChatTarget, seed: u64) -> Option<Self> {
+        let offset = usize::try_from(seed % (GENERATION_PROGRESS_QUIPS.len() as u64)).unwrap_or(0);
+        let initial = format_generation_progress(0, offset);
+        let sent = send_text_html(bot, target, &initial, None).await.ok()?;
+        let bg_bot = bot.clone();
+        let chat = target.chat_id;
+        let msg_id = sent.id;
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(3_500));
+            interval.tick().await; // skip immediate tick (step 0 already sent)
+            for step in 1..=12 {
+                interval.tick().await;
+                let text = format_generation_progress(step, offset);
+                let _ = bg_bot
+                    .edit_message_text(chat, msg_id, text)
+                    .parse_mode(ParseMode::Html)
+                    .await;
+            }
+        });
+        Some(Self {
+            handle,
+            bot: bot.clone(),
+            chat,
+            msg_id,
+        })
+    }
+
+    async fn finish(self, ctx: &BotContext) {
+        self.handle.abort();
+        if self
+            .bot
+            .delete_message(self.chat, self.msg_id)
+            .await
+            .is_err()
+        {
+            schedule_service_cleanup(&self.bot, ctx, self.chat, self.msg_id).await;
+        }
+    }
+}
+
 fn sanitize_oneshot_arg(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -1402,11 +1469,12 @@ pub async fn handle_command(
                     .is_some(),
                 _ => false,
             };
-            if matches!(mode, OneshotMode::Generated { .. }) && !has_open_campaign {
-                let notice = send_plain(&bot, target, "Генерирую новое приключение...").await?;
-                schedule_service_cleanup(&bot, &ctx, chat, notice.id).await;
-            }
-            match ctx
+            let progress = if matches!(mode, OneshotMode::Generated { .. }) && !has_open_campaign {
+                GenerationProgress::start(&bot, target, now).await
+            } else {
+                None
+            };
+            let result = ctx
                 .coordinator
                 .start_oneshot_with_mode(
                     chat_id,
@@ -1416,8 +1484,11 @@ pub async fn handle_command(
                     mode,
                     now,
                 )
-                .await
-            {
+                .await;
+            if let Some(p) = progress {
+                p.finish(&ctx).await;
+            }
+            match result {
                 Ok((campaign, window)) => {
                     send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
                 }
@@ -1921,26 +1992,27 @@ pub async fn handle_callback(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let mode = parse_oneshot_mode(requested_arg);
-            if matches!(mode, OneshotMode::Generated { .. }) {
-                let notice = send_plain(&bot, target, "Генерирую новое приключение...").await?;
-                schedule_service_cleanup(&bot, &ctx, chat, notice.id).await;
+            let progress = if matches!(mode, OneshotMode::Generated { .. }) {
+                GenerationProgress::start(&bot, target, now).await
+            } else {
+                None
+            };
+            let replace_res = ctx
+                .coordinator
+                .replace_oneshot_with_mode(
+                    chat.0,
+                    target.thread_id_i32(),
+                    user,
+                    &cb.campaign_id,
+                    &window_id,
+                    mode,
+                    now,
+                )
+                .await;
+            if let Some(p) = progress {
+                p.finish(&ctx).await;
             }
-            let (campaign, window) = try_or_report!(
-                ctx.coordinator
-                    .replace_oneshot_with_mode(
-                        chat.0,
-                        target.thread_id_i32(),
-                        user,
-                        &cb.campaign_id,
-                        &window_id,
-                        mode,
-                        now,
-                    )
-                    .await,
-                bot,
-                target,
-                ctx
-            );
+            let (campaign, window) = try_or_report!(replace_res, bot, target, ctx);
             send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
         }
         "roll_now" => {
@@ -2610,5 +2682,17 @@ mod tests {
 
         let without_link_no_alert = format_billing_exhausted_html(None, false);
         assert!(!without_link_no_alert.contains("администратор уже уведомлен"));
+    }
+
+    #[test]
+    fn format_generation_progress_rotates_clean_quips() {
+        let first = format_generation_progress(0, 0);
+        let second = format_generation_progress(1, 0);
+        assert!(first.contains("Генерирую новое приключение..."));
+        assert_ne!(first, second);
+        for quip in GENERATION_PROGRESS_QUIPS {
+            assert!(!quip.contains('ё'));
+            assert!(!quip.contains('—'));
+        }
     }
 }
