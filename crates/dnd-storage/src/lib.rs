@@ -266,6 +266,11 @@ pub trait Storage: Send + Sync {
         &self,
         campaign_id: &CampaignId,
     ) -> Result<Option<dnd_domain::scenario::ScenarioGraph>>;
+    async fn list_recent_chat_scenarios(
+        &self,
+        chat_id: i64,
+        limit: i64,
+    ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

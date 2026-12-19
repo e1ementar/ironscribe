@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-ai"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-app"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-domain"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "rand 0.10.5",
  "serde",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-engine"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-i18n"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "dnd-domain",
  "fluent-templates",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-map"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -787,14 +787,14 @@ dependencies = [
 
 [[package]]
 name = "dnd-memory"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "dnd-domain",
 ]
 
 [[package]]
 name = "dnd-rules"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "dnd-domain",
  "serde",
@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-storage"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-telegram"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "axum",
  "dnd-domain",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-telemetry"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "axum",
  "dnd-storage",

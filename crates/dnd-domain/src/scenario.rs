@@ -113,6 +113,26 @@ pub struct ScenarioPregen {
     pub gear: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScenarioConcept {
+    #[serde(default)]
+    pub setting: String,
+    #[serde(default)]
+    pub atmosphere: String,
+    #[serde(default)]
+    pub conflict: String,
+    #[serde(default)]
+    pub antagonist: String,
+    #[serde(default)]
+    pub tone: String,
+    /// Positive sensory cues guiding DM narration for this world.
+    #[serde(default)]
+    pub palette: Vec<String>,
+    /// Axis tags chosen by the seed deck for draw-without-replacement across chat history.
+    #[serde(default)]
+    pub seed_tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioGraph {
     pub id: String,
@@ -124,6 +144,8 @@ pub struct ScenarioGraph {
     pub scenes: BTreeMap<SceneId, SceneNode>,
     #[serde(default)]
     pub pregens: Vec<ScenarioPregen>,
+    #[serde(default)]
+    pub concept: Option<ScenarioConcept>,
 }
 
 impl ScenarioGraph {
@@ -462,6 +484,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
         },
         scenes,
         pregens: Vec::new(),
+        concept: None,
     }
 }
 
@@ -508,6 +531,7 @@ mod tests {
                 .map(|node| (node.id.clone(), node))
                 .collect(),
             pregens: Vec::new(),
+            concept: None,
         }
     }
 

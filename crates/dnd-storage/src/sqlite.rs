@@ -1321,6 +1321,28 @@ impl Storage for SqliteStorage {
             None => Ok(None),
         }
     }
+
+    async fn list_recent_chat_scenarios(
+        &self,
+        chat_id: i64,
+        limit: i64,
+    ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT cs.scenario_json
+               FROM campaigns c
+               JOIN campaign_scenarios cs ON cs.campaign_id = c.id
+              WHERE c.telegram_chat_id = ?1
+              ORDER BY c.created_at DESC, c.id DESC
+              LIMIT ?2",
+        )
+        .bind(chat_id)
+        .bind(limit.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(json,)| Ok(serde_json::from_str(&json)?))
+            .collect()
+    }
 }
 
 #[cfg(test)]

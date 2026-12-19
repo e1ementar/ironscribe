@@ -63,9 +63,17 @@ struct Cli {
     #[arg(long, env = "LLM_MODEL_ROUTER")]
     llm_model_router: Option<String>,
 
+    /// Optional scenario builder model identifier (defaults to DM model)
+    #[arg(long, env = "LLM_MODEL_BUILDER")]
+    llm_model_builder: Option<String>,
+
     /// Optional reasoning effort for thinking DM models (e.g. `minimal`, `low`, `medium`)
     #[arg(long, env = "LLM_REASONING_EFFORT")]
     llm_reasoning_effort: Option<String>,
+
+    /// Optional reasoning effort for scenario generation (`create_scenario`; defaults to `low` when `LLM_REASONING_EFFORT` is set)
+    #[arg(long, env = "LLM_REASONING_EFFORT_BUILDER")]
+    llm_reasoning_effort_builder: Option<String>,
 
     /// Optional donation/support URL shown when API balance runs out and in `/start` / `/rules`
     #[arg(long, env = "DONATE_URL")]
@@ -156,6 +164,7 @@ impl LlmProvider for InstrumentedLlmProvider {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let version = env!("CARGO_PKG_VERSION").to_owned();
@@ -219,8 +228,22 @@ async fn main() -> Result<()> {
         metrics: metrics.clone(),
     });
 
+    let normalized_dm_effort = cli
+        .llm_reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let builder_effort = cli
+        .llm_reasoning_effort_builder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| normalized_dm_effort.as_ref().map(|_| "low".to_owned()));
     let mut coordinator = TurnCoordinator::new(storage, llm, cli.llm_model_dm.clone(), scenario)
-        .with_dm_reasoning_effort(cli.llm_reasoning_effort.clone());
+        .with_dm_reasoning_effort(normalized_dm_effort)
+        .with_builder_reasoning_effort(builder_effort);
     if let Some(router_model) = cli
         .llm_model_router
         .as_deref()
@@ -228,6 +251,14 @@ async fn main() -> Result<()> {
         .filter(|s| !s.is_empty())
     {
         coordinator = coordinator.with_router_model(router_model.to_owned());
+    }
+    if let Some(builder_model) = cli
+        .llm_model_builder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        coordinator = coordinator.with_builder_model(builder_model.to_owned());
     }
     let coordinator = Arc::new(coordinator);
 

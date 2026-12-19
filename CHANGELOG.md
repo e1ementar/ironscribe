@@ -4,6 +4,17 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-19
+
+### Для пользователей
+
+- Генератор приключений переведен на двухэтапную схему с памятью прошлых партий чата: сначала придумываются 4 непохожие концепции (разные миры, свет/погода, типы угроз и сенсорная палитра), затем бот выбирает самую свежую для этого чата и собирает по ней граф сцен.
+- Описания ходов ДМ теперь опираются на сенсорную палитру конкретного приключения и не пересказывают вступление сцены заново; убраны следы стартового ваншота из финалов и часов угрозы.
+
+### Added
+
+- Added `ScenarioConcept` (`palette`, `seed_tags`) on `ScenarioGraph`, `Storage::list_recent_chat_scenarios` (SQLite & Postgres), `dnd_engine::scenario_gen` (orthogonal positive seed deck with draw-without-replacement, `propose_premises` two-stage pitching, Rust novelty selection), `LLM_MODEL_BUILDER` and `LLM_REASONING_EFFORT_BUILDER` config, and cleaned all negative ban-lists and starter-oneshot leaks from DM and generator prompts.
+
 ## [0.9.0] - 2026-12-19
 
 ### Для пользователей
