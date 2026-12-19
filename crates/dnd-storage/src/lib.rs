@@ -164,6 +164,7 @@ pub trait Storage: Send + Sync {
         campaign: &Campaign,
         hero: &CharacterSheet,
         window: &ActionWindow,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
     ) -> Result<()>;
@@ -255,6 +256,15 @@ pub trait Storage: Send + Sync {
     ) -> Result<Vec<PendingDelivery>>;
     async fn mark_delivery_succeeded(&self, id: &str) -> Result<()>;
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()>;
+    async fn save_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
+    ) -> Result<()>;
+    async fn get_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<dnd_domain::scenario::ScenarioGraph>>;
 }
 
 pub async fn connect(backend: &str, database_url: &str) -> Result<Arc<dyn Storage>> {

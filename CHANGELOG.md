@@ -4,6 +4,19 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-19
+
+### Для пользователей
+
+- Команда `/new_oneshot` теперь генерирует новое уникальное приключение под каждую партию: можно указать тему и тон прямо в команде (например, `/new_oneshot мрачный детектив в порту`) или запустить без параметров для случайного сюжета.
+- Готовый стартовый ваншот «Тень «Пепельного рассвета»» остался доступен явно через `/new_oneshot starter` (или `/new_oneshot старт`).
+- Каждое приключение сохраняется за своей партией в базе данных, переживает перезапуск бота и полностью изолировано между чатами.
+- Если генерация сорвалась или вернула некорректный граф сцен, текущая активная партия остается нетронутой.
+
+### Added & Fixed
+
+- Closed `#31` and completed epic `#11`: added `0008_campaign_scenarios.sql` (SQLite + PostgreSQL), atomic `ScenarioGraph` persistence inside `Storage::create_oneshot` transaction, `ScenarioGraph::version` and strict `validate_generated()` (vote-fork integrity, clock steps alignment, scene reachability from start, ID/length bounds), `TurnCoordinator::generate_scenario` (`create_scenario` tool + validation retry + theme sanitization), per-chat generation guard + TOCTOU re-checks, per-campaign scenario loading across all turn/vote/resume/map paths, and `/new_oneshot [тема | starter]` UX in Telegram.
+
 ## [0.6.0] - 2026-12-19
 
 ### Для пользователей

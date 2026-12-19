@@ -303,6 +303,7 @@ impl Storage for SqliteStorage {
         campaign: &Campaign,
         hero: &CharacterSheet,
         window: &ActionWindow,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
     ) -> Result<()> {
@@ -405,6 +406,20 @@ impl Storage for SqliteStorage {
             .bind(serde_json::to_string(&event)?)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(campaign_id) DO UPDATE SET
+                scenario_id = excluded.scenario_id,
+                version = excluded.version,
+                scenario_json = excluded.scenario_json",
+        )
+        .bind(&campaign.id.0)
+        .bind(&scenario.id)
+        .bind(i64::from(scenario.version))
+        .bind(serde_json::to_string(scenario)?)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1225,6 +1240,44 @@ impl Storage for SqliteStorage {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn save_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
+    ) -> Result<()> {
+        let json = serde_json::to_string(scenario)?;
+        sqlx::query(
+            "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'))
+             ON CONFLICT(campaign_id) DO UPDATE SET
+                scenario_id = excluded.scenario_id,
+                version = excluded.version,
+                scenario_json = excluded.scenario_json",
+        )
+        .bind(&campaign_id.0)
+        .bind(&scenario.id)
+        .bind(i64::from(scenario.version))
+        .bind(json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<dnd_domain::scenario::ScenarioGraph>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT scenario_json FROM campaign_scenarios WHERE campaign_id = ?1")
+                .bind(&campaign_id.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some((json,)) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
     }
 }
 

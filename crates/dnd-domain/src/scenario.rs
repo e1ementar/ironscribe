@@ -63,11 +63,47 @@ pub enum ScenarioError {
     UnknownEdgeTarget { from: String, to: String },
     #[error("scene {scene} cannot reach any finale")]
     NoPathToFinale { scene: String },
+    #[error("scenario id is empty")]
+    EmptyId,
+    #[error("scenario title is empty")]
+    EmptyTitle,
+    #[error("scenario version must be >= 1")]
+    InvalidVersion,
+    #[error("scenario must have at least 3 scenes, found {count}")]
+    TooFewScenes { count: usize },
+    #[error("front clock must have name and max >= 2")]
+    InvalidClock,
+    #[error("scene {scene} has empty player_intro")]
+    EmptyPlayerIntro { scene: String },
+    #[error("scene {scene} has empty prompt_seed")]
+    EmptyPromptSeed { scene: String },
+    #[error("scene {scene} cannot be both start and finale")]
+    StartIsFinale { scene: String },
+    #[error("scene {scene} is unreachable from start")]
+    UnreachableFromStart { scene: String },
+    #[error("scene {scene} has invalid id format")]
+    InvalidSceneId { scene: String },
+    #[error("scene {scene} mixes vote and non-vote edges")]
+    MixedVoteEdges { scene: String },
+    #[error("vote scene {scene} must have at least 2 distinct targets and labels")]
+    InvalidVoteFork { scene: String },
+    #[error("scenario must have at least one vote fork scene")]
+    MissingVoteFork,
+    #[error("front clock escalation_steps length must equal max")]
+    ClockStepsMismatch,
+    #[error("field {field} exceeds max length")]
+    FieldTooLong { field: String },
+}
+
+const fn default_scenario_version() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScenarioGraph {
     pub id: String,
+    #[serde(default = "default_scenario_version")]
+    pub version: u32,
     pub title: String,
     pub max_windows: u16,
     pub front: FrontClock,
@@ -130,6 +166,131 @@ impl ScenarioGraph {
                 errors.push(ScenarioError::NoPathToFinale {
                     scene: node.id.0.clone(),
                 });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Strict validation for dynamically generated one-shot scenarios.
+    #[allow(clippy::too_many_lines)]
+    pub fn validate_generated(&self) -> Result<(), Vec<ScenarioError>> {
+        let mut errors = match self.validate() {
+            Ok(()) => Vec::new(),
+            Err(errs) => errs,
+        };
+        if self.id.trim().is_empty() {
+            errors.push(ScenarioError::EmptyId);
+        }
+        if self.version == 0 {
+            errors.push(ScenarioError::InvalidVersion);
+        }
+        if self.title.trim().is_empty() {
+            errors.push(ScenarioError::EmptyTitle);
+        }
+        if self.scenes.len() < 3 {
+            errors.push(ScenarioError::TooFewScenes {
+                count: self.scenes.len(),
+            });
+        }
+        if self.front.name.trim().is_empty() || self.front.max < 2 {
+            errors.push(ScenarioError::InvalidClock);
+        }
+        if self.front.escalation_steps.len() != usize::from(self.front.max) {
+            errors.push(ScenarioError::ClockStepsMismatch);
+        }
+        if self.title.chars().count() > 80 {
+            errors.push(ScenarioError::FieldTooLong {
+                field: "title".into(),
+            });
+        }
+
+        let mut vote_forks = 0_usize;
+        for node in self.scenes.values() {
+            let sid = &node.id.0;
+            let valid_id = !sid.is_empty()
+                && sid.len() <= 32
+                && !sid.starts_with('-')
+                && !sid.ends_with('-')
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid_id {
+                errors.push(ScenarioError::InvalidSceneId { scene: sid.clone() });
+            }
+            if node.is_start && node.is_finale {
+                errors.push(ScenarioError::StartIsFinale { scene: sid.clone() });
+            }
+            if node.title.chars().count() > 80 {
+                errors.push(ScenarioError::FieldTooLong {
+                    field: format!("{sid}.title"),
+                });
+            }
+            if node.player_intro.trim().is_empty() {
+                errors.push(ScenarioError::EmptyPlayerIntro { scene: sid.clone() });
+            } else if node.player_intro.chars().count() > 800 {
+                errors.push(ScenarioError::FieldTooLong {
+                    field: format!("{sid}.player_intro"),
+                });
+            }
+            if node.prompt_seed.trim().is_empty() {
+                errors.push(ScenarioError::EmptyPromptSeed { scene: sid.clone() });
+            } else if node.prompt_seed.chars().count() > 2000 {
+                errors.push(ScenarioError::FieldTooLong {
+                    field: format!("{sid}.prompt_seed"),
+                });
+            }
+            if node.clues.len() > 8 || node.clues.iter().any(|c| c.chars().count() > 200) {
+                errors.push(ScenarioError::FieldTooLong {
+                    field: format!("{sid}.clues"),
+                });
+            }
+            let vote_edges = node.edges.iter().filter(|e| e.requires_vote).count();
+            if vote_edges > 0 && vote_edges < node.edges.len() {
+                errors.push(ScenarioError::MixedVoteEdges { scene: sid.clone() });
+            } else if vote_edges > 0 {
+                let unique_targets: BTreeSet<&str> =
+                    node.edges.iter().map(|e| e.to.0.as_str()).collect();
+                let unique_labels: BTreeSet<&str> =
+                    node.edges.iter().map(|e| e.label.trim()).collect();
+                if node.edges.len() < 2
+                    || unique_targets.len() != node.edges.len()
+                    || unique_labels.len() != node.edges.len()
+                {
+                    errors.push(ScenarioError::InvalidVoteFork { scene: sid.clone() });
+                } else {
+                    vote_forks += 1;
+                }
+            }
+        }
+        if vote_forks == 0 {
+            errors.push(ScenarioError::MissingVoteFork);
+        }
+
+        // Verify all scenes are reachable forward from start.
+        if let Some(start) = self.scenes.values().find(|n| n.is_start) {
+            let mut visited: BTreeSet<&SceneId> = BTreeSet::new();
+            let mut stack = vec![&start.id];
+            visited.insert(&start.id);
+            while let Some(cur) = stack.pop() {
+                if let Some(node) = self.scenes.get(cur) {
+                    for edge in &node.edges {
+                        if self.scenes.contains_key(&edge.to) && visited.insert(&edge.to) {
+                            stack.push(&edge.to);
+                        }
+                    }
+                }
+            }
+            for node in self.scenes.values() {
+                if !visited.contains(&node.id) {
+                    errors.push(ScenarioError::UnreachableFromStart {
+                        scene: node.id.0.clone(),
+                    });
+                }
             }
         }
 
@@ -269,6 +430,7 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
 
     ScenarioGraph {
         id: "ashen-dawn".into(),
+        version: 1,
         title: "Тень «Пепельного рассвета» (стартовый ваншот)".into(),
         max_windows: 12,
         front: FrontClock {
@@ -315,6 +477,7 @@ mod tests {
     fn graph(scenes: Vec<SceneNode>) -> ScenarioGraph {
         ScenarioGraph {
             id: "test".into(),
+            version: 1,
             title: "test".into(),
             max_windows: 4,
             front: FrontClock {

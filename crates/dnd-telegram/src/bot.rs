@@ -20,7 +20,9 @@ use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
 };
-use dnd_engine::coordinator::{EngineError, SubmitOutcome, TurnCoordinator, WindowResolution};
+use dnd_engine::coordinator::{
+    EngineError, OneshotMode, SubmitOutcome, TurnCoordinator, WindowResolution,
+};
 use dnd_map::GridMap;
 use dnd_rules::pregens::PregenArchetype;
 use dnd_storage::{PendingDelivery, Storage, UiCallback};
@@ -128,8 +130,8 @@ mod commands {
         Help,
         #[command(description = "правила игры простым языком")]
         Rules,
-        #[command(description = "начать стартовое приключение")]
-        NewOneshot,
+        #[command(description = "новое приключение (можно указать тему или starter)")]
+        NewOneshot(String),
         #[command(description = "вступить в игру")]
         Join,
         #[command(description = "поставить героя на паузу")]
@@ -266,7 +268,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Start => CommandLabel::Start,
         Command::Help => CommandLabel::Help,
         Command::Rules => CommandLabel::Rules,
-        Command::NewOneshot => CommandLabel::NewOneshot,
+        Command::NewOneshot(_) => CommandLabel::NewOneshot,
         Command::Join => CommandLabel::Join,
         Command::Pause => CommandLabel::Pause,
         Command::Resume => CommandLabel::Resume,
@@ -298,6 +300,10 @@ fn friendly_error_message(err: &str) -> &'static str {
         "Заменить текущую партию может только её ведущий."
     } else if err.contains("paused") {
         "Твой персонаж сейчас на паузе. Вернуться: /resume."
+    } else if err.contains("scenario generation is already in progress") {
+        "Приключение уже генерируется для этого чата, подожди несколько секунд."
+    } else if err.contains("scenario generation failed") {
+        "Не удалось собрать корректное приключение. Активная партия не затронута. Попробуй еще раз или запусти /new_oneshot starter."
     } else if err.contains("already locked") {
         "Бросок по этому действию уже зафиксирован. Посмотри /status, кого еще ждет окно (или дождись доставки итога)."
     } else {
@@ -870,6 +876,34 @@ async fn build_join_keyboard(
     Ok(InlineKeyboardMarkup::new(rows))
 }
 
+fn sanitize_oneshot_arg(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn parse_oneshot_mode(raw: &str) -> OneshotMode<'_> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    if matches!(lower.as_str(), "starter" | "старт" | "стартовый") {
+        OneshotMode::Starter
+    } else if trimmed.is_empty() {
+        OneshotMode::Generated { theme: None }
+    } else {
+        OneshotMode::Generated {
+            theme: Some(trimmed),
+        }
+    }
+}
+
 async fn send_started_oneshot(
     bot: &Bot,
     target: ChatTarget,
@@ -882,12 +916,16 @@ async fn send_started_oneshot(
         "<b>Ваншот «{}» запущен.</b>\n\n",
         escape_html(&campaign.name)
     );
-    if let Some((title, seed)) = ctx.coordinator.scene_intro(&window.scene_id) {
+    if let Some((title, seed)) = ctx
+        .coordinator
+        .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+        .await
+    {
         let _ = writeln!(
             text,
             "<b>Сцена: {}</b>\n{}\n\n<b>Что делаете?</b>",
-            escape_html(title),
-            escape_html(seed),
+            escape_html(&title),
+            escape_html(&seed),
         );
     }
     if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
@@ -917,6 +955,7 @@ async fn send_active_oneshot(
     campaign: &Campaign,
     window: &ActionWindow,
     user: UserId,
+    requested_arg: &str,
     now: u64,
 ) -> ResponseResult<()> {
     let mut text = format!(
@@ -924,8 +963,12 @@ async fn send_active_oneshot(
         escape_html(&campaign.name)
     );
     if campaign.telegram_thread_id == target.thread_id_i32() {
-        if let Some((title, _)) = ctx.coordinator.scene_intro(&window.scene_id) {
-            let _ = writeln!(text, "Сцена: {}.", escape_html(title));
+        if let Some((title, _)) = ctx
+            .coordinator
+            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+            .await
+        {
+            let _ = writeln!(text, "Сцена: {}.", escape_html(&title));
         }
         text.push_str(
             "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние окна: /status.\n",
@@ -952,7 +995,11 @@ async fn send_active_oneshot(
             campaign_id: campaign.id.clone(),
             user_id: user,
             action_kind: "replace_oneshot".into(),
-            payload: json!({ "window_id": window.id.0, "thread_id": target.thread_id_i32() }),
+            payload: json!({
+                "window_id": window.id.0,
+                "thread_id": target.thread_id_i32(),
+                "arg": sanitize_oneshot_arg(requested_arg),
+            }),
             expires_at_ms: now + ONESHOT_CONFIRM_TTL_MS,
         };
         if let Err(err) = ctx.coordinator.storage.put_ui_callback(&confirmation).await {
@@ -1188,15 +1235,30 @@ pub async fn handle_command(
             schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
             return Ok(());
         }
-        Command::NewOneshot => {
+        Command::NewOneshot(raw_arg) => {
             let now = now_ms();
+            let mode = parse_oneshot_mode(&raw_arg);
+            let has_open_campaign = match storage.get_campaign_by_chat(chat_id).await {
+                Ok(Some(prev)) => storage
+                    .get_open_window(&prev.id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some(),
+                _ => false,
+            };
+            if matches!(mode, OneshotMode::Generated { .. }) && !has_open_campaign {
+                let notice = send_plain(&bot, target, "Генерирую новое приключение...").await?;
+                schedule_service_cleanup(&bot, &ctx, chat, notice.id).await;
+            }
             match ctx
                 .coordinator
-                .start_oneshot(
+                .start_oneshot_with_mode(
                     chat_id,
                     target.thread_id_i32(),
                     user,
                     WindowPreset::Standard12h,
+                    mode,
                     now,
                 )
                 .await
@@ -1205,7 +1267,10 @@ pub async fn handle_command(
                     send_started_oneshot(&bot, target, &ctx, &campaign, &window, now).await?;
                 }
                 Err(EngineError::ActiveOneshot { campaign, window }) => {
-                    send_active_oneshot(&bot, target, &ctx, &campaign, &window, user, now).await?;
+                    send_active_oneshot(
+                        &bot, target, &ctx, &campaign, &window, user, &raw_arg, now,
+                    )
+                    .await?;
                 }
                 Err(err) => return report_error(&bot, target, err).await,
             }
@@ -1307,7 +1372,12 @@ pub async fn handle_command(
                 bot,
                 target
             );
-            let map = match scene_map(&ctx.coordinator.scenario, scene_id) {
+            let scenario = try_or_report!(
+                ctx.coordinator.scenario_for_campaign(&campaign.id).await,
+                bot,
+                target
+            );
+            let map = match scene_map(&scenario, scene_id) {
                 Ok(map) => map,
                 Err(text) => {
                     let sent = send_plain(&bot, target, &text).await?;
@@ -1403,7 +1473,7 @@ pub async fn handle_command(
         Command::Start
         | Command::Help
         | Command::Rules
-        | Command::NewOneshot
+        | Command::NewOneshot(_)
         | Command::Cleanup(_)
         | Command::Changelog
         | Command::ChangelogPost
@@ -1460,11 +1530,12 @@ pub async fn handle_reply_action(
     {
         let scene_title = ctx
             .coordinator
-            .scene_intro(&open_window.scene_id)
-            .map_or(open_window.scene_id.as_str(), |(title, _)| title);
+            .scene_intro_for_campaign(&campaign.id, &open_window.scene_id)
+            .await
+            .map_or_else(|| open_window.scene_id.clone(), |(title, _)| title);
         let mut notice = format!(
             "<b>Это сообщение относится к прошлому окну, оно уже закрыто.</b>\nСейчас идет сцена «{}» ({}).",
-            escape_html(scene_title),
+            escape_html(&scene_title),
             kind_label(open_window.kind),
         );
         if let Ok(Some(summary)) = storage.get_latest_episode_summary(&campaign.id).await {
@@ -1683,14 +1754,25 @@ pub async fn handle_callback(
                 return Ok(());
             }
             let window_id = WindowId(window_id.to_owned());
+            let requested_arg = cb
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mode = parse_oneshot_mode(requested_arg);
+            if matches!(mode, OneshotMode::Generated { .. }) {
+                let notice = send_plain(&bot, target, "Генерирую новое приключение...").await?;
+                schedule_service_cleanup(&bot, &ctx, chat, notice.id).await;
+            }
             let (campaign, window) = try_or_report!(
                 ctx.coordinator
-                    .replace_oneshot(
+                    .replace_oneshot_with_mode(
                         chat.0,
                         target.thread_id_i32(),
                         user,
                         &cb.campaign_id,
                         &window_id,
+                        mode,
                         now,
                     )
                     .await,

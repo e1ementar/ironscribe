@@ -287,6 +287,7 @@ impl Storage for PostgresStorage {
         campaign: &Campaign,
         hero: &CharacterSheet,
         window: &ActionWindow,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
     ) -> Result<()> {
@@ -394,6 +395,20 @@ impl Storage for PostgresStorage {
             .bind(Json(serde_json::to_value(&event)?))
             .execute(&mut *tx)
             .await?;
+        sqlx::query(
+            "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+             VALUES ($1, $2, $3, $4, NOW()::text)
+             ON CONFLICT(campaign_id) DO UPDATE SET
+                scenario_id = EXCLUDED.scenario_id,
+                version = EXCLUDED.version,
+                scenario_json = EXCLUDED.scenario_json",
+        )
+        .bind(&campaign.id.0)
+        .bind(&scenario.id)
+        .bind(i64::from(scenario.version))
+        .bind(serde_json::to_string(scenario)?)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1202,6 +1217,44 @@ impl Storage for PostgresStorage {
         .await?;
         Ok(())
     }
+
+    async fn save_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+        scenario: &dnd_domain::scenario::ScenarioGraph,
+    ) -> Result<()> {
+        let json = serde_json::to_string(scenario)?;
+        sqlx::query(
+            "INSERT INTO campaign_scenarios (campaign_id, scenario_id, version, scenario_json, created_at)
+             VALUES ($1, $2, $3, $4, NOW()::text)
+             ON CONFLICT(campaign_id) DO UPDATE SET
+                scenario_id = EXCLUDED.scenario_id,
+                version = EXCLUDED.version,
+                scenario_json = EXCLUDED.scenario_json",
+        )
+        .bind(&campaign_id.0)
+        .bind(&scenario.id)
+        .bind(i64::from(scenario.version))
+        .bind(json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_campaign_scenario(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<dnd_domain::scenario::ScenarioGraph>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT scenario_json FROM campaign_scenarios WHERE campaign_id = $1")
+                .bind(&campaign_id.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some((json,)) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1354,11 +1407,19 @@ mod tests {
             10,
             12,
         );
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
         let mut invalid_window = next_window.clone();
         invalid_window.deadline_ms = u64::MAX;
         assert!(matches!(
             storage
-                .create_oneshot(&next, &hero, &invalid_window, Some(&saved), Some(&w1))
+                .create_oneshot(
+                    &next,
+                    &hero,
+                    &invalid_window,
+                    &scenario,
+                    Some(&saved),
+                    Some(&w1),
+                )
                 .await,
             Err(StorageError::OutOfRange(_))
         ));
@@ -1369,9 +1430,20 @@ mod tests {
         assert!(storage.get_campaign(&next.id).await.unwrap().is_none());
 
         storage
-            .create_oneshot(&next, &hero, &next_window, Some(&saved), Some(&w1))
+            .create_oneshot(
+                &next,
+                &hero,
+                &next_window,
+                &scenario,
+                Some(&saved),
+                Some(&w1),
+            )
             .await
             .expect("replace campaign");
+        assert_eq!(
+            storage.get_campaign_scenario(&next.id).await.unwrap(),
+            Some(scenario),
+        );
         assert_eq!(
             storage.get_campaign_by_chat(chat_id).await.unwrap(),
             Some(next.clone()),
