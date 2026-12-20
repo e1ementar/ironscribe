@@ -177,6 +177,18 @@ pub struct WindowResolution {
     /// Set when an `Evening`/`Saga` adventure lazily advances into Act 2 or Act 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced_to_act: Option<u8>,
+    /// Durable `turn_records.id` for the "Подробности" button (#37).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_record_id: Option<String>,
+    /// Kind of the next active scene (used for short-delivery budgets #35/#36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_scene_kind: Option<dnd_domain::scenario::SceneKind>,
+    /// True when the next open window is active combat or a boss finale.
+    #[serde(default)]
+    pub urgent_combat: bool,
+    /// Single most urgent public counter for short-delivery cards (never contains secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_counter: Option<String>,
 }
 
 type WindowUsageMap = HashMap<(String, i64), (u8, u8, u64)>;
@@ -202,6 +214,51 @@ pub struct TurnCoordinator {
     /// Per-(`window_id`, `user_id`) anti-spam counters: (`questions_asked`, `stakes_recalcs`, `last_seq`).
     window_usage: Mutex<WindowUsageMap>,
     usage_seq: std::sync::atomic::AtomicU64,
+}
+
+fn compute_turn_metadata(
+    scenario: &ScenarioGraph,
+    projection: &dnd_domain::model::CampaignProjection,
+    next_scene_kind: Option<dnd_domain::scenario::SceneKind>,
+) -> (bool, Option<String>) {
+    use dnd_domain::scenario::SceneKind;
+
+    let urgent_combat = projection
+        .active_enemies
+        .iter()
+        .any(dnd_domain::scenario::CombatEnemy::is_alive)
+        || matches!(
+            next_scene_kind,
+            Some(SceneKind::Combat | SceneKind::BossFinale)
+        );
+    let nearest_counter = projection
+        .active_enemies
+        .iter()
+        .find_map(|enemy| {
+            if enemy.is_alive()
+                && enemy.is_boss
+                && let Some(atk) = &enemy.telegraphed_attack
+            {
+                Some(format!("Угроза «{}», спасбросок {}", atk.name, atk.save_dc))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            projection
+                .active_track
+                .as_ref()
+                .map(|track| format!("{} {}/{}", track.label, track.current, track.max))
+        })
+        .or_else(|| {
+            (scenario.front.max > 0).then(|| {
+                format!(
+                    "Часы «{}» {}/{}",
+                    scenario.front.name, projection.front_clock_current, scenario.front.max
+                )
+            })
+        });
+    (urgent_combat, nearest_counter)
 }
 
 impl TurnCoordinator {
@@ -2064,29 +2121,13 @@ impl TurnCoordinator {
             .any(|state| matches!(state, PlayerSlotState::ActionRecorded { .. }));
 
         if pause_if_empty_action && window.kind == WindowKind::Action && !has_recorded_action {
-            let mut finalized_window = window;
-            finalized_window.status = WindowStatus::Closed;
-            finalized_window.closing_started_at_ms = None;
-            let window = self.storage.upsert_window(&finalized_window).await?;
-            return Ok(WindowResolution {
-                window_id: window.id.clone(),
-                campaign_id: campaign_id.clone(),
-                narration: "Время хода истекло, но никто не успел заявить действие. \
-                    Приключение поставлено на паузу, чтобы не тратить ходы впустую.\n\n\
-                    Вернуться в игру: /resume. Начать заново: /new_oneshot."
-                    .to_string(),
-                roll_summaries: Vec::new(),
-                next_scene_id: window.scene_id.clone(),
-                next_window: None,
-                is_campaign_finished: false,
-                state_changes: Vec::new(),
-                next_scene_intro: None,
-                summary: None,
-                outbox_delivery_id: None,
-                delivered_secrets: Vec::new(),
-                leveled_up_users: Vec::new(),
-                advanced_to_act: None,
-            });
+            let narration = "Время хода истекло, но никто не успел заявить действие. \
+                Приключение поставлено на паузу, чтобы не тратить ходы впустую.\n\n\
+                Вернуться в игру командой /resume. Начать заново командой /new_oneshot."
+                .to_string();
+            return self
+                .commit_empty_pause(&campaign, window, narration, now_ms)
+                .await;
         }
 
         // Handle empty Vote window: allow one automatic extension (`extended_once`),
@@ -2095,29 +2136,13 @@ impl TurnCoordinator {
             && window.resolve_vote(campaign.owner).is_none()
             && window.vote.as_ref().is_some_and(|v| v.extended_once);
         if pause_if_empty_action && empty_vote_already_extended {
-            let mut finalized_window = window;
-            finalized_window.status = WindowStatus::Closed;
-            finalized_window.closing_started_at_ms = None;
-            let window = self.storage.upsert_window(&finalized_window).await?;
-            return Ok(WindowResolution {
-                window_id: window.id.clone(),
-                campaign_id: campaign_id.clone(),
-                narration: "Голосование за маршрут снова завершилось без голосов. \
-                    Приключение поставлено на паузу.\n\n\
-                    Вернуться в игру: /resume. Начать заново: /new_oneshot."
-                    .to_string(),
-                roll_summaries: Vec::new(),
-                next_scene_id: window.scene_id.clone(),
-                next_window: None,
-                is_campaign_finished: false,
-                state_changes: Vec::new(),
-                next_scene_intro: None,
-                summary: None,
-                outbox_delivery_id: None,
-                delivered_secrets: Vec::new(),
-                leveled_up_users: Vec::new(),
-                advanced_to_act: None,
-            });
+            let narration = "Голосование за маршрут снова завершилось без голосов. \
+                Приключение поставлено на паузу.\n\n\
+                Вернуться в игру командой /resume. Начать заново командой /new_oneshot."
+                .to_string();
+            return self
+                .commit_empty_pause(&campaign, window, narration, now_ms)
+                .await;
         }
 
         // On timeout/close: if an unconfirmed action has a safe_fallback, pick it by default;
@@ -2574,7 +2599,9 @@ impl TurnCoordinator {
         {
             projection.front_clock_current = *new_value;
         }
-        crate::v012::push_recent_narration(&mut projection, &narration);
+        if !used_vote_extension {
+            crate::v012::push_recent_narration(&mut projection, &narration);
+        }
 
         // Atomic turn commit with CAS reload on Campaign VersionConflict (fixes P0-1 /join race!)
         // AND transactional outbox insertion so a crash between commit and send never loses narration.
@@ -2582,6 +2609,11 @@ impl TurnCoordinator {
         let mut final_is_finished = false;
         let mut final_narration = narration.clone();
         let mut committed_delivery_id: Option<String> = None;
+        let mut committed_turn_record_id: Option<String> = None;
+        let next_scene_kind = active_scenario
+            .scenes
+            .get(&SceneId(next_scene_id.clone()))
+            .map(|n| n.kind);
         let dirty_by_id: HashMap<CharacterId, CharacterSheet> = dirty_sheets
             .into_iter()
             .map(|s| (s.id.clone(), s))
@@ -2745,6 +2777,28 @@ impl TurnCoordinator {
                 None
             };
 
+            let (urgent_combat, nearest_counter) = if is_campaign_finished {
+                (false, None)
+            } else {
+                compute_turn_metadata(active_scenario, &projection, next_scene_kind)
+            };
+            let turn_record = (!used_vote_extension).then(|| dnd_storage::PublicTurnRecord {
+                id: dnd_storage::turn_record_id(&window.id),
+                campaign_id: campaign_id.clone(),
+                turn_number: fresh_campaign.turn.0,
+                public_narration: attempt_narration.clone(),
+                next_scene_intro: if is_campaign_finished {
+                    None
+                } else {
+                    next_scene_intro.clone()
+                },
+                roll_summaries: roll_summaries.clone(),
+                state_changes: state_changes.clone(),
+                is_campaign_finished,
+                created_at_ms: now_ms,
+            });
+            let turn_record_id = turn_record.as_ref().map(|r| r.id.clone());
+
             let delivery_id = format!("resolve:{}", window.id.0);
             let outbox_payload = WindowResolution {
                 window_id: window.id.clone(),
@@ -2765,6 +2819,10 @@ impl TurnCoordinator {
                 delivered_secrets: delivered_secrets.clone(),
                 leveled_up_users: leveled_up_users.clone(),
                 advanced_to_act,
+                turn_record_id: turn_record_id.clone(),
+                next_scene_kind,
+                urgent_combat,
+                nearest_counter: nearest_counter.clone(),
             };
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
@@ -2795,6 +2853,7 @@ impl TurnCoordinator {
                 episode_summary: Some(summary.clone()),
                 updated_scenario: updated_scenario.clone(),
                 updated_projection: Some(projection.clone()),
+                turn_record,
                 outbox_delivery,
                 advance_turn: !used_vote_extension,
             };
@@ -2803,6 +2862,7 @@ impl TurnCoordinator {
                     final_is_finished = is_campaign_finished;
                     final_narration = attempt_narration;
                     committed_delivery_id = Some(delivery_id);
+                    committed_turn_record_id = turn_record_id;
                     committed = Some(res);
                     break;
                 }
@@ -2816,6 +2876,11 @@ impl TurnCoordinator {
         let Some(committed) = committed else {
             self.reopen_window_with_backoff(window, now_ms, false).await;
             return Err(EngineError::OneshotResolving);
+        };
+        let (urgent_combat, nearest_counter) = if final_is_finished {
+            (false, None)
+        } else {
+            compute_turn_metadata(active_scenario, &projection, next_scene_kind)
         };
 
         Ok(WindowResolution {
@@ -2837,7 +2902,83 @@ impl TurnCoordinator {
             delivered_secrets,
             leveled_up_users,
             advanced_to_act,
+            turn_record_id: committed_turn_record_id,
+            next_scene_kind,
+            urgent_combat,
+            nearest_counter,
         })
+    }
+
+    async fn commit_empty_pause(
+        &self,
+        campaign: &Campaign,
+        window: ActionWindow,
+        narration: String,
+        now_ms: u64,
+    ) -> Result<WindowResolution, EngineError> {
+        let campaign_id = campaign.id.clone();
+        let delivery_id = format!("pause:{}", window.id.0);
+        let mut outbox_payload = WindowResolution {
+            window_id: window.id.clone(),
+            campaign_id: campaign_id.clone(),
+            narration: narration.clone(),
+            roll_summaries: Vec::new(),
+            next_scene_id: window.scene_id.clone(),
+            next_window: None,
+            is_campaign_finished: false,
+            state_changes: Vec::new(),
+            next_scene_intro: None,
+            summary: None,
+            outbox_delivery_id: Some(delivery_id.clone()),
+            delivered_secrets: Vec::new(),
+            leveled_up_users: Vec::new(),
+            advanced_to_act: None,
+            turn_record_id: None,
+            next_scene_kind: None,
+            urgent_combat: false,
+            nearest_counter: None,
+        };
+        let mut expected_version = campaign.version;
+        for attempt in 0..3 {
+            let outbox_delivery = serde_json::to_value(&outbox_payload)
+                .ok()
+                .map(|payload_json| PendingDelivery {
+                    id: delivery_id.clone(),
+                    campaign_id: campaign_id.clone(),
+                    chat_id: campaign.telegram_chat_id,
+                    thread_id: campaign.telegram_thread_id,
+                    payload_json,
+                    attempts: 0,
+                    next_attempt_at_ms: now_ms.saturating_add(OUTBOX_INITIAL_LEASE_MS),
+                    sent_parts: 0,
+                });
+            let commit = TurnCommit {
+                campaign_id: campaign_id.clone(),
+                expected_campaign_version: expected_version,
+                closed_window: window.clone(),
+                next_window: None,
+                updated_characters: Vec::new(),
+                events: Vec::new(),
+                snapshot: None,
+                episode_summary: None,
+                updated_scenario: None,
+                updated_projection: None,
+                turn_record: None,
+                outbox_delivery,
+                advance_turn: false,
+            };
+            match self.storage.commit_turn_resolution(&commit).await {
+                Ok(res) => {
+                    outbox_payload.window_id = res.closed_window.id;
+                    return Ok(outbox_payload);
+                }
+                Err(StorageError::VersionConflict { stored, .. }) if attempt < 2 => {
+                    expected_version = stored;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(EngineError::OneshotResolving)
     }
 
     fn resolve_route_vote(
@@ -9416,5 +9557,184 @@ mod tests {
         assert!(catchup.contains("снято с паузы"));
         let reopened = storage.get_open_window(&camp.id).await.unwrap().unwrap();
         assert_eq!(reopened.status, WindowStatus::Open);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn three_consecutive_empty_vote_deadlines_preserve_scene_memory_and_threat() {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let llm = Arc::new(MockLlmProvider::new(Vec::new()));
+        let coordinator = TurnCoordinator::new(
+            storage.clone(),
+            llm.clone(),
+            "mock".into(),
+            starter_oneshot_ashen_dawn(),
+        );
+        let (campaign, mut vote_win) = coordinator
+            .start_oneshot(-9350, None, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        vote_win.scene_id = "west-arch".into();
+        vote_win.kind = WindowKind::Vote;
+        vote_win.deadline_ms = 2_000;
+        vote_win.vote = Some(dnd_domain::window::VoteWindowState {
+            prompt: "Куда идти?".into(),
+            options: vec![
+                dnd_domain::window::VoteOption {
+                    id: "dock".into(),
+                    label: "К пристани".into(),
+                },
+                dnd_domain::window::VoteOption {
+                    id: "crypt".into(),
+                    label: "К склепу".into(),
+                },
+            ],
+            votes: BTreeMap::new(),
+            tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
+            extended_once: false,
+            resolved_winner: None,
+        });
+        storage.upsert_window(&vote_win).await.unwrap();
+        let mut proj_init = coordinator
+            .load_or_init_projection(&campaign.id, &starter_oneshot_ashen_dawn(), "west-arch")
+            .await
+            .unwrap();
+        proj_init.current_scene_id = "west-arch".into();
+        storage
+            .upsert_campaign_projection(&campaign.id, &proj_init, 1_000)
+            .await
+            .unwrap();
+        let proj_before = storage.get_campaign_projection(&campaign.id).await.unwrap();
+        let summary_before = storage
+            .get_latest_episode_summary(&campaign.id)
+            .await
+            .unwrap();
+
+        // Deadline 1: auto-extends once without changing scene/memory/threat or calling LLM.
+        let mut r1 = coordinator
+            .sweep_expired_windows(vote_win.deadline_ms + 1)
+            .await
+            .unwrap();
+        assert_eq!(r1.len(), 1);
+        let w2 = r1.pop().unwrap().next_window.expect("extended vote window");
+        assert_eq!(w2.scene_id, "west-arch");
+        assert_eq!(w2.kind, WindowKind::Vote);
+        assert!(w2.vote.as_ref().unwrap().extended_once);
+
+        // Deadline 2: pauses cleanly with atomic outbox delivery and zero scene/clock drift.
+        let r2 = coordinator
+            .sweep_expired_windows(w2.deadline_ms + 1)
+            .await
+            .unwrap();
+        assert_eq!(r2.len(), 1);
+        assert!(r2[0].next_window.is_none());
+        assert!(r2[0].outbox_delivery_id.is_some());
+        assert!(
+            storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Resume + deadline 3: still no invented route, same threat clock and memory.
+        let _ = coordinator
+            .resume_player_catchup(&campaign.id, UserId(1))
+            .await
+            .unwrap();
+        let mut w3 = storage
+            .get_open_window(&campaign.id)
+            .await
+            .unwrap()
+            .unwrap();
+        w3.kind = WindowKind::Vote;
+        w3.deadline_ms = w2.deadline_ms + 10_000;
+        w3.vote = Some(dnd_domain::window::VoteWindowState {
+            prompt: "Куда идти?".into(),
+            options: vec![dnd_domain::window::VoteOption {
+                id: "dock".into(),
+                label: "К пристани".into(),
+            }],
+            votes: BTreeMap::new(),
+            tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
+            extended_once: true,
+            resolved_winner: None,
+        });
+        storage.upsert_window(&w3).await.unwrap();
+        let r3 = coordinator
+            .sweep_expired_windows(w3.deadline_ms + 1)
+            .await
+            .unwrap();
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].next_scene_id, "west-arch");
+        assert!(r3[0].next_window.is_none());
+
+        assert_eq!(
+            storage.get_campaign_projection(&campaign.id).await.unwrap(),
+            proj_before
+        );
+        assert_eq!(
+            storage
+                .get_latest_episode_summary(&campaign.id)
+                .await
+                .unwrap()
+                .map(|s| s.entries)
+                .unwrap_or_default(),
+            summary_before.map(|s| s.entries).unwrap_or_default()
+        );
+        assert!(llm.recorded_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_resolution_persists_public_turn_record_without_gm_secrets() {
+        let storage = Arc::new(SqliteStorage::new("sqlite::memory:").await.unwrap());
+        storage.migrate().await.unwrap();
+        let scenario = starter_oneshot_ashen_dawn();
+        let secret_marker = "СЕКРЕТНЫЙ_КОД_ДЛЯ_ЛИЧКИ_777";
+        let dm_text = "Торин удержал цепь, но фонарь погас.";
+        let llm = Arc::new(MockLlmProvider::new(vec![
+            resp_tools(vec![tool_call(
+                "sec1",
+                "send_secret",
+                json!({
+                    "user_id": 1,
+                    "title": "Записка под порогом",
+                    "body": secret_marker,
+                }),
+            )]),
+            resp_text(dm_text),
+        ]));
+        let coordinator =
+            TurnCoordinator::new(storage.clone(), llm, "mock".into(), scenario.clone());
+        let (camp, mut w) = coordinator
+            .start_oneshot(-9351, None, UserId(1), WindowPreset::Standard12h, 1_000)
+            .await
+            .unwrap();
+        w.record_action(UserId(1), "Удерживаю цепь".into(), 10, None)
+            .unwrap();
+        w.mark_ready(UserId(1)).unwrap();
+        storage.upsert_window(&w).await.unwrap();
+        let res = coordinator
+            .close_and_resolve_window_for(&camp.id, &w.id, 2_000)
+            .await
+            .unwrap();
+        let rec_id = res
+            .turn_record_id
+            .expect("turn_record_id must be persisted");
+        let rec = storage
+            .get_turn_record(&rec_id)
+            .await
+            .unwrap()
+            .expect("turn record row");
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        assert!(rec.public_narration.contains(dm_text));
+        assert!(!rec_json.contains(secret_marker));
+        for scene in scenario.scenes.values() {
+            if !scene.prompt_seed.is_empty() {
+                assert!(!rec_json.contains(&scene.prompt_seed));
+            }
+        }
+        assert!(!rec_json.contains(&w.scene_id));
     }
 }

@@ -19,10 +19,11 @@ use crate::target::{
     strip_html_tags,
 };
 use crate::{
-    CB_NOOP_DISABLED, CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_FORMAT, CB_PREFIX_INSPIRATION,
-    CB_PREFIX_JOIN, CB_PREFIX_PAY, CB_PREFIX_PERK, CB_PREFIX_REST, CB_PREFIX_RESTART_CANCEL,
-    CB_PREFIX_RESTART_OK, CB_PREFIX_REVIVE, CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET,
-    CB_PREFIX_SHARE_HERO, CB_PREFIX_VOTE, TgBot, observe_tg,
+    CB_NOOP_DISABLED, CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_DETAILS, CB_PREFIX_DETAILS_PAGE,
+    CB_PREFIX_FORMAT, CB_PREFIX_INSPIRATION, CB_PREFIX_JOIN, CB_PREFIX_PAY, CB_PREFIX_PERK,
+    CB_PREFIX_REST, CB_PREFIX_RESTART_CANCEL, CB_PREFIX_RESTART_OK, CB_PREFIX_REVIVE,
+    CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, CB_PREFIX_VOTE, TgBot,
+    observe_tg,
 };
 
 use dnd_domain::CampaignId;
@@ -234,6 +235,8 @@ mod commands {
         Byok(String),
         #[command(description = "возврат оплаты Stars (только администратор)")]
         Refund(String),
+        #[command(description = "короткая подача постов (/brief on|off)")]
+        Brief(String),
     }
 }
 
@@ -315,6 +318,8 @@ pub struct BotContext {
     pub admin_alert_target: Option<ChatTarget>,
     /// Disabled-by-default Telegram Stars (`XTR`) & BYOK config.
     pub monetization: crate::v012::MonetizationConfig,
+    /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
+    pub short_delivery_enabled: bool,
     last_billing_alert_ms: AtomicU64,
     last_dead_outbox_alert_ms: AtomicU64,
 }
@@ -336,9 +341,16 @@ impl BotContext {
             donate_url: None,
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
+            short_delivery_enabled: true,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_short_delivery_enabled(mut self, enabled: bool) -> Self {
+        self.short_delivery_enabled = enabled;
+        self
     }
 
     #[must_use]
@@ -620,6 +632,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Terms => CommandLabel::Terms,
         Command::Byok(_) => CommandLabel::Byok,
         Command::Refund(_) => CommandLabel::Refund,
+        Command::Brief(_) => CommandLabel::Brief,
     }
 }
 
@@ -1014,7 +1027,7 @@ fn pack_html_blocks(blocks: &[String], max_utf16: usize) -> Vec<String> {
     out
 }
 
-fn fmt_msk(ms: u64) -> String {
+pub(crate) fn fmt_msk(ms: u64) -> String {
     let secs = ms.div_euclid(1_000) + 3 * 3_600;
     let days = secs.div_euclid(86_400);
     let time_of_day = secs.rem_euclid(86_400);
@@ -1360,7 +1373,7 @@ pub fn render_dm_html(input: &str) -> String {
         .join("\n")
 }
 
-fn without_turn_invitation(narration: &str) -> &str {
+pub(crate) fn without_turn_invitation(narration: &str) -> &str {
     let narration = narration.trim_end();
     ["Что делаете?", "Что делаешь?", "Что делаете дальше?"]
         .into_iter()
@@ -1888,6 +1901,16 @@ fn callback_expiry_for_window(window: &ActionWindow, now: u64) -> u64 {
         .max(now.saturating_add(CALLBACK_TTL_MS))
 }
 
+async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> bool {
+    ctx.short_delivery_enabled
+        && ctx
+            .coordinator
+            .storage
+            .get_chat_settings(chat_id)
+            .await
+            .map_or(true, |s| s.short_delivery_enabled)
+}
+
 async fn send_started_oneshot(
     bot: &TgBot,
     target: ChatTarget,
@@ -1897,6 +1920,44 @@ async fn send_started_oneshot(
     is_private: bool,
     now: u64,
 ) -> ResponseResult<()> {
+    let expires_at = callback_expiry_for_window(window, now);
+    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
+        Ok(keyboard) => keyboard,
+        Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
+    };
+    if is_short_delivery_active(ctx, target.chat_id.0).await {
+        let player_intro = ctx
+            .coordinator
+            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+            .await
+            .map(|(_, intro)| intro)
+            .unwrap_or_default();
+        let post = crate::short_post::render_short_start(
+            &campaign.name,
+            &player_intro,
+            window.deadline_ms,
+            is_private,
+        );
+        let detail = format!(
+            "kind={} prose_words={} visible_chars={} has_journal={}",
+            post.kind.as_str(),
+            post.prose_words,
+            post.visible_chars,
+            post.journal_html.is_some()
+        );
+        dnd_telemetry::log_biz_event(
+            "short_post_rendered",
+            target.chat_id.0,
+            None,
+            Some(&campaign.id.0),
+            &detail,
+        );
+        let sent =
+            send_text_html(bot, &ctx.metrics, target, &post.main_html, Some(keyboard)).await?;
+        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
+            .await;
+        return Ok(());
+    }
     let mut blocks = vec![format!(
         "<b>Приключение «{}» началось.</b>",
         escape_html(&campaign.name)
@@ -1924,11 +1985,6 @@ async fn send_started_oneshot(
     let names = load_player_names(ctx, &campaign.id).await;
     blocks.push(format!("\n{}", format_scoreboard(window, &names)));
 
-    let expires_at = callback_expiry_for_window(window, now);
-    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
-        Ok(keyboard) => keyboard,
-        Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
-    };
     let chunks = pack_html_blocks(&blocks, TELEGRAM_MAX_UTF16);
     let sent_ids =
         send_html_chunks(bot, &ctx.metrics, target, &chunks, Some(keyboard), None).await?;
@@ -1955,13 +2011,11 @@ async fn send_active_oneshot(
         escape_html(&campaign.name)
     );
     if campaign.telegram_thread_id == target.thread_id_i32() {
-        if let Some((title, _)) = ctx
-            .coordinator
-            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
-            .await
-        {
-            let _ = writeln!(text, "Сцена: {}.", escape_html(&title));
-        }
+        let _ = writeln!(
+            text,
+            "Сейчас открыт текущий ход ({}).",
+            kind_label(window.kind)
+        );
         text.push_str(
             "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние хода: /status.\n",
         );
@@ -2025,8 +2079,24 @@ async fn send_resolution_parts(
     start_part: u32,
 ) -> ResponseResult<()> {
     let is_private = target.chat_id.0 > 0;
-    let chunks = format_resolution_chunks(res, is_private);
     let storage = &ctx.coordinator.storage;
+    let is_legacy_inflight = start_part > 0
+        && res.turn_record_id.is_none()
+        && !res.is_campaign_finished
+        && res.next_window.is_some();
+    if !is_legacy_inflight && is_short_delivery_active(ctx, target.chat_id.0).await {
+        return Box::pin(send_short_resolution_parts(
+            bot,
+            target,
+            ctx,
+            delivery_id,
+            res,
+            start_part,
+            is_private,
+        ))
+        .await;
+    }
+    let chunks = format_resolution_chunks(res, is_private);
     let mut recorded_prompt = false;
 
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -2149,13 +2219,182 @@ async fn send_resolution_parts(
                 bot,
                 &ctx.metrics,
                 target,
-                "<i>Один из героев без сознания! Помогите союзнику кнопкой ниже:</i>",
+                "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
                 Some(kb),
             )
             .await;
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn send_short_resolution_parts(
+    bot: &TgBot,
+    mut target: ChatTarget,
+    ctx: &BotContext,
+    delivery_id: Option<&str>,
+    res: &WindowResolution,
+    start_part: u32,
+    is_private: bool,
+) -> ResponseResult<()> {
+    let storage = &ctx.coordinator.storage;
+    let post = crate::short_post::render_short_resolution(res, is_private);
+    let detail = format!(
+        "kind={} prose_words={} visible_chars={} has_journal={}",
+        post.kind.as_str(),
+        post.prose_words,
+        post.visible_chars,
+        post.journal_html.is_some()
+    );
+    dnd_telemetry::log_biz_event(
+        "short_post_rendered",
+        target.chat_id.0,
+        None,
+        Some(&res.campaign_id.0),
+        &detail,
+    );
+
+    let mut main_sent_id: Option<MessageId> = None;
+    if start_part == 0 {
+        let mut rows = Vec::new();
+        if !res.is_campaign_finished
+            && let Some(next) = &res.next_window
+            && let Some(vote) = &next.vote
+        {
+            let expires_at = callback_expiry_for_window(next, now_ms());
+            for option in &vote.options {
+                let token = short_token();
+                if storage
+                    .put_ui_callback(&UiCallback {
+                        token: token.clone(),
+                        campaign_id: next.campaign_id.clone(),
+                        user_id: SHARED_BUTTON_USER,
+                        action_kind: "vote".to_string(),
+                        payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
+                        expires_at_ms: expires_at,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    rows.push(vec![InlineKeyboardButton::callback(
+                        option.label.clone(),
+                        format!("{CB_PREFIX_VOTE}{token}"),
+                    )]);
+                }
+            }
+            if !vote.options.is_empty() && rows.is_empty() {
+                return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
+                    "failed to persist vote ui_callbacks",
+                ))));
+            }
+        }
+        if let Some(rec_id) = res.turn_record_id.as_deref() {
+            rows.push(vec![crate::short_post::details_button(rec_id)]);
+        }
+        let kb = (!rows.is_empty()).then_some(InlineKeyboardMarkup::new(rows));
+        let sent =
+            match send_text_html(bot, &ctx.metrics, target, &post.main_html, kb.clone()).await {
+                Ok(msg) => msg,
+                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                    target.chat_id = new_id;
+                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb).await?
+                }
+                Err(err) => return Err(err),
+            };
+        main_sent_id = Some(sent.id);
+        if let Some(id) = delivery_id
+            && let Err(err) = storage.mark_delivery_progress(id, 1).await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(1) failed");
+        }
+        if let Some(next) = res.next_window.as_ref() {
+            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+    }
+
+    if let Some(journal_html) = post.journal_html.as_deref()
+        && start_part <= 1
+    {
+        let sent =
+            match send_text_html_reply(bot, &ctx.metrics, target, journal_html, None, main_sent_id)
+                .await
+            {
+                Ok(msg) => msg,
+                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                    target.chat_id = new_id;
+                    send_text_html(bot, &ctx.metrics, target, journal_html, None).await?
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some(id) = delivery_id
+            && let Err(err) = storage.mark_delivery_progress(id, 2).await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(2) failed");
+        }
+        if main_sent_id.is_none()
+            && let Some(next) = res.next_window.as_ref()
+        {
+            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+    }
+
+    let side_effect_boundary = if post.journal_html.is_some() { 2 } else { 1 };
+    if start_part <= side_effect_boundary {
+        send_resolution_followups(bot, target, ctx, res).await;
+        if let Some(id) = delivery_id
+            && let Err(err) = storage
+                .mark_delivery_progress(id, side_effect_boundary + 1)
+                .await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(followups) failed");
+        }
+    }
+    Ok(())
+}
+
+async fn send_resolution_followups(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    res: &WindowResolution,
+) {
+    let storage = &ctx.coordinator.storage;
+    if !res.delivered_secrets.is_empty() {
+        crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets).await;
+    }
+    if !res.leveled_up_users.is_empty()
+        && let Ok(chars) = storage.list_characters(&res.campaign_id).await
+    {
+        for uid in &res.leveled_up_users {
+            if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
+                let html = format!(
+                    "⬆️ <b>{}</b> может перейти на уровень {}. Выберите перк кнопками ниже.",
+                    escape_html(&sheet.name),
+                    (sheet.level + 1).min(3)
+                );
+                let kb = crate::v012::level_perk_keyboard(sheet);
+                let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
+            }
+        }
+    }
+    if res.is_campaign_finished {
+        crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
+    } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
+        && chars.iter().any(CharacterSheet::is_unconscious)
+        && let Some(kb) = crate::v012::party_support_keyboard(&chars)
+    {
+        let _ = send_text_html(
+            bot,
+            &ctx.metrics,
+            target,
+            "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
+            Some(kb),
+        )
+        .await;
+    }
 }
 
 /// Spawn slow LLM window resolution off the per-chat `Dispatcher` queue so the chat stays responsive.
@@ -2318,6 +2557,21 @@ async fn cmd_info_and_settings(
                 cmd_guard.mark_ok();
                 return Ok(());
             }
+            if is_private && let Some(rec_id) = payload.trim().strip_prefix("turn_") {
+                if let Ok(Some(record)) = storage.get_turn_record(rec_id).await
+                    && let Ok(Some(campaign)) = storage.get_campaign(&record.campaign_id).await
+                    && (campaign.telegram_chat_id == user.0 || campaign.members.contains_key(&user))
+                {
+                    let pages = crate::short_post::render_turn_details_pages(&record);
+                    let kb =
+                        crate::short_post::details_pagination_keyboard(&record.id, 0, pages.len());
+                    send_text_html(bot, &ctx.metrics, target, &pages[0], kb).await?;
+                } else {
+                    send_plain(bot, &ctx.metrics, target, "Запись этого хода недоступна.").await?;
+                }
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
             let welcome = if is_private {
                 WELCOME_PRIVATE
             } else {
@@ -2462,6 +2716,70 @@ async fn cmd_info_and_settings(
                 ),
             )
             .await?;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+            cmd_guard.mark_ok();
+        }
+        Command::Brief(arg) => {
+            let trimmed = arg.trim().to_lowercase();
+            if trimmed.is_empty() {
+                let settings =
+                    try_or_report!(storage.get_chat_settings(chat_id).await, bot, target, ctx);
+                let active = ctx.short_delivery_enabled && settings.short_delivery_enabled;
+                let state = if !ctx.short_delivery_enabled {
+                    "отключена глобально"
+                } else if active {
+                    "включена"
+                } else {
+                    "выключена"
+                };
+                let text = format!(
+                    "Короткая подача постов сейчас {state}. Переключить можно командой /brief on или /brief off."
+                );
+                let sent = send_plain(bot, &ctx.metrics, target, &text).await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            if !is_private && !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await {
+                let sent = send_plain(
+                    bot,
+                    &ctx.metrics,
+                    target,
+                    "Переключать короткую подачу в группе может только администратор чата.",
+                )
+                .await?;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            let enabled = match trimmed.as_str() {
+                "on" | "вкл" => true,
+                "off" | "выкл" => false,
+                _ => {
+                    let sent = send_plain(
+                        bot,
+                        &ctx.metrics,
+                        target,
+                        "Укажите /brief on или /brief off.",
+                    )
+                    .await?;
+                    schedule_error_cleanup(bot, ctx, chat, sent.id).await;
+                    cmd_guard.mark_ok();
+                    return Ok(());
+                }
+            };
+            try_or_report!(
+                storage.set_chat_short_delivery(chat_id, enabled).await,
+                bot,
+                target,
+                ctx
+            );
+            let reply = if enabled {
+                "Короткая подача постов включена."
+            } else {
+                "Короткая подача постов выключена, вернется подробный формат."
+            };
+            let sent = send_plain(bot, &ctx.metrics, target, reply).await?;
             schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
         }
@@ -3311,13 +3629,11 @@ async fn cmd_campaign_views(
                         escape_html(&campaign.name)
                     )
                 };
-                if let Some((title, _)) = ctx
-                    .coordinator
-                    .scene_intro_for_campaign(&campaign.id, &open.scene_id)
-                    .await
-                {
-                    let _ = writeln!(anchor_html, "Текущая сцена: «{}».", escape_html(&title));
-                }
+                let _ = writeln!(
+                    anchor_html,
+                    "Открыт текущий ход ({}).",
+                    kind_label(open.kind)
+                );
                 anchor_html
                     .push_str("Чтобы походить в текущем ходе, ответьте реплаем на это сообщение.");
                 let anchor = send_text_html(bot, &ctx.metrics, target, &anchor_html, None).await?;
@@ -3396,7 +3712,8 @@ async fn handle_command_inner(
         | Command::Changelog
         | Command::ChangelogStatus
         | Command::ChangelogPost
-        | Command::Cleanup(_) => Box::pin(cmd_info_and_settings(&env, cmd, &mut cmd_guard)).await,
+        | Command::Cleanup(_)
+        | Command::Brief(_) => Box::pin(cmd_info_and_settings(&env, cmd, &mut cmd_guard)).await,
         Command::NewOneshot(raw_arg) => {
             Box::pin(cmd_new_oneshot(&env, raw_arg, &mut cmd_guard)).await
         }
@@ -3508,13 +3825,7 @@ async fn handle_chat_migration_inner(
                         "<b>Чат обновлен до супергруппы, партия «{}» перенесена.</b>\n",
                         escape_html(&campaign.name)
                     );
-                    if let Some((title, _)) = ctx
-                        .coordinator
-                        .scene_intro_for_campaign(&campaign.id, &open.scene_id)
-                        .await
-                    {
-                        let _ = writeln!(notice, "Текущая сцена: «{}».", escape_html(&title));
-                    }
+                    let _ = writeln!(notice, "Открыт текущий ход ({}).", kind_label(open.kind));
                     notice.push_str(
                         "Чтобы продолжить, ответьте реплаем на это сообщение или перенесите игру в нужный топик командой /topic.",
                     );
@@ -3696,14 +4007,8 @@ async fn handle_action_inner(
         if is_edit {
             return Ok(());
         }
-        let scene_title = ctx
-            .coordinator
-            .scene_intro_for_campaign(&campaign.id, &open.scene_id)
-            .await
-            .map_or_else(|| open.scene_id.clone(), |(title, _)| title);
         let mut notice = format!(
-            "<b>Это сообщение относится к прошлому ходу, он уже закрыт.</b>\nСейчас идет сцена «{}» ({}).",
-            escape_html(&scene_title),
+            "<b>Это сообщение относится к прошлому ходу, он уже закрыт.</b>\nСейчас открыт текущий ход ({}).",
             kind_label(open.kind),
         );
         if let Ok(Some(summary)) = storage.get_latest_episode_summary(&campaign.id).await {
@@ -4206,6 +4511,32 @@ async fn handle_callback_inner(
             "answerCallbackQuery",
             bot.answer_callback_query(q.id).send(),
         )
+        .await;
+        return Ok(());
+    }
+    if let Some(details_payload) = data.strip_prefix(CB_PREFIX_DETAILS) {
+        Box::pin(crate::short_post::handle_details_callback(
+            &bot,
+            &ctx.metrics,
+            &ctx.coordinator.storage,
+            &q,
+            details_payload,
+            ctx.bot_username(),
+            false,
+        ))
+        .await;
+        return Ok(());
+    }
+    if let Some(page_payload) = data.strip_prefix(CB_PREFIX_DETAILS_PAGE) {
+        Box::pin(crate::short_post::handle_details_callback(
+            &bot,
+            &ctx.metrics,
+            &ctx.coordinator.storage,
+            &q,
+            page_payload,
+            ctx.bot_username(),
+            true,
+        ))
         .await;
         return Ok(());
     }
@@ -5693,6 +6024,10 @@ mod tests {
             delivered_secrets: Vec::new(),
             leveled_up_users: Vec::new(),
             advanced_to_act: None,
+            turn_record_id: None,
+            next_scene_kind: None,
+            urgent_combat: false,
+            nearest_counter: None,
         };
         let text = format_resolution(&result);
         assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди <b>ниша</b> &amp; лестница."));
@@ -5915,6 +6250,7 @@ mod tests {
             "/refund",
             "/rest",
             "/tags",
+            "/brief",
         ] {
             assert!(
                 names.iter().any(|n| n == expected),

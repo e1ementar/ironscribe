@@ -555,10 +555,10 @@ impl Storage for PostgresStorage {
             "INSERT INTO bot_chats
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                 last_announced_version, changelog_thread_id, tags_enabled)
+                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled)
              SELECT $2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                    last_announced_version, changelog_thread_id, tags_enabled
+                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled
                FROM bot_chats
               WHERE chat_id = $1
              ON CONFLICT (chat_id) DO UPDATE SET
@@ -573,7 +573,8 @@ impl Storage for PostgresStorage {
                 changelog_enabled = EXCLUDED.changelog_enabled,
                 last_announced_version = COALESCE(bot_chats.last_announced_version, EXCLUDED.last_announced_version),
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id),
-                tags_enabled = bot_chats.tags_enabled OR EXCLUDED.tags_enabled",
+                tags_enabled = bot_chats.tags_enabled OR EXCLUDED.tags_enabled,
+                short_delivery_enabled = EXCLUDED.short_delivery_enabled",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -835,6 +836,30 @@ impl Storage for PostgresStorage {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+        }
+
+        if let Some(record) = &commit.turn_record {
+            let rec_res = sqlx::query(
+                "INSERT INTO turn_records (id, campaign_id, turn_number, record_json, created_at_ms)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (id) DO UPDATE SET
+                    turn_number = EXCLUDED.turn_number,
+                    record_json = EXCLUDED.record_json,
+                    created_at_ms = EXCLUDED.created_at_ms
+                 WHERE turn_records.campaign_id = EXCLUDED.campaign_id",
+            )
+            .bind(&record.id)
+            .bind(&record.campaign_id.0)
+            .bind(to_i32(record.turn_number)?)
+            .bind(safe_json(record)?)
+            .bind(to_i64(record.created_at_ms)?)
+            .execute(&mut *tx)
+            .await?;
+            if rec_res.rows_affected() == 0 {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: record.id.clone(),
+                });
+            }
         }
 
         if commit.advance_turn {
@@ -1826,9 +1851,10 @@ impl Storage for PostgresStorage {
             changelog_enabled: bool,
             last_announced_version: Option<String>,
             tags_enabled: bool,
+            short_delivery_enabled: bool,
         }
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled
                FROM bot_chats
               WHERE chat_id = $1",
         )
@@ -1841,6 +1867,7 @@ impl Storage for PostgresStorage {
                 changelog_enabled: r.changelog_enabled,
                 last_announced_version: r.last_announced_version,
                 tags_enabled: r.tags_enabled,
+                short_delivery_enabled: r.short_delivery_enabled,
             },
             None => crate::ChatSettings::default(),
         })
@@ -2656,6 +2683,65 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn set_chat_short_delivery(&self, chat_id: i64, enabled: bool) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3)
+             ON CONFLICT (chat_id) DO UPDATE SET short_delivery_enabled = EXCLUDED.short_delivery_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn put_turn_record(&self, record: &crate::PublicTurnRecord) -> Result<()> {
+        let res = sqlx::query(
+            "INSERT INTO turn_records (id, campaign_id, turn_number, record_json, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO UPDATE SET
+                turn_number = EXCLUDED.turn_number,
+                record_json = EXCLUDED.record_json,
+                created_at_ms = EXCLUDED.created_at_ms
+             WHERE turn_records.campaign_id = EXCLUDED.campaign_id",
+        )
+        .bind(&record.id)
+        .bind(&record.campaign_id.0)
+        .bind(to_i32(record.turn_number)?)
+        .bind(safe_json(record)?)
+        .bind(to_i64(record.created_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::TenantMismatch {
+                entity_id: record.id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn get_turn_record(&self, id: &str) -> Result<Option<crate::PublicTurnRecord>> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT campaign_id, record_json FROM turn_records WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            Some((col_campaign_id, json)) => {
+                let rec: crate::PublicTurnRecord =
+                    serde_json::from_str(&json).map_err(StorageError::Decode)?;
+                if rec.campaign_id.0 != col_campaign_id {
+                    return Err(StorageError::TenantMismatch { entity_id: rec.id });
+                }
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
+    }
+
     async fn close(&self) -> Result<()> {
         self.pool.close().await;
         Ok(())
@@ -2865,6 +2951,31 @@ mod tests {
         );
         assert!(storage.get_open_window(&cid).await.unwrap().is_none());
         assert_eq!(storage.get_campaign(&cid).await.unwrap(), Some(saved));
+
+        storage
+            .set_chat_short_delivery(chat_id, false)
+            .await
+            .unwrap();
+        assert!(
+            !storage
+                .get_chat_settings(chat_id)
+                .await
+                .unwrap()
+                .short_delivery_enabled
+        );
+        let rec = crate::PublicTurnRecord {
+            id: crate::turn_record_id(&WindowId("pg-rec-1".into())),
+            campaign_id: cid.clone(),
+            turn_number: 1,
+            public_narration: "Проверка записи хода.".into(),
+            next_scene_intro: None,
+            roll_summaries: vec!["Торин: 1d20+2 [12] = 14 vs DC 13 (Успех)".into()],
+            state_changes: vec![],
+            is_campaign_finished: false,
+            created_at_ms: 12_345,
+        };
+        storage.put_turn_record(&rec).await.unwrap();
+        assert_eq!(storage.get_turn_record(&rec.id).await.unwrap(), Some(rec));
     }
 
     fn rand_chat_id() -> i32 {

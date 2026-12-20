@@ -109,7 +109,12 @@ pub struct LlmUsageRecord {
     pub est_cost_micros: i64,
 }
 
-/// Per-chat service settings (message cleanup TTL, release changelog announcements, role tags).
+const fn default_true() -> bool {
+    true
+}
+
+/// Per-chat service settings (message cleanup TTL, release changelog announcements, role tags,
+/// short delivery).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSettings {
     /// Auto-delete TTL in seconds for service messages (`0` disables auto-cleanup).
@@ -121,6 +126,9 @@ pub struct ChatSettings {
     /// Whether opt-in Bot API 9.5+/10.5 member role tags are enabled for this chat.
     #[serde(default)]
     pub tags_enabled: bool,
+    /// Whether compact v0.13.0 short delivery is enabled for this chat.
+    #[serde(default = "default_true")]
+    pub short_delivery_enabled: bool,
 }
 
 impl Default for ChatSettings {
@@ -130,6 +138,7 @@ impl Default for ChatSettings {
             changelog_enabled: true,
             last_announced_version: None,
             tags_enabled: false,
+            short_delivery_enabled: true,
         }
     }
 }
@@ -200,6 +209,45 @@ pub struct PendingDelivery {
     pub sent_parts: u32,
 }
 
+/// Durable player-allowed record of a resolved turn for the "Подробности" button (#37).
+///
+/// Security invariant: MUST never store `prompt_seed`, internal `scene_id`, or `PartySecret` bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicTurnRecord {
+    pub id: String,
+    pub campaign_id: CampaignId,
+    pub turn_number: u32,
+    pub public_narration: String,
+    pub next_scene_intro: Option<String>,
+    pub roll_summaries: Vec<String>,
+    pub state_changes: Vec<String>,
+    pub is_campaign_finished: bool,
+    pub created_at_ms: u64,
+}
+
+/// Deterministic short ID (`<= 40` ASCII chars) safe for Telegram `callback_data` (`<= 64` bytes).
+#[must_use]
+pub fn turn_record_id(window_id: &WindowId) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    if !window_id.0.is_empty()
+        && window_id.0.len() <= 40
+        && window_id
+            .0
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return window_id.0.clone();
+    }
+    let digest = Sha256::digest(window_id.0.as_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// Atomic commit bundle for closing a resolved window and opening the next one.
 #[derive(Debug, Clone)]
 pub struct TurnCommit {
@@ -215,6 +263,7 @@ pub struct TurnCommit {
     pub episode_summary: Option<EpisodeSummary>,
     pub updated_scenario: Option<dnd_domain::scenario::ScenarioGraph>,
     pub updated_projection: Option<CampaignProjection>,
+    pub turn_record: Option<PublicTurnRecord>,
     pub outbox_delivery: Option<PendingDelivery>,
     pub advance_turn: bool,
 }
@@ -470,6 +519,9 @@ pub trait Storage: Send + Sync {
     async fn upsert_chat_byok(&self, rec: &ChatByokRecord) -> Result<()>;
     async fn get_chat_byok(&self, chat_id: i64) -> Result<Option<ChatByokRecord>>;
     async fn delete_chat_byok(&self, chat_id: i64) -> Result<()>;
+    async fn set_chat_short_delivery(&self, chat_id: i64, enabled: bool) -> Result<()>;
+    async fn put_turn_record(&self, record: &PublicTurnRecord) -> Result<()>;
+    async fn get_turn_record(&self, id: &str) -> Result<Option<PublicTurnRecord>>;
     /// Gracefully checkpoint (SQLite WAL truncate) and close database pools on shutdown.
     async fn close(&self) -> Result<()>;
 }
@@ -562,6 +614,13 @@ pub(crate) fn validate_turn_commit(commit: &TurnCommit) -> Result<()> {
     {
         return Err(StorageError::TenantMismatch {
             entity_id: summary.id.clone(),
+        });
+    }
+    if let Some(rec) = &commit.turn_record
+        && &rec.campaign_id != cid
+    {
+        return Err(StorageError::TenantMismatch {
+            entity_id: rec.id.clone(),
         });
     }
     if let Some(delivery) = &commit.outbox_delivery

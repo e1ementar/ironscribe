@@ -109,6 +109,16 @@ struct Cli {
     #[arg(long, env = "ADMIN_ALERT_THREAD_ID")]
     admin_alert_thread_id: Option<i32>,
 
+    /// Enable compact v0.13.0 short delivery for d20 posts (#35, #36, #37)
+    #[arg(
+        long,
+        env = "SHORT_DELIVERY_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    short_delivery_enabled: bool,
+
     /// Allow private/localhost LLM URLs (e.g. local Ollama/vLLM)
     #[arg(long, env = "LLM_ALLOW_PRIVATE_URLS", default_value_t = false)]
     llm_allow_private_urls: bool,
@@ -1068,6 +1078,36 @@ impl Storage for InstrumentedStorage {
             self.inner.delete_chat_byok(chat_id).await,
         )
     }
+    async fn set_chat_short_delivery(
+        &self,
+        chat_id: i64,
+        enabled: bool,
+    ) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "set_chat_short_delivery",
+            t0,
+            self.inner.set_chat_short_delivery(chat_id, enabled).await,
+        )
+    }
+    async fn put_turn_record(
+        &self,
+        record: &dnd_storage::PublicTurnRecord,
+    ) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "put_turn_record",
+            t0,
+            self.inner.put_turn_record(record).await,
+        )
+    }
+    async fn get_turn_record(
+        &self,
+        id: &str,
+    ) -> dnd_storage::Result<Option<dnd_storage::PublicTurnRecord>> {
+        let t0 = Instant::now();
+        self.observe("get_turn_record", t0, self.inner.get_turn_record(id).await)
+    }
 }
 
 /// Optional per-chat BYOK LLM router: strictly disabled unless `BYOK_ENABLED=true` AND
@@ -1543,7 +1583,8 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         BotContext::new(coordinator, metrics)
             .with_donate_url(cli.donate_url)
             .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
-            .with_monetization(monetization),
+            .with_monetization(monetization)
+            .with_short_delivery_enabled(cli.short_delivery_enabled),
     );
 
     info!("Starting Telegram long polling + deadline sweeper");

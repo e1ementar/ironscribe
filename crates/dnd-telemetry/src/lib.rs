@@ -282,6 +282,7 @@ pub enum CommandLabel {
     Terms,
     Byok,
     Refund,
+    Brief,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]

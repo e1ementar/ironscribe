@@ -599,10 +599,10 @@ impl Storage for SqliteStorage {
             "INSERT INTO bot_chats
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                 last_announced_version, changelog_thread_id, tags_enabled)
+                 last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled)
              SELECT ?2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                    last_announced_version, changelog_thread_id, tags_enabled
+                    last_announced_version, changelog_thread_id, tags_enabled, short_delivery_enabled
                FROM bot_chats
               WHERE chat_id = ?1
              ON CONFLICT(chat_id) DO UPDATE SET
@@ -617,7 +617,8 @@ impl Storage for SqliteStorage {
                 changelog_enabled = excluded.changelog_enabled,
                 last_announced_version = COALESCE(bot_chats.last_announced_version, excluded.last_announced_version),
                 changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, excluded.changelog_thread_id),
-                tags_enabled = MAX(bot_chats.tags_enabled, excluded.tags_enabled)",
+                tags_enabled = MAX(bot_chats.tags_enabled, excluded.tags_enabled),
+                short_delivery_enabled = excluded.short_delivery_enabled",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -882,6 +883,30 @@ impl Storage for SqliteStorage {
             .bind(now_ms)
             .execute(&mut *tx)
             .await?;
+        }
+
+        if let Some(record) = &commit.turn_record {
+            let rec_res = sqlx::query(
+                "INSERT INTO turn_records (id, campaign_id, turn_number, record_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    turn_number = excluded.turn_number,
+                    record_json = excluded.record_json,
+                    created_at_ms = excluded.created_at_ms
+                 WHERE turn_records.campaign_id = excluded.campaign_id",
+            )
+            .bind(&record.id)
+            .bind(&record.campaign_id.0)
+            .bind(to_i32(record.turn_number)?)
+            .bind(serde_json::to_string(record)?)
+            .bind(to_i64(record.created_at_ms)?)
+            .execute(&mut *tx)
+            .await?;
+            if rec_res.rows_affected() == 0 {
+                return Err(StorageError::TenantMismatch {
+                    entity_id: record.id.clone(),
+                });
+            }
         }
 
         if commit.advance_turn {
@@ -1908,9 +1933,10 @@ impl Storage for SqliteStorage {
             changelog_enabled: i64,
             last_announced_version: Option<String>,
             tags_enabled: i64,
+            short_delivery_enabled: i64,
         }
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled, short_delivery_enabled
                FROM bot_chats
               WHERE chat_id = ?1",
         )
@@ -1923,6 +1949,7 @@ impl Storage for SqliteStorage {
                 changelog_enabled: r.changelog_enabled != 0,
                 last_announced_version: r.last_announced_version,
                 tags_enabled: r.tags_enabled != 0,
+                short_delivery_enabled: r.short_delivery_enabled != 0,
             },
             None => crate::ChatSettings::default(),
         })
@@ -2737,6 +2764,66 @@ impl Storage for SqliteStorage {
             .execute(&self.writer)
             .await?;
         Ok(())
+    }
+
+    async fn set_chat_short_delivery(&self, chat_id: i64, enabled: bool) -> Result<()> {
+        let flag = i64::from(enabled);
+        let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
+             ON CONFLICT(chat_id) DO UPDATE SET short_delivery_enabled = excluded.short_delivery_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(flag)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    async fn put_turn_record(&self, record: &crate::PublicTurnRecord) -> Result<()> {
+        let res = sqlx::query(
+            "INSERT INTO turn_records (id, campaign_id, turn_number, record_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                turn_number = excluded.turn_number,
+                record_json = excluded.record_json,
+                created_at_ms = excluded.created_at_ms
+             WHERE turn_records.campaign_id = excluded.campaign_id",
+        )
+        .bind(&record.id)
+        .bind(&record.campaign_id.0)
+        .bind(to_i32(record.turn_number)?)
+        .bind(serde_json::to_string(record)?)
+        .bind(to_i64(record.created_at_ms)?)
+        .execute(&self.writer)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StorageError::TenantMismatch {
+                entity_id: record.id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn get_turn_record(&self, id: &str) -> Result<Option<crate::PublicTurnRecord>> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT campaign_id, record_json FROM turn_records WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&self.reader)
+                .await?;
+        match row {
+            Some((col_campaign_id, json)) => {
+                let rec: crate::PublicTurnRecord =
+                    serde_json::from_str(&json).map_err(StorageError::Decode)?;
+                if rec.campaign_id.0 != col_campaign_id {
+                    return Err(StorageError::TenantMismatch { entity_id: rec.id });
+                }
+                Ok(Some(rec))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn close(&self) -> Result<()> {
@@ -3581,6 +3668,7 @@ mod tests {
             episode_summary: None,
             updated_scenario: None,
             updated_projection: None,
+            turn_record: None,
             outbox_delivery: None,
             advance_turn: true,
         };
@@ -3795,6 +3883,7 @@ mod tests {
             episode_summary: None,
             updated_scenario: None,
             updated_projection: None,
+            turn_record: None,
             outbox_delivery: None,
             advance_turn: true,
         };
@@ -3985,6 +4074,7 @@ mod tests {
         assert_eq!(ent.evening_credits, 1);
 
         storage.set_chat_tags_enabled(-1001, true).await.unwrap();
+        storage.set_chat_short_delivery(-1001, false).await.unwrap();
         storage
             .upsert_chat_member_tag(&ChatMemberTagRecord {
                 chat_id: -1001,
@@ -4010,13 +4100,9 @@ mod tests {
             .unwrap();
 
         storage.migrate_chat(-1001, -100_200).await.unwrap();
-        assert!(
-            storage
-                .get_chat_settings(-100_200)
-                .await
-                .unwrap()
-                .tags_enabled
-        );
+        let migrated_settings = storage.get_chat_settings(-100_200).await.unwrap();
+        assert!(migrated_settings.tags_enabled);
+        assert!(!migrated_settings.short_delivery_enabled);
         assert_eq!(
             storage
                 .get_chat_entitlements(-100_200)
@@ -4059,5 +4145,125 @@ mod tests {
                 .patron_until_ms
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v013_short_delivery_and_turn_records_round_trip() {
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("c-v013", -1300))
+            .await
+            .unwrap();
+        let other = storage
+            .upsert_campaign(&campaign_fixture("c-v013-other", -1301))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .get_chat_settings(-1300)
+                .await
+                .unwrap()
+                .short_delivery_enabled
+        );
+        storage.set_chat_short_delivery(-1300, false).await.unwrap();
+        assert!(
+            !storage
+                .get_chat_settings(-1300)
+                .await
+                .unwrap()
+                .short_delivery_enabled
+        );
+        storage.set_chat_short_delivery(-1300, true).await.unwrap();
+        assert!(
+            storage
+                .get_chat_settings(-1300)
+                .await
+                .unwrap()
+                .short_delivery_enabled
+        );
+
+        let id = crate::turn_record_id(&WindowId("w-v013-turn-1".into()));
+        assert!(id.len() <= 40);
+        let long_id = crate::turn_record_id(&WindowId("x".repeat(80)));
+        assert_eq!(long_id.len(), 32);
+
+        let rec = crate::PublicTurnRecord {
+            id: id.clone(),
+            campaign_id: camp.id.clone(),
+            turn_number: 1,
+            public_narration: "Торин перехватил цепь.".into(),
+            next_scene_intro: Some("Впереди мост.".into()),
+            roll_summaries: vec!["Торин: 1d20+3 [11] = 14 vs DC 15 (Успех с ценой)".into()],
+            state_changes: vec!["Торин -2 HP".into()],
+            is_campaign_finished: false,
+            created_at_ms: 5_000,
+        };
+        let w = storage
+            .upsert_window(&ActionWindow {
+                id: WindowId("w-v013-turn-1".into()),
+                campaign_id: camp.id.clone(),
+                scene_id: "s1".into(),
+                kind: dnd_domain::window::WindowKind::Action,
+                status: WindowStatus::Closing,
+                opens_at_ms: 1_000,
+                deadline_ms: 2_000,
+                version: 1,
+                scoreboard_message_id: None,
+                slots: BTreeMap::new(),
+                vote: None,
+                closing_started_at_ms: Some(1_500),
+                resolve_attempts: 0,
+                next_retry_at_ms: None,
+                reminded_before_deadline: false,
+            })
+            .await
+            .unwrap();
+
+        // Cross-tenant turn_record must be rejected.
+        let bad_commit = TurnCommit {
+            campaign_id: other.id.clone(),
+            expected_campaign_version: other.version,
+            closed_window: ActionWindow {
+                campaign_id: other.id.clone(),
+                ..w.clone()
+            },
+            next_window: None,
+            updated_characters: Vec::new(),
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            updated_projection: None,
+            turn_record: Some(rec.clone()),
+            outbox_delivery: None,
+            advance_turn: true,
+        };
+        assert!(matches!(
+            storage
+                .commit_turn_resolution(&bad_commit)
+                .await
+                .unwrap_err(),
+            StorageError::TenantMismatch { .. }
+        ));
+
+        let good_commit = TurnCommit {
+            campaign_id: camp.id.clone(),
+            expected_campaign_version: camp.version,
+            closed_window: w,
+            next_window: None,
+            updated_characters: Vec::new(),
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            updated_projection: None,
+            turn_record: Some(rec.clone()),
+            outbox_delivery: None,
+            advance_turn: true,
+        };
+        storage.commit_turn_resolution(&good_commit).await.unwrap();
+        assert_eq!(storage.get_turn_record(&id).await.unwrap(), Some(rec));
+        assert!(storage.get_turn_record("missing").await.unwrap().is_none());
     }
 }

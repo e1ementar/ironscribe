@@ -4,6 +4,7 @@
 pub mod bot;
 pub mod cleanup;
 pub mod releases;
+pub mod short_post;
 pub mod target;
 pub mod v012;
 
@@ -40,6 +41,8 @@ pub const CB_PREFIX_SHARE_HERO: &str = "sh:";
 pub const CB_PREFIX_FORMAT: &str = "fmt:";
 pub const CB_PREFIX_INSPIRATION: &str = "ins:";
 pub const CB_PREFIX_PAY: &str = "pay:";
+pub const CB_PREFIX_DETAILS: &str = "dt:";
+pub const CB_PREFIX_DETAILS_PAGE: &str = "dp:";
 pub const CB_NOOP_DISABLED: &str = "noop";
 
 /// Maps Ironscribe inline button `callback_data` prefixes to Bot API 10.5 styles/disabled state.

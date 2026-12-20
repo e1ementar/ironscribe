@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-ai"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-app"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-domain"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "rand 0.10.5",
  "serde",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-engine"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-i18n"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dnd-domain",
  "fluent-templates",
@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-map"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -824,14 +824,14 @@ dependencies = [
 
 [[package]]
 name = "dnd-memory"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dnd-domain",
 ]
 
 [[package]]
 name = "dnd-rules"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dnd-domain",
  "rand 0.10.5",
@@ -842,13 +842,14 @@ dependencies = [
 
 [[package]]
 name = "dnd-storage"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "chrono",
  "dnd-domain",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "thiserror",
  "tokio",
@@ -858,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-telegram"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "dnd-ai",
  "dnd-domain",
@@ -882,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "dnd-telemetry"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "axum",
  "dnd-storage",

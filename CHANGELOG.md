@@ -4,6 +4,24 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-20
+
+### Для пользователей
+
+- Ходы d20 стали заметно короче. Итог хода, старт приключения, голосование за маршрут и финал теперь приходят одним компактным сообщением с результатом, бросками, ценой, сроком и одним вопросом, а переключиться на прежний подробный формат можно командой `/brief off` (`/brief on` возвращает короткий режим).
+- В режиме короткой подачи (`/brief on`) под каждым разрешенным ходом появилась кнопка «Подробности». Она открывает полный сохраненный рассказ и все расчеты выбранного хода (в группах скрытым ответом Bot API 10.5 с переходом в личку на старых клиентах) без повторного вызова модели.
+- Если расчеты группового боя не помещаются в короткую карточку, вред и цена остаются в главном посте, а полный список бросков уходит одним ответом «Журнал хода» ниже.
+
+### Added
+
+- Short `d20` delivery budgets and unified specification in `docs/proposals/001-short-delivery.md` (`#34`, closes `#35`, closes `#36`, `@e1ementar`), pure presenter module `crates/dnd-telegram/src/short_post.rs` (`UrgentCombat`, `TurnOutcome`, `LocationEntry`, `Start`, `Vote`, `Pause`, `Finale`), overflow `Журнал хода` reply preserving harm/cost in the main post, `SHORT_DELIVERY_ENABLED` global switch, and per-chat `/brief on|off` toggle (`CommandLabel::Brief`).
+- Migration `0012_v013_short_delivery_and_turn_records.sql` for SQLite and PostgreSQL adding `bot_chats.short_delivery_enabled` and durable `turn_records`, `PublicTurnRecord` persistence inside `commit_turn_resolution` with cross-tenant validation, `turn_record_id` bounded to `<= 40` ASCII chars for 64-byte Telegram callbacks, paginated «Подробности» viewer with fresh chat/thread/member authorization, Bot API 10.5 ephemeral delivery with `is_ephemeral()` delete guard, DM fallback, and `/start turn_<id>` deep link (closes `#37`, `@e1ementar`).
+- Engine `WindowResolution` metadata (`turn_record_id`, `next_scene_kind`, `urgent_combat`, `nearest_counter`), atomic outbox commit for empty-window pauses (`commit_empty_pause`), and regression tests for three consecutive empty vote deadlines and public-only `turn_records` isolation.
+
+### Fixed
+
+- Removed internal `scene.title` and `scene_id` leaks from stale-reply, active-oneshot, topic, and supergroup-migration service notices.
+
 ## [0.12.0] - 2026-12-20
 
 ### Для пользователей
