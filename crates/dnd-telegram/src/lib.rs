@@ -113,6 +113,11 @@ impl RawObserver for MetricsRawObserver {
             "setChatMemberTag" => "setChatMemberTag",
             "getChatMember" => "getChatMember",
             "setMyCommands" => "setMyCommands",
+            "getMe" => "getMe",
+            "setMySettings" => "setMySettings",
+            "answerGuestQuery" => "answerGuestQuery",
+            "sendPoll" => "sendPoll",
+            "sendRichMessage" => "sendRichMessage",
             _ => "raw_other",
         };
         self.metrics

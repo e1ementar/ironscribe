@@ -25,6 +25,7 @@ reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 teloxide.workspace = true
+tg-raw.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

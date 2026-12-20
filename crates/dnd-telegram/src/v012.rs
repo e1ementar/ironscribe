@@ -8,7 +8,6 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
 
 use dnd_ai::crypto::KeyCipher;
 use dnd_ai::openai::validate_base_url;
@@ -17,7 +16,6 @@ use dnd_rules::combat::{class_abilities_for, level_up_perks};
 use dnd_storage::{ChatByokRecord, ChatMemberTagRecord, StarPaymentRecord, Storage};
 use dnd_telemetry::Metrics;
 use secrecy::SecretString;
-use serde_json::{Value, json};
 use teloxide::payloads::{AnswerPreCheckoutQuerySetters as _, SendInvoiceSetters as _};
 use teloxide::prelude::*;
 use teloxide::types::{
@@ -25,8 +23,8 @@ use teloxide::types::{
     MessageId, ParseMode, PreCheckoutQuery, TelegramTransactionId,
 };
 use tg_raw::{
-    BotApi10Ext as _, EphemeralMessageParameters, SendEphemeralMessageSetters as _,
-    SetChatMemberTagSetters as _,
+    BotApi10Ext as _, BotCommandExt, EphemeralMessageParameters, SendEphemeralMessageSetters as _,
+    SetChatMemberTagSetters as _, SetMyCommandsExtSetters as _,
 };
 
 use crate::private_delivery::{
@@ -335,51 +333,41 @@ pub async fn send_ephemeral_hero(
     .await
 }
 
+const EPHEMERAL_COMMAND_NAMES: &[&str] = &["hero", "status", "rules"];
+
 /// Register Bot API 10.5 commands with `is_ephemeral: true` on `/hero`, `/status`, `/rules`,
-/// falling back cleanly to standard `bot.set_my_commands(...)`.
+/// using `tg-raw`'s `send_with_ephemeral_fallback` (retries without `is_ephemeral` ONLY on API 400).
 pub async fn register_commands_ephemeral_fallback(
     bot: &TgBot,
     metrics: &Metrics,
     scope: BotCommandScope,
     cmds: Vec<BotCommand>,
 ) {
-    let payload_cmds: Vec<Value> = cmds
+    let ext_cmds: Vec<BotCommandExt> = cmds
         .iter()
         .map(|c| {
             let name = c.command.trim_start_matches('/');
-            let is_ephemeral = matches!(name, "hero" | "status" | "rules");
-            let mut obj = json!({
-                "command": name,
-                "description": c.description,
-            });
-            if is_ephemeral {
-                obj["is_ephemeral"] = Value::Bool(true);
-            }
-            obj
+            BotCommandExt::new(name, c.description.clone())
+                .ephemeral(EPHEMERAL_COMMAND_NAMES.contains(&name))
         })
         .collect();
-    let body = json!({
-        "commands": payload_cmds,
-        "scope": scope,
-    });
-    let raw = bot.inner().raw();
-    if matches!(
-        raw.call::<Value, bool>("setMyCommands", &body, Duration::from_secs(15))
-            .await,
-        Ok(true)
-    ) {
-        metrics.record_tg_api("setMyCommands", true, 0.0, false);
-        return;
-    }
-    metrics.record_tg_api("setMyCommands", false, 0.0, false);
-    if let Err(err) = observe_tg(
-        metrics,
-        "setMyCommands",
-        bot.set_my_commands(cmds).scope(scope).send(),
-    )
-    .await
-    {
-        tracing::warn!("set_my_commands fallback: {err}");
+    let t0 = std::time::Instant::now();
+    let res = bot
+        .set_my_commands_ext(ext_cmds)
+        .scope(scope)
+        .unobserved()
+        .send_with_ephemeral_fallback()
+        .await;
+    let elapsed = t0.elapsed().as_secs_f64();
+    match res {
+        Ok(_) => {
+            metrics.record_tg_api("setMyCommands", true, elapsed, false);
+        }
+        Err(err) => {
+            let is_429 = matches!(err.request_error, teloxide::RequestError::RetryAfter(_));
+            metrics.record_tg_api("setMyCommands", false, elapsed, is_429);
+            tracing::warn!(error = %err.request_error, "set_my_commands_ext failed");
+        }
     }
 }
 

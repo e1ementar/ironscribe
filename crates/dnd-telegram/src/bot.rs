@@ -3837,14 +3837,41 @@ fn handle_successful_payment(
 }
 
 pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
-    match observe_tg(&ctx.metrics, "getMe", bot.get_me().send()).await {
-        Ok(me) => {
-            ctx.set_bot_id(me.id);
-            ctx.set_bot_username(me.username().to_owned());
-            tracing::info!(bot_id = me.id.0, username = ?me.username(), "authenticated Telegram bot");
-        }
-        Err(err) => {
-            tracing::warn!("get_me failed on startup: {err}");
+    {
+        use tg_raw::BotApi10Ext as _;
+        let t0 = std::time::Instant::now();
+        let res = bot
+            .get_me_full_info()
+            .timeout(Duration::from_secs(10))
+            .unobserved()
+            .await;
+        let elapsed = t0.elapsed().as_secs_f64();
+        match res {
+            Ok(me) => {
+                ctx.metrics.record_tg_api("getMe", true, elapsed, false);
+                ctx.set_bot_id(me.id);
+                if let Some(uname) = me.username.as_deref() {
+                    ctx.set_bot_username(uname.to_owned());
+                }
+                tracing::info!(
+                    bot_id = me.id.0,
+                    username = ?me.username,
+                    can_join_groups = me.can_join_groups,
+                    can_read_all_group_messages = me.can_read_all_group_messages,
+                    has_topics_enabled = me.has_topics_enabled,
+                    "authenticated Telegram bot (BotFullInfo)"
+                );
+                if me.can_read_all_group_messages {
+                    tracing::warn!(
+                        "BotFullInfo reports can_read_all_group_messages=true (Group Privacy is DISABLED in @BotFather); Ironscribe is designed for Group Privacy ON, re-enable it in @BotFather and re-add the bot to groups if unintended"
+                    );
+                }
+            }
+            Err(err) => {
+                let is_429 = matches!(err.request_error, teloxide::RequestError::RetryAfter(_));
+                ctx.metrics.record_tg_api("getMe", false, elapsed, is_429);
+                tracing::warn!(error = %err.request_error, "get_me_full_info failed on startup");
+            }
         }
     }
 

@@ -1576,17 +1576,18 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
     }
     let coordinator = Arc::new(coordinator);
 
-    let mut tg_client_builder = teloxide::net::default_reqwest_settings()
-        .redirect(reqwest::redirect::Policy::none())
+    let mut tg_client_builder = tg_raw::telegram_http_client_builder(telegram_proxy.as_deref())
+        .map_err(|_| anyhow::anyhow!("invalid TELEGRAM_PROXY / HTTPS_PROXY configuration"))?
         .connect_timeout(Duration::from_secs(15));
-    if let Some(proxy_url) = telegram_proxy.as_deref() {
+    if telegram_proxy.is_some() {
         info!("Configuring outbound HTTP proxy for Telegram client");
-        tg_client_builder = tg_client_builder
-            .proxy(reqwest::Proxy::all(proxy_url)?.no_proxy(reqwest::NoProxy::from_env()));
     } else {
         tg_client_builder = tg_client_builder.no_proxy();
     }
-    let bot = build_styled_bot(bot_token, tg_client_builder.build()?, metrics.clone());
+    let tg_http_client = tg_client_builder.build().map_err(|e| {
+        anyhow::anyhow!("failed to build Telegram HTTP client: {}", e.without_url())
+    })?;
+    let bot = build_styled_bot(bot_token, tg_http_client, metrics.clone());
     let ctx = Arc::new(
         BotContext::new(coordinator, metrics)
             .with_donate_url(cli.donate_url)
