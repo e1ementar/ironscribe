@@ -833,9 +833,154 @@ pub async fn handle_refund_command(
     Ok(())
 }
 
+async fn handle_byok_clear(
+    bot: &TgBot,
+    metrics: &Metrics,
+    storage: &Arc<dyn Storage>,
+    target: ChatTarget,
+    caller_uid: i64,
+    parts: &[&str],
+) -> ResponseResult<()> {
+    let target_chat: i64 = if let Some(raw_cid) = parts.get(1) {
+        let Ok(parsed) = raw_cid.parse::<i64>() else {
+            let _ = send_plain(bot, metrics, target, "Неверный chat_id для /byok clear.").await;
+            return Ok(());
+        };
+        parsed
+    } else {
+        caller_uid
+    };
+    if target_chat != caller_uid {
+        let Ok(uid_u64) = u64::try_from(caller_uid) else {
+            return Ok(());
+        };
+        let is_admin = bot
+            .get_chat_member(ChatId(target_chat), teloxide::types::UserId(uid_u64))
+            .send()
+            .await
+            .is_ok_and(|m| m.is_privileged());
+        if !is_admin {
+            let _ = send_plain(
+                bot,
+                metrics,
+                target,
+                "Очищать BYOK может только администратор чата.",
+            )
+            .await;
+            return Ok(());
+        }
+    }
+    let _ = storage.delete_chat_byok(target_chat).await;
+    let _ = send_plain(bot, metrics, target, "BYOK-ключ удален.").await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_byok_set(
+    bot: &TgBot,
+    metrics: &Metrics,
+    storage: &Arc<dyn Storage>,
+    cipher: &KeyCipher,
+    msg: &Message,
+    target: ChatTarget,
+    caller_uid: i64,
+    parts: &[&str],
+    now_ms: u64,
+) -> ResponseResult<()> {
+    let deleted = bot.delete_message(msg.chat.id, msg.id).send().await.is_ok();
+    if parts.len() < 5 {
+        let _ = send_plain(
+            bot,
+            metrics,
+            target,
+            "Формат: /byok set <chat_id> <https_base_url> <model_dm> <api_key>",
+        )
+        .await;
+        return Ok(());
+    }
+    let Ok(target_chat) = parts[1].parse::<i64>() else {
+        let _ = send_plain(bot, metrics, target, "Неверный chat_id.").await;
+        return Ok(());
+    };
+    if target_chat != caller_uid {
+        let Ok(uid_u64) = u64::try_from(caller_uid) else {
+            return Ok(());
+        };
+        let is_admin = bot
+            .get_chat_member(ChatId(target_chat), teloxide::types::UserId(uid_u64))
+            .send()
+            .await
+            .is_ok_and(|m| m.is_privileged());
+        if !is_admin {
+            let _ = send_plain(
+                bot,
+                metrics,
+                target,
+                "Устанавливать BYOK может только администратор этого чата.",
+            )
+            .await;
+            return Ok(());
+        }
+    }
+    let base_url = parts[2];
+    if validate_base_url(base_url, false).is_err() {
+        let _ = send_plain(
+            bot,
+            metrics,
+            target,
+            "Недопустимый base_url (нужен публичный HTTPS без приватных IP).",
+        )
+        .await;
+        return Ok(());
+    }
+    let model_dm = parts[3];
+    let api_key = SecretString::from(parts[4].to_owned());
+    let aad = format!("chat:{target_chat}|url:{base_url}|byok|v2");
+    let Ok(encrypted_api_key) = cipher.encrypt(&api_key, aad.as_bytes()) else {
+        let _ = send_plain(bot, metrics, target, "Ошибка шифрования ключа.").await;
+        return Ok(());
+    };
+    if let Err(err) = storage
+        .upsert_chat_byok(&ChatByokRecord {
+            chat_id: target_chat,
+            aad_chat_id: target_chat,
+            owner_user_id: caller_uid,
+            base_url: base_url.to_owned(),
+            model_dm: model_dm.to_owned(),
+            model_router: None,
+            encrypted_api_key,
+            updated_at_ms: now_ms,
+        })
+        .await
+    {
+        tracing::error!(error = %err, "failed to save BYOK record");
+        let _ = send_plain(
+            bot,
+            metrics,
+            target,
+            "Не удалось сохранить BYOK-ключ в базе данных.",
+        )
+        .await;
+        return Ok(());
+    }
+    let del_note = if deleted {
+        "Ваше сообщение с ключом удалено."
+    } else {
+        "Удалите ваше сообщение с ключом вручную."
+    };
+    let _ = send_plain(
+        bot,
+        metrics,
+        target,
+        &format!("BYOK-ключ зашифрован (XChaCha20-Poly1305) и сохранен. {del_note}"),
+    )
+    .await;
+    Ok(())
+}
+
 /// Handle private-DM `/byok` command with strict URL validation, best-effort message deletion,
 /// and XChaCha20-Poly1305 encryption via `dnd_ai::crypto::KeyCipher`.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_byok_command(
     bot: &TgBot,
     metrics: &Metrics,
@@ -887,128 +1032,16 @@ pub async fn handle_byok_command(
             let _ = send_plain(bot, metrics, target, &text).await;
         }
         "clear" => {
-            let target_chat: i64 = if let Some(raw_cid) = parts.get(1) {
-                let Ok(parsed) = raw_cid.parse::<i64>() else {
-                    let _ =
-                        send_plain(bot, metrics, target, "Неверный chat_id для /byok clear.").await;
-                    return Ok(());
-                };
-                parsed
-            } else {
-                caller_uid
-            };
-            if target_chat != caller_uid {
-                let Ok(uid_u64) = u64::try_from(caller_uid) else {
-                    return Ok(());
-                };
-                let is_admin = bot
-                    .get_chat_member(ChatId(target_chat), teloxide::types::UserId(uid_u64))
-                    .send()
-                    .await
-                    .is_ok_and(|m| m.is_privileged());
-                if !is_admin {
-                    let _ = send_plain(
-                        bot,
-                        metrics,
-                        target,
-                        "Очищать BYOK может только администратор чата.",
-                    )
-                    .await;
-                    return Ok(());
-                }
-            }
-            let _ = storage.delete_chat_byok(target_chat).await;
-            let _ = send_plain(bot, metrics, target, "BYOK-ключ удален.").await;
+            Box::pin(handle_byok_clear(
+                bot, metrics, storage, target, caller_uid, &parts,
+            ))
+            .await?;
         }
         "set" => {
-            let deleted = bot.delete_message(msg.chat.id, msg.id).send().await.is_ok();
-            if parts.len() < 5 {
-                let _ = send_plain(
-                    bot,
-                    metrics,
-                    target,
-                    "Формат: /byok set <chat_id> <https_base_url> <model_dm> <api_key>",
-                )
-                .await;
-                return Ok(());
-            }
-            let Ok(target_chat) = parts[1].parse::<i64>() else {
-                let _ = send_plain(bot, metrics, target, "Неверный chat_id.").await;
-                return Ok(());
-            };
-            if target_chat != caller_uid {
-                let Ok(uid_u64) = u64::try_from(caller_uid) else {
-                    return Ok(());
-                };
-                let is_admin = bot
-                    .get_chat_member(ChatId(target_chat), teloxide::types::UserId(uid_u64))
-                    .send()
-                    .await
-                    .is_ok_and(|m| m.is_privileged());
-                if !is_admin {
-                    let _ = send_plain(
-                        bot,
-                        metrics,
-                        target,
-                        "Устанавливать BYOK может только администратор этого чата.",
-                    )
-                    .await;
-                    return Ok(());
-                }
-            }
-            let base_url = parts[2];
-            if validate_base_url(base_url, false).is_err() {
-                let _ = send_plain(
-                    bot,
-                    metrics,
-                    target,
-                    "Недопустимый base_url (нужен публичный HTTPS без приватных IP).",
-                )
-                .await;
-                return Ok(());
-            }
-            let model_dm = parts[3];
-            let api_key = SecretString::from(parts[4].to_owned());
-            let aad = format!("chat:{target_chat}|url:{base_url}|byok|v2");
-            let Ok(encrypted_api_key) = cipher.encrypt(&api_key, aad.as_bytes()) else {
-                let _ = send_plain(bot, metrics, target, "Ошибка шифрования ключа.").await;
-                return Ok(());
-            };
-            if let Err(err) = storage
-                .upsert_chat_byok(&ChatByokRecord {
-                    chat_id: target_chat,
-                    aad_chat_id: target_chat,
-                    owner_user_id: caller_uid,
-                    base_url: base_url.to_owned(),
-                    model_dm: model_dm.to_owned(),
-                    model_router: None,
-                    encrypted_api_key,
-                    updated_at_ms: now_ms,
-                })
-                .await
-            {
-                tracing::error!(error = %err, "failed to save BYOK record");
-                let _ = send_plain(
-                    bot,
-                    metrics,
-                    target,
-                    "Не удалось сохранить BYOK-ключ в базе данных.",
-                )
-                .await;
-                return Ok(());
-            }
-            let del_note = if deleted {
-                "Ваше сообщение с ключом удалено."
-            } else {
-                "Удалите ваше сообщение с ключом вручную."
-            };
-            let _ = send_plain(
-                bot,
-                metrics,
-                target,
-                &format!("BYOK-ключ зашифрован (XChaCha20-Poly1305) и сохранен. {del_note}"),
-            )
-            .await;
+            Box::pin(handle_byok_set(
+                bot, metrics, storage, cipher, msg, target, caller_uid, &parts, now_ms,
+            ))
+            .await?;
         }
         _ => {
             let _ = send_plain(

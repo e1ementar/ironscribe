@@ -135,6 +135,7 @@ const RULES_GUIDE: &str = concat!(
     "/new_oneshot (начать новое приключение или /new_oneshot старт для готового приключения без генерации)\n",
     "/join (выбрать класс героя или /join маг)\n",
     "/hero (карточка вашего героя: HP, AC, характеристики, снаряжение)\n",
+    "/rest (устроить короткий или долгий привал отряда)\n",
     "/rename (переименовать вашего героя)\n",
     "/rules (показать эти правила)\n",
     "/status (кто уже сходил и сколько времени осталось)\n",
@@ -222,7 +223,10 @@ mod commands {
         Tags(String),
         #[command(description = "поддержать проект или купить кредиты Stars")]
         Donate,
-        #[command(description = "поддержка по оплате Telegram Stars")]
+        #[command(
+            rename = "paysupport",
+            description = "поддержка по оплате Telegram Stars"
+        )]
         PaySupport,
         #[command(description = "условия использования бота")]
         Terms,
@@ -2233,43 +2237,43 @@ async fn reject_anonymous_player(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-#[tracing::instrument(skip_all, fields(chat_id = redact_chat_id_for_log(msg.chat.id.0)))]
-pub async fn handle_command(
+pub fn handle_command(
     bot: TgBot,
     msg: Message,
     cmd: Command,
     ctx: Arc<BotContext>,
-) -> ResponseResult<()> {
-    let Some(from) = msg.from.as_ref() else {
-        return Ok(());
-    };
-    let target = ChatTarget::from_message(&msg);
-    let chat = target.chat_id;
-    let chat_id = chat.0;
-    let user = to_domain_user(from.id.0);
-    let is_private = msg.chat.is_private();
-    let is_non_personal = is_non_personal_group_sender(&msg);
-    let storage = ctx.coordinator.storage.clone();
-    let (chat_type_lbl, chat_type_str, chat_title) = chat_meta(&msg.chat);
-    let now_for_stats = now_ms();
-    ctx.metrics
-        .record_update(UpdateKind::Message, chat_type_lbl);
-    let mut cmd_guard = CommandOutcomeGuard::new(ctx.metrics.clone(), cmd_label(&cmd));
-    let _ = storage
-        .upsert_bot_chat(chat_id, chat_type_str, chat_title, "active", now_for_stats)
-        .await;
-    let _ = storage
-        .increment_chat_activity(chat_id, 0, 0, 1, now_for_stats)
-        .await;
-    log_biz_event(
-        "command",
-        chat_id,
-        chat_title,
-        None,
-        &format!("{:?}", cmd_label(&cmd)),
-    );
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_command_inner(bot, msg, cmd, ctx))
+}
 
+struct CmdEnv<'a> {
+    bot: &'a TgBot,
+    msg: &'a Message,
+    ctx: &'a Arc<BotContext>,
+    storage: &'a Arc<dyn Storage>,
+    target: ChatTarget,
+    chat: ChatId,
+    chat_id: i64,
+    user: UserId,
+    from_id: teloxide::types::UserId,
+    is_private: bool,
+    is_non_personal: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_info_and_settings(
+    env: &CmdEnv<'_>,
+    cmd: Command,
+    cmd_guard: &mut CommandOutcomeGuard,
+) -> ResponseResult<()> {
+    let bot = env.bot;
+    let ctx = env.ctx;
+    let storage = env.storage;
+    let target = env.target;
+    let chat = env.chat;
+    let chat_id = env.chat_id;
+    let user = env.user;
+    let is_private = env.is_private;
     match cmd {
         Command::Start(payload) => {
             if is_private && let Some(secret_id) = payload.trim().strip_prefix("secret_") {
@@ -2280,10 +2284,10 @@ pub async fn handle_command(
                             escape_html(&secret.title),
                             escape_html(&secret.body)
                         );
-                        send_text_html(&bot, &ctx.metrics, target, &html, None).await?;
+                        send_text_html(bot, &ctx.metrics, target, &html, None).await?;
                     } else {
                         send_plain(
-                            &bot,
+                            bot,
                             &ctx.metrics,
                             target,
                             "Эта тайна предназначена другому герою.",
@@ -2291,7 +2295,7 @@ pub async fn handle_command(
                         .await?;
                     }
                 } else {
-                    send_plain(&bot, &ctx.metrics, target, "Эта тайна больше не найдена.").await?;
+                    send_plain(bot, &ctx.metrics, target, "Эта тайна больше не найдена.").await?;
                 }
                 cmd_guard.mark_ok();
                 return Ok(());
@@ -2302,7 +2306,7 @@ pub async fn handle_command(
                 WELCOME_GROUP
             };
             send_text_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 welcome,
@@ -2310,29 +2314,26 @@ pub async fn handle_command(
             )
             .await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Help | Command::Rules => {
             let sent = send_text_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 &rules_guide_html(ctx.donate_url.as_deref()),
                 None,
             )
             .await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Changelog => {
             for msg_id in
-                send_html_chunked(&bot, &ctx.metrics, target, &format_recent_changelog(2)).await?
+                send_html_chunked(bot, &ctx.metrics, target, &format_recent_changelog(2)).await?
             {
-                schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                schedule_service_cleanup(bot, ctx, chat, msg_id).await;
             }
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::ChangelogStatus => {
             let settings =
@@ -2349,21 +2350,20 @@ pub async fn handle_command(
             let text = format!(
                 "<b>Анонсы обновлений Ironscribe</b>\nСтатус в этом чате: <b>{state}</b>\nПоследняя объявленная версия: {last}\nТекущая версия бота: v{CURRENT_VERSION}\n\nПереключить: /changelog_post"
             );
-            let sent = send_text_html(&bot, &ctx.metrics, target, &text, None).await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            let sent = send_text_html(bot, &ctx.metrics, target, &text, None).await?;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::ChangelogPost => {
-            if !is_chat_admin(&bot, &ctx.metrics, &msg, from.id).await {
+            if !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Менять настройку анонсов может только администратор чата.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
@@ -2386,10 +2386,9 @@ pub async fn handle_command(
             } else {
                 "Анонсы обновлений Ironscribe в этом чате выключены."
             };
-            let sent = send_plain(&bot, &ctx.metrics, target, reply).await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            let sent = send_plain(bot, &ctx.metrics, target, reply).await?;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Cleanup(arg) => {
             let trimmed = arg.trim();
@@ -2400,32 +2399,32 @@ pub async fn handle_command(
                     "<b>Автоуборка служебных сообщений:</b> {}\n\nСцены мастера, итоги ходов, карты и сообщения игроков бот никогда не удаляет. Убираются только справка, ошибки и технические подтверждения.\n\nНастроить: <code>/cleanup 300</code> (от 10 до 3600 с) или <code>/cleanup off</code>.",
                     format_cleanup_duration(settings.auto_cleanup_secs),
                 );
-                let sent = send_text_html(&bot, &ctx.metrics, target, &text, None).await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                let sent = send_text_html(bot, &ctx.metrics, target, &text, None).await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
-            if !is_chat_admin(&bot, &ctx.metrics, &msg, from.id).await {
+            if !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Менять автоуборку может только администратор чата.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
             let Some(secs) = parse_cleanup_arg(trimmed) else {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Укажите число от 10 до 3600 секунд (например, /cleanup 300) или /cleanup off.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             };
@@ -2436,7 +2435,7 @@ pub async fn handle_command(
                 ctx
             );
             let sent = send_plain(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 &format!(
@@ -2445,188 +2444,211 @@ pub async fn handle_command(
                 ),
             )
             .await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
+            cmd_guard.mark_ok();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_new_oneshot(
+    env: &CmdEnv<'_>,
+    raw_arg: String,
+    cmd_guard: &mut CommandOutcomeGuard,
+) -> ResponseResult<()> {
+    let bot = env.bot;
+    let ctx = env.ctx;
+    let storage = env.storage;
+    let target = env.target;
+    let chat = env.chat;
+    let chat_id = env.chat_id;
+    let user = env.user;
+    let is_private = env.is_private;
+    if env.is_non_personal {
+        reject_anonymous_player(bot, target, ctx).await?;
+        cmd_guard.mark_ok();
+        return Ok(());
+    }
+    if raw_arg.trim().is_empty() {
+        if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
+            && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
+        {
+            send_active_oneshot(
+                bot,
+                target,
+                ctx,
+                &prev,
+                &open_window,
+                user,
+                &raw_arg,
+                now_ms(),
+            )
+            .await?;
+        } else {
+            send_text_html(
+                bot,
+                &ctx.metrics,
+                target,
+                "<b>Выберите формат приключения:</b>\n• <b>Вылазка</b>: 1 акт, быстрая игра на час.\n• <b>Вечер</b>: 2 акта, прокачка до 2 уровня.\n• <b>Сага</b>: 3 акта, боссы и прокачка до 3 уровня.\n\n<i>Или сразу с темой: /new_oneshot детектив на дирижабле\nГотовый стартовый ваншот без генерации: /new_oneshot старт</i>",
+                Some(crate::v012::adventure_format_keyboard("")),
+            )
+            .await?;
+        }
+        cmd_guard.mark_ok();
+        return Ok(());
+    }
+    let now = now_ms();
+    let mode_preview = parse_oneshot_mode(&raw_arg);
+    if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
+        && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
+    {
+        send_active_oneshot(bot, target, ctx, &prev, &open_window, user, &raw_arg, now).await?;
+        cmd_guard.mark_ok();
+        return Ok(());
+    }
+    if matches!(mode_preview, OneshotMode::Generated { .. }) {
+        let Some(gen_guard) = ctx.try_begin_generation(chat_id) else {
+            let sent = send_plain(
+                bot,
+                &ctx.metrics,
+                target,
+                "Приключение уже генерируется для этого чата, подождите несколько секунд.",
+            )
+            .await?;
+            schedule_error_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
             return Ok(());
-        }
-        Command::NewOneshot(raw_arg) => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
-            if raw_arg.trim().is_empty() {
-                if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
-                    && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
-                {
-                    send_active_oneshot(
-                        &bot,
-                        target,
-                        &ctx,
-                        &prev,
-                        &open_window,
-                        user,
-                        &raw_arg,
-                        now_ms(),
-                    )
-                    .await?;
-                } else {
-                    send_text_html(
-                        &bot,
-                        &ctx.metrics,
-                        target,
-                        "<b>Выберите формат приключения:</b>\n• <b>Вылазка</b>: 1 акт, быстрая игра на час.\n• <b>Вечер</b>: 2 акта, прокачка до 2 уровня.\n• <b>Сага</b>: 3 акта, боссы и прокачка до 3 уровня.\n\n<i>Или сразу с темой: /new_oneshot детектив на дирижабле\nГотовый стартовый ваншот без генерации: /new_oneshot старт</i>",
-                        Some(crate::v012::adventure_format_keyboard("")),
-                    )
-                    .await?;
-                }
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
-            let now = now_ms();
-            let mode_preview = parse_oneshot_mode(&raw_arg);
-            if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
-                && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
-            {
-                send_active_oneshot(&bot, target, &ctx, &prev, &open_window, user, &raw_arg, now)
-                    .await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
-            if matches!(mode_preview, OneshotMode::Generated { .. }) {
-                let Some(gen_guard) = ctx.try_begin_generation(chat_id) else {
-                    let sent = send_plain(
-                        &bot,
-                        &ctx.metrics,
-                        target,
-                        "Приключение уже генерируется для этого чата, подождите несколько секунд.",
-                    )
-                    .await?;
-                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
-                    cmd_guard.mark_ok();
-                    return Ok(());
-                };
-                // Spawn heavy LLM scenario generation off the per-chat dispatcher queue.
-                let bg_bot = bot.clone();
-                let bg_ctx = ctx.clone();
-                let span = tracing::info_span!(
-                    "oneshot.generate",
-                    chat_id = redact_chat_id_for_log(chat_id),
-                );
-                ctx.tasks.spawn(
-                    async move {
-                        let _gen_guard = gen_guard;
-                        let progress =
-                            GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now)
-                                .await;
-                        let mode = parse_oneshot_mode(&raw_arg);
-                        let result = bg_ctx
-                            .coordinator
-                            .start_oneshot_with_mode(
-                                chat_id,
-                                target.thread_id_i32(),
-                                user,
-                                WindowPreset::Standard12h,
-                                mode,
-                                now_ms(),
-                            )
-                            .await;
-                        if let Some(p) = progress {
-                            p.finish(&bg_ctx).await;
-                        }
-                        match result {
-                            Ok((campaign, window)) => {
-                                if let Err(err) = send_started_oneshot(
-                                    &bg_bot,
-                                    target,
-                                    &bg_ctx,
-                                    &campaign,
-                                    &window,
-                                    is_private,
-                                    now_ms(),
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        chat_id = redact_chat_id_for_log(chat_id),
-                                        campaign_id = %campaign.id.0,
-                                        error = %err,
-                                        "send_started_oneshot failed; retrying once"
-                                    );
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
-                                    if let Err(err2) = send_started_oneshot(
-                                        &bg_bot,
-                                        target,
-                                        &bg_ctx,
-                                        &campaign,
-                                        &window,
-                                        is_private,
-                                        now_ms(),
-                                    )
-                                    .await
-                                    {
-                                        tracing::error!(
-                                            chat_id = redact_chat_id_for_log(chat_id),
-                                            campaign_id = %campaign.id.0,
-                                            error = %err2,
-                                            "send_started_oneshot retry failed"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(EngineError::ActiveOneshot { campaign, window }) => {
-                                let _ = send_active_oneshot(
-                                    &bg_bot,
-                                    target,
-                                    &bg_ctx,
-                                    &campaign,
-                                    &window,
-                                    user,
-                                    &raw_arg,
-                                    now_ms(),
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                let _ = report_error_with_ctx(&bg_bot, target, &bg_ctx, err).await;
-                            }
-                        }
-                    }
-                    .instrument(span),
-                );
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
-            let result = ctx
-                .coordinator
-                .start_oneshot_with_mode(
+        };
+        // Spawn heavy LLM scenario generation off the per-chat dispatcher queue.
+        let bg_bot = bot.clone();
+        let bg_ctx = ctx.clone();
+        let span = tracing::info_span!(
+            "oneshot.generate",
+            chat_id = redact_chat_id_for_log(chat_id),
+        );
+        ctx.tasks.spawn(
+            async move {
+                let _gen_guard = gen_guard;
+                let progress =
+                    GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now).await;
+                let mode = parse_oneshot_mode(&raw_arg);
+                let result = Box::pin(bg_ctx.coordinator.start_oneshot_with_mode(
                     chat_id,
                     target.thread_id_i32(),
                     user,
                     WindowPreset::Standard12h,
-                    mode_preview,
-                    now,
-                )
+                    mode,
+                    now_ms(),
+                ))
                 .await;
-            match result {
-                Ok((campaign, window)) => {
-                    send_started_oneshot(&bot, target, &ctx, &campaign, &window, is_private, now)
-                        .await?;
-                    cmd_guard.mark_ok();
+                if let Some(p) = progress {
+                    p.finish(&bg_ctx).await;
                 }
-                Err(EngineError::ActiveOneshot { campaign, window }) => {
-                    send_active_oneshot(
-                        &bot, target, &ctx, &campaign, &window, user, &raw_arg, now,
-                    )
-                    .await?;
-                    cmd_guard.mark_ok();
-                }
-                Err(err) => {
-                    return report_error_with_ctx(&bot, target, &ctx, err).await;
+                match result {
+                    Ok((campaign, window)) => {
+                        if let Err(err) = send_started_oneshot(
+                            &bg_bot,
+                            target,
+                            &bg_ctx,
+                            &campaign,
+                            &window,
+                            is_private,
+                            now_ms(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(
+                                chat_id = redact_chat_id_for_log(chat_id),
+                                campaign_id = %campaign.id.0,
+                                error = %err,
+                                "send_started_oneshot failed; retrying once"
+                            );
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            if let Err(err2) = send_started_oneshot(
+                                &bg_bot,
+                                target,
+                                &bg_ctx,
+                                &campaign,
+                                &window,
+                                is_private,
+                                now_ms(),
+                            )
+                            .await
+                            {
+                                tracing::error!(
+                                    chat_id = redact_chat_id_for_log(chat_id),
+                                    campaign_id = %campaign.id.0,
+                                    error = %err2,
+                                    "send_started_oneshot retry failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(EngineError::ActiveOneshot { campaign, window }) => {
+                        let _ = send_active_oneshot(
+                            &bg_bot,
+                            target,
+                            &bg_ctx,
+                            &campaign,
+                            &window,
+                            user,
+                            &raw_arg,
+                            now_ms(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = report_error_with_ctx(&bg_bot, target, &bg_ctx, err).await;
+                    }
                 }
             }
-            return Ok(());
+            .instrument(span),
+        );
+        cmd_guard.mark_ok();
+        return Ok(());
+    }
+    let result = Box::pin(ctx.coordinator.start_oneshot_with_mode(
+        chat_id,
+        target.thread_id_i32(),
+        user,
+        WindowPreset::Standard12h,
+        mode_preview,
+        now,
+    ))
+    .await;
+    match result {
+        Ok((campaign, window)) => {
+            send_started_oneshot(bot, target, ctx, &campaign, &window, is_private, now).await?;
+            cmd_guard.mark_ok();
         }
+        Err(EngineError::ActiveOneshot { campaign, window }) => {
+            send_active_oneshot(bot, target, ctx, &campaign, &window, user, &raw_arg, now).await?;
+            cmd_guard.mark_ok();
+        }
+        Err(err) => {
+            return report_error_with_ctx(bot, target, ctx, err).await;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_monetization_and_tags(
+    env: &CmdEnv<'_>,
+    cmd: Command,
+    cmd_guard: &mut CommandOutcomeGuard,
+) -> ResponseResult<()> {
+    let bot = env.bot;
+    let ctx = env.ctx;
+    let storage = env.storage;
+    let target = env.target;
+    let chat = env.chat;
+    let chat_id = env.chat_id;
+    let user = env.user;
+    let is_private = env.is_private;
+    match cmd {
         Command::Donate => {
             let mut text = String::from("<b>Поддержать Ironscribe</b>\n\n");
             if let Some(url) = ctx.donate_url.as_deref() {
@@ -2647,13 +2669,12 @@ pub async fn handle_command(
                 }
                 None
             };
-            send_text_html(&bot, &ctx.metrics, target, &text, kb).await?;
+            send_text_html(bot, &ctx.metrics, target, &text, kb).await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::PaySupport => {
             send_text_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 crate::v012::PAYSUPPORT_TEXT,
@@ -2661,48 +2682,44 @@ pub async fn handle_command(
             )
             .await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Terms => {
-            send_text_html(&bot, &ctx.metrics, target, crate::v012::TERMS_TEXT, None).await?;
+            send_text_html(bot, &ctx.metrics, target, crate::v012::TERMS_TEXT, None).await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Byok(raw_args) => {
-            crate::v012::handle_byok_command(
-                &bot,
+            Box::pin(crate::v012::handle_byok_command(
+                bot,
                 &ctx.metrics,
-                &storage,
+                storage,
                 &ctx.monetization,
-                &msg,
+                env.msg,
                 target,
                 is_private,
                 user.0,
                 &raw_args,
                 now_ms(),
-            )
+            ))
             .await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Refund(raw_args) => {
-            crate::v012::handle_refund_command(
-                &bot,
+            Box::pin(crate::v012::handle_refund_command(
+                bot,
                 &ctx.metrics,
-                &storage,
+                storage,
                 target,
                 chat_id,
                 ctx.monetization.admin_owner_chat_id,
                 &raw_args,
-            )
+            ))
             .await?;
             cmd_guard.mark_ok();
-            return Ok(());
         }
         Command::Tags(raw_arg) => {
             if is_private {
                 send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Команда /tags работает только в групповых чатах.",
@@ -2711,9 +2728,9 @@ pub async fn handle_command(
                 cmd_guard.mark_ok();
                 return Ok(());
             }
-            if !is_chat_admin(&bot, &ctx.metrics, &msg, from.id).await {
+            if !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await {
                 send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Включать и выключать /tags могут только администраторы чата.",
@@ -2740,8 +2757,8 @@ pub async fn handle_command(
                         {
                             for ch in chars {
                                 crate::v012::maybe_apply_role_tag(
-                                    &bot,
-                                    &storage,
+                                    bot,
+                                    storage,
                                     chat.0,
                                     ch.owner.0,
                                     ctx.bot_id(),
@@ -2753,7 +2770,7 @@ pub async fn handle_command(
                             }
                         }
                         send_plain(
-                            &bot,
+                            bot,
                             &ctx.metrics,
                             target,
                             "Ролевые теги включены! После финала партии бот вернет прежние теги участников.",
@@ -2761,7 +2778,7 @@ pub async fn handle_command(
                         .await?;
                     } else {
                         send_plain(
-                            &bot,
+                            bot,
                             &ctx.metrics,
                             target,
                             "Чтобы бот ставил ролевые теги, выдайте ему право «Управление тегами участников» в настройках группы.",
@@ -2771,9 +2788,9 @@ pub async fn handle_command(
                 }
                 "off" | "выкл" => {
                     let _ = storage.set_chat_tags_enabled(chat.0, false).await;
-                    crate::v012::restore_all_member_tags(&bot, &storage, chat.0).await;
+                    crate::v012::restore_all_member_tags(bot, storage, chat.0).await;
                     send_plain(
-                        &bot,
+                        bot,
                         &ctx.metrics,
                         target,
                         "Ролевые теги выключены, прежние теги восстановлены.",
@@ -2782,7 +2799,7 @@ pub async fn handle_command(
                 }
                 _ => {
                     send_plain(
-                        &bot,
+                        bot,
                         &ctx.metrics,
                         target,
                         "Использование: /tags on или /tags off",
@@ -2791,47 +2808,33 @@ pub async fn handle_command(
                 }
             }
             cmd_guard.mark_ok();
-            return Ok(());
         }
-        Command::Join(_)
-        | Command::Hero
-        | Command::Rename(_)
-        | Command::Pause
-        | Command::Resume
-        | Command::Status
-        | Command::Summary
-        | Command::Map
-        | Command::Extend
-        | Command::Export
-        | Command::Topic
-        | Command::Rest => {}
+        _ => {}
     }
+    Ok(())
+}
 
-    let Some(campaign) = try_or_report!(
-        storage.get_campaign_by_chat(chat_id).await,
-        bot,
-        target,
-        ctx
-    ) else {
-        let sent = send_plain(
-            &bot,
-            &ctx.metrics,
-            target,
-            "Партия в этом чате не найдена. Запустите /new_oneshot.",
-        )
-        .await?;
-        schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+#[allow(clippy::too_many_lines)]
+async fn cmd_campaign_party(
+    env: &CmdEnv<'_>,
+    campaign: &Campaign,
+    cmd: Command,
+    cmd_guard: &mut CommandOutcomeGuard,
+) -> ResponseResult<()> {
+    let bot = env.bot;
+    let ctx = env.ctx;
+    let storage = env.storage;
+    let target = env.target;
+    let chat = env.chat;
+    let user = env.user;
+    let is_private = env.is_private;
+    if env.is_non_personal {
+        reject_anonymous_player(bot, target, ctx).await?;
         cmd_guard.mark_ok();
         return Ok(());
-    };
-
+    }
     match cmd {
         Command::Join(raw_class) => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             let trimmed = raw_class.trim();
             if trimmed.is_empty() {
                 let open = storage.get_open_window(&campaign.id).await.ok().flatten();
@@ -2840,32 +2843,32 @@ pub async fn handle_command(
                     |w| callback_expiry_for_window(w, now_ms()),
                 );
                 let keyboard = try_or_report!(
-                    build_join_keyboard(&ctx, &campaign.id, expires_at).await,
+                    build_join_keyboard(ctx, &campaign.id, expires_at).await,
                     bot,
                     target,
                     ctx
                 );
                 let sent = send_text_html(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "<b>Выберите класс героя</b> (или введите <code>/join воин</code>, <code>плут</code>, <code>жрец</code>, <code>маг</code>):",
                     Some(keyboard),
                 )
                 .await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
             let Some(archetype) = parse_join_archetype(trimmed) else {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Доступные классы: воин, плут, жрец, маг. Например: /join маг",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             };
@@ -2877,14 +2880,9 @@ pub async fn handle_command(
                 target,
                 ctx
             );
-            send_text_html(&bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
+            send_text_html(bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
         }
         Command::Hero => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             let chars = try_or_report!(
                 storage.list_characters(&campaign.id).await,
                 bot,
@@ -2895,45 +2893,40 @@ pub async fn handle_command(
                 let html = format_hero_card(&sheet);
                 let kb = crate::v012::hero_card_keyboard(&sheet, !is_private);
                 if is_private {
-                    send_text_html(&bot, &ctx.metrics, target, &html, Some(kb)).await?;
+                    send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await?;
                 } else if let Some(msg_id) = crate::v012::send_ephemeral_hero(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
-                    from.id.0,
+                    env.from_id.0,
                     &html,
                     kb,
                 )
                 .await
                 {
-                    schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                    schedule_service_cleanup(bot, ctx, chat, msg_id).await;
                 }
             } else {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "У вас еще нет героя в этой партии. Вступите командой /join или кнопкой под сценой.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
             }
         }
         Command::Rename(raw_name) => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             if raw_name.trim().is_empty() {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Укажите новое имя героя: /rename Имя",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
@@ -2945,10 +2938,10 @@ pub async fn handle_command(
                 target,
                 ctx
             );
-            send_text_html(&bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
+            send_text_html(bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
             crate::v012::maybe_apply_role_tag(
-                &bot,
-                &storage,
+                bot,
+                storage,
                 chat.0,
                 user.0,
                 ctx.bot_id(),
@@ -2959,13 +2952,8 @@ pub async fn handle_command(
             .await;
         }
         Command::Rest => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             send_text_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 "<b>Привал отряда</b>\nВыберите отдых:\n• Короткий: половина HP и заряды способностей.\n• Долгий: полное HP, все ячейки заклинаний, но +1 к часам угрозы.",
@@ -2974,11 +2962,6 @@ pub async fn handle_command(
             .await?;
         }
         Command::Pause => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             let ready_window = try_or_report!(
                 ctx.coordinator.pause_player(&campaign.id, user).await,
                 bot,
@@ -2986,13 +2969,13 @@ pub async fn handle_command(
                 ctx
             );
             let sent = send_plain(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 "Ваш герой на паузе. Вернуться с краткой сводкой: /resume.",
             )
             .await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             if let Some(ready_window_id) = ready_window {
                 spawn_window_resolution(
                     bot.clone(),
@@ -3006,11 +2989,6 @@ pub async fn handle_command(
             }
         }
         Command::Resume => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
-                cmd_guard.mark_ok();
-                return Ok(());
-            }
             let catchup = try_or_report!(
                 ctx.coordinator
                     .resume_player_catchup(&campaign.id, user)
@@ -3019,8 +2997,28 @@ pub async fn handle_command(
                 target,
                 ctx
             );
-            send_markdown_chunked(&bot, &ctx.metrics, target, &catchup, None).await?;
+            send_markdown_chunked(bot, &ctx.metrics, target, &catchup, None).await?;
         }
+        _ => {}
+    }
+    cmd_guard.mark_ok();
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_campaign_views(
+    env: &CmdEnv<'_>,
+    campaign: &Campaign,
+    cmd: Command,
+    cmd_guard: &mut CommandOutcomeGuard,
+) -> ResponseResult<()> {
+    let bot = env.bot;
+    let ctx = env.ctx;
+    let storage = env.storage;
+    let target = env.target;
+    let chat = env.chat;
+    let user = env.user;
+    match cmd {
         Command::Status => {
             if let Some(window) = try_or_report!(
                 storage.get_open_window(&campaign.id).await,
@@ -3028,21 +3026,21 @@ pub async fn handle_command(
                 target,
                 ctx
             ) {
-                let names = load_player_names(&ctx, &campaign.id).await;
+                let names = load_player_names(ctx, &campaign.id).await;
                 for msg_id in send_html_chunked(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     &format_scoreboard(&window, &names),
                 )
                 .await?
                 {
-                    schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                    schedule_service_cleanup(bot, ctx, chat, msg_id).await;
                 }
             } else {
                 let sent =
-                    send_plain(&bot, &ctx.metrics, target, "Активного хода сейчас нет.").await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    send_plain(bot, &ctx.metrics, target, "Активного хода сейчас нет.").await?;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
             }
         }
         Command::Summary => {
@@ -3052,10 +3050,10 @@ pub async fn handle_command(
                 target,
                 ctx
             ) {
-                send_html_chunked(&bot, &ctx.metrics, target, &format_summary(&summary)).await?;
+                send_html_chunked(bot, &ctx.metrics, target, &format_summary(&summary)).await?;
             } else {
-                let sent = send_plain(&bot, &ctx.metrics, target, "Сводок пока нет.").await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                let sent = send_plain(bot, &ctx.metrics, target, "Сводок пока нет.").await?;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
             }
         }
         Command::Map => {
@@ -3074,8 +3072,8 @@ pub async fn handle_command(
             let map = match scene_map(&scenario, scene_id) {
                 Ok(map) => map,
                 Err(text) => {
-                    let sent = send_plain(&bot, &ctx.metrics, target, &text).await?;
-                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    let sent = send_plain(bot, &ctx.metrics, target, &text).await?;
+                    schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                     cmd_guard.mark_ok();
                     return Ok(());
                 }
@@ -3089,7 +3087,7 @@ pub async fn handle_command(
                 map.height
             );
             send_photo_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 png,
@@ -3099,8 +3097,8 @@ pub async fn handle_command(
             .await?;
         }
         Command::Extend => {
-            if is_non_personal {
-                reject_anonymous_player(&bot, target, &ctx).await?;
+            if env.is_non_personal {
+                reject_anonymous_player(bot, target, ctx).await?;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
@@ -3113,12 +3111,12 @@ pub async fn handle_command(
                 target,
                 ctx
             );
-            let names = load_player_names(&ctx, &campaign.id).await;
+            let names = load_player_names(ctx, &campaign.id).await;
             let text = format!(
                 "Срок хода продлен на 6 часов.\n\n{}",
                 format_scoreboard(&window, &names)
             );
-            send_html_chunked(&bot, &ctx.metrics, target, &text).await?;
+            send_html_chunked(bot, &ctx.metrics, target, &text).await?;
         }
         Command::Export => {
             let chars = try_or_report!(
@@ -3251,7 +3249,7 @@ pub async fn handle_command(
                 }
             }
             send_document_plain(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 md.into_bytes(),
@@ -3261,15 +3259,17 @@ pub async fn handle_command(
             .await?;
         }
         Command::Topic => {
-            if campaign.owner != user && !is_chat_admin(&bot, &ctx.metrics, &msg, from.id).await {
+            if campaign.owner != user
+                && !is_chat_admin(bot, &ctx.metrics, env.msg, env.from_id).await
+            {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Переносить партию в другой топик может владелец партии или администратор чата.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 cmd_guard.mark_ok();
                 return Ok(());
             }
@@ -3302,40 +3302,156 @@ pub async fn handle_command(
                 }
                 anchor_html
                     .push_str("Чтобы походить в текущем ходе, ответьте реплаем на это сообщение.");
-                let anchor = send_text_html(&bot, &ctx.metrics, target, &anchor_html, None).await?;
-                record_window_prompt_message(&storage, &campaign.id, &open.id, anchor.id).await;
+                let anchor = send_text_html(bot, &ctx.metrics, target, &anchor_html, None).await?;
+                record_window_prompt_message(storage, &campaign.id, &open.id, anchor.id).await;
             } else {
                 let reply_text = if target.thread_id.is_some() {
                     "Готово: партия привязана к этому топику. Автоматические сводки и напоминания будут приходить сюда."
                 } else {
                     "Готово: привязка к отдельному топику снята (ответы пойдут в основной чат / General)."
                 };
-                let sent = send_plain(&bot, &ctx.metrics, target, reply_text).await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                let sent = send_plain(bot, &ctx.metrics, target, reply_text).await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             }
         }
-        Command::Start(_)
-        | Command::Help
-        | Command::Rules
-        | Command::NewOneshot(_)
-        | Command::Cleanup(_)
-        | Command::Changelog
-        | Command::ChangelogPost
-        | Command::ChangelogStatus
-        | Command::Donate
-        | Command::PaySupport
-        | Command::Terms
-        | Command::Byok(_)
-        | Command::Refund(_)
-        | Command::Tags(_) => {}
+        _ => {}
     }
     cmd_guard.mark_ok();
     Ok(())
 }
 
-/// Handle Telegram group -> supergroup chat ID migration (e.g. when enabling Forum Topics).
+#[allow(clippy::too_many_lines)]
 #[tracing::instrument(skip_all, fields(chat_id = redact_chat_id_for_log(msg.chat.id.0)))]
-pub async fn handle_chat_migration(
+async fn handle_command_inner(
+    bot: TgBot,
+    msg: Message,
+    cmd: Command,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    let Some(from) = msg.from.as_ref() else {
+        return Ok(());
+    };
+    let target = ChatTarget::from_message(&msg);
+    let chat = target.chat_id;
+    let chat_id = chat.0;
+    let user = to_domain_user(from.id.0);
+    let is_private = msg.chat.is_private();
+    let is_non_personal = is_non_personal_group_sender(&msg);
+    let storage = ctx.coordinator.storage.clone();
+    let (chat_type_lbl, chat_type_str, chat_title) = chat_meta(&msg.chat);
+    let now_for_stats = now_ms();
+    ctx.metrics
+        .record_update(UpdateKind::Message, chat_type_lbl);
+    let mut cmd_guard = CommandOutcomeGuard::new(ctx.metrics.clone(), cmd_label(&cmd));
+    let _ = storage
+        .upsert_bot_chat(chat_id, chat_type_str, chat_title, "active", now_for_stats)
+        .await;
+    let _ = storage
+        .increment_chat_activity(chat_id, 0, 0, 1, now_for_stats)
+        .await;
+    log_biz_event(
+        "command",
+        chat_id,
+        chat_title,
+        None,
+        &format!("{:?}", cmd_label(&cmd)),
+    );
+
+    let env = CmdEnv {
+        bot: &bot,
+        msg: &msg,
+        ctx: &ctx,
+        storage: &storage,
+        target,
+        chat,
+        chat_id,
+        user,
+        from_id: from.id,
+        is_private,
+        is_non_personal,
+    };
+
+    match cmd {
+        Command::Start(_)
+        | Command::Help
+        | Command::Rules
+        | Command::Changelog
+        | Command::ChangelogStatus
+        | Command::ChangelogPost
+        | Command::Cleanup(_) => Box::pin(cmd_info_and_settings(&env, cmd, &mut cmd_guard)).await,
+        Command::NewOneshot(raw_arg) => {
+            Box::pin(cmd_new_oneshot(&env, raw_arg, &mut cmd_guard)).await
+        }
+        Command::Donate
+        | Command::PaySupport
+        | Command::Terms
+        | Command::Byok(_)
+        | Command::Refund(_)
+        | Command::Tags(_) => Box::pin(cmd_monetization_and_tags(&env, cmd, &mut cmd_guard)).await,
+        Command::Join(_)
+        | Command::Hero
+        | Command::Rename(_)
+        | Command::Rest
+        | Command::Pause
+        | Command::Resume => {
+            let Some(campaign) = try_or_report!(
+                storage.get_campaign_by_chat(chat_id).await,
+                &bot,
+                target,
+                &ctx
+            ) else {
+                let sent = send_plain(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    "Партия в этом чате не найдена. Запустите /new_oneshot.",
+                )
+                .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            };
+            Box::pin(cmd_campaign_party(&env, &campaign, cmd, &mut cmd_guard)).await
+        }
+        Command::Status
+        | Command::Summary
+        | Command::Map
+        | Command::Extend
+        | Command::Export
+        | Command::Topic => {
+            let Some(campaign) = try_or_report!(
+                storage.get_campaign_by_chat(chat_id).await,
+                &bot,
+                target,
+                &ctx
+            ) else {
+                let sent = send_plain(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    "Партия в этом чате не найдена. Запустите /new_oneshot.",
+                )
+                .await?;
+                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                cmd_guard.mark_ok();
+                return Ok(());
+            };
+            Box::pin(cmd_campaign_views(&env, &campaign, cmd, &mut cmd_guard)).await
+        }
+    }
+}
+
+/// Handle Telegram group -> supergroup chat ID migration (e.g. when enabling Forum Topics).
+pub fn handle_chat_migration(
+    bot: TgBot,
+    msg: Message,
+    ctx: Arc<BotContext>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_chat_migration_inner(bot, msg, ctx))
+}
+
+#[tracing::instrument(skip_all, fields(chat_id = redact_chat_id_for_log(msg.chat.id.0)))]
+async fn handle_chat_migration_inner(
     bot: TgBot,
     msg: Message,
     ctx: Arc<BotContext>,
@@ -3405,20 +3521,20 @@ pub async fn handle_chat_migration(
     Ok(())
 }
 
-pub async fn handle_reply_action(
+pub fn handle_reply_action(
     bot: TgBot,
     msg: Message,
     ctx: Arc<BotContext>,
-) -> ResponseResult<()> {
-    handle_action_inner(bot, msg, ctx, false).await
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_action_inner(bot, msg, ctx, false))
 }
 
-pub async fn handle_edited_action(
+pub fn handle_edited_action(
     bot: TgBot,
     msg: Message,
     ctx: Arc<BotContext>,
-) -> ResponseResult<()> {
-    handle_action_inner(bot, msg, ctx, true).await
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_action_inner(bot, msg, ctx, true))
 }
 
 async fn set_reaction_best_effort(
@@ -3600,16 +3716,14 @@ async fn handle_action_inner(
         set_reaction_best_effort(&bot, &ctx.metrics, chat, msg.id, Some("👀")).await;
     }
 
-    let (window_id, action_rev, stakes) = match ctx
-        .coordinator
-        .submit_action(
-            &campaign.id,
-            user,
-            trimmed.to_owned(),
-            i64::from(msg.id.0),
-            now,
-        )
-        .await
+    let (window_id, action_rev, stakes) = match Box::pin(ctx.coordinator.submit_action(
+        &campaign.id,
+        user,
+        trimmed.to_owned(),
+        i64::from(msg.id.0),
+        now,
+    ))
+    .await
     {
         Ok(SubmitOutcome::ActionRecorded {
             window_id,
@@ -3703,8 +3817,31 @@ async fn handle_action_inner(
             ));
         }
     }
-    let keyboard = InlineKeyboardMarkup::new(vec![row]);
-    let names = load_player_names(&ctx, &campaign.id).await;
+    let chars = storage
+        .list_characters(&campaign.id)
+        .await
+        .unwrap_or_default();
+    let mut rows = vec![row];
+    if stakes.requires_roll() {
+        let has_inspiration = chars
+            .iter()
+            .find(|c| c.owner == user)
+            .is_some_and(|c| c.inspiration);
+        let already_aided = storage
+            .get_campaign_projection(&campaign.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.aided_users.contains_key(&user));
+        if has_inspiration && !already_aided {
+            rows.push(vec![InlineKeyboardButton::callback(
+                "✨ Потратить вдохновение (+преимущество)",
+                format!("{CB_PREFIX_INSPIRATION}spend"),
+            )]);
+        }
+    }
+    let keyboard = InlineKeyboardMarkup::new(rows);
+    let names: HashMap<UserId, String> = chars.into_iter().map(|c| (c.owner, c.name)).collect();
     let hero_name = names.get(&user).map(String::as_str);
     let card_html = format_stakes_card(hero_name, &stakes);
 
@@ -3774,43 +3911,28 @@ async fn handle_action_inner(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-#[tracing::instrument(skip_all)]
-pub async fn handle_callback(
+pub fn handle_callback(
     bot: TgBot,
     q: CallbackQuery,
     ctx: Arc<BotContext>,
-) -> ResponseResult<()> {
-    let user = to_domain_user(q.from.id.0);
-    let (cb_chat_type, cb_chat_title) =
-        q.message
-            .as_ref()
-            .map_or((ChatTypeLabel::Group, None), |m| {
-                let meta = chat_meta(m.chat());
-                (meta.0, meta.2)
-            });
-    ctx.metrics
-        .record_update(UpdateKind::CallbackQuery, cb_chat_type);
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_callback_inner(bot, q, ctx))
+}
 
-    let Some(data) = q.data.as_deref() else {
-        return Ok(());
-    };
-    if data == CB_NOOP_DISABLED {
-        let _ = observe_tg(
-            &ctx.metrics,
-            "answerCallbackQuery",
-            bot.answer_callback_query(q.id).send(),
-        )
-        .await;
-        return Ok(());
-    }
-    // v0.12 interactive callback prefixes (ephemeral secrets, abilities, aid/revive, rest, perks, share hero, format, inspiration, Stars pay).
+#[allow(clippy::too_many_lines)]
+async fn handle_v012_callback(
+    bot: &TgBot,
+    q: &CallbackQuery,
+    ctx: &Arc<BotContext>,
+    data: &str,
+    user: UserId,
+) -> ResponseResult<()> {
     if let Some(secret_id) = data.strip_prefix(CB_PREFIX_SECRET) {
         crate::v012::deliver_secret_ephemeral_or_deeplink(
-            &bot,
+            bot,
             &ctx.metrics,
             &ctx.coordinator.storage,
-            &q,
+            q,
             secret_id,
             ctx.bot_username(),
         )
@@ -3822,7 +3944,7 @@ pub async fn handle_callback(
         if ctx.monetization.stars_payments_enabled
             && let Some(msg) = q.message.as_ref()
             && let Err(err) = crate::v012::send_stars_invoice(
-                &bot,
+                bot,
                 &ctx.metrics,
                 msg.chat().id,
                 user.0,
@@ -3832,7 +3954,7 @@ pub async fn handle_callback(
         {
             let target = ChatTarget::from_db(msg.chat().id.0, None);
             let _ = send_plain(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 &format!("Не удалось открыть счет: {err}"),
@@ -3868,12 +3990,12 @@ pub async fn handle_callback(
             )
             .await
             {
-                let _ = send_plain(&bot, &ctx.metrics, target, &reason).await;
+                let _ = send_plain(bot, &ctx.metrics, target, &reason).await;
                 return Ok(());
             }
             let Some(gen_guard) = ctx.try_begin_generation(chat_id) else {
                 let _ = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Приключение уже генерируется для этого чата, подождите несколько секунд.",
@@ -3889,20 +4011,18 @@ pub async fn handle_callback(
                 let progress =
                     GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now_ms())
                         .await;
-                let res = bg_ctx
-                    .coordinator
-                    .start_oneshot_with_length(
-                        chat_id,
-                        thread_id,
-                        user,
-                        WindowPreset::Standard12h,
-                        OneshotMode::Generated {
-                            theme: owned_theme.as_deref(),
-                        },
-                        c_mode,
-                        now_ms(),
-                    )
-                    .await;
+                let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_length(
+                    chat_id,
+                    thread_id,
+                    user,
+                    WindowPreset::Standard12h,
+                    OneshotMode::Generated {
+                        theme: owned_theme.as_deref(),
+                    },
+                    c_mode,
+                    now_ms(),
+                ))
+                .await;
                 if let Some(p) = progress {
                     p.finish(&bg_ctx).await;
                 }
@@ -3946,7 +4066,135 @@ pub async fn handle_callback(
         }
         return Ok(());
     }
-    if data.starts_with(CB_PREFIX_ABILITY)
+    if let Some(msg) = q.message.as_ref() {
+        let target = ChatTarget::from_db(msg.chat().id.0, None);
+        let storage = &ctx.coordinator.storage;
+        let camp_opt = storage
+            .get_campaign_by_chat(msg.chat().id.0)
+            .await
+            .ok()
+            .flatten();
+        let Some(camp) = camp_opt else {
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Нет активной партии.")
+                .show_alert(true)
+                .send()
+                .await;
+            return Ok(());
+        };
+        let resolve_lock = ctx.campaign_resolve_lock(&camp.id).await;
+        let _resolve_guard = resolve_lock.lock().await;
+        let reply_text = if let Some(ability_id) = data.strip_prefix(CB_PREFIX_ABILITY) {
+            ctx.coordinator
+                .use_class_ability(&camp.id, user, ability_id, None, now_ms())
+                .await
+                .map_err(|e| e.to_string())
+        } else if let Some(target_uid) = data
+            .strip_prefix(CB_PREFIX_AID)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            ctx.coordinator
+                .aid_ally(&camp.id, user, UserId(target_uid), now_ms())
+                .await
+                .map_err(|e| e.to_string())
+        } else if let Some(downed_uid) = data
+            .strip_prefix(CB_PREFIX_REVIVE)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            ctx.coordinator
+                .revive_ally(&camp.id, user, UserId(downed_uid), now_ms())
+                .await
+                .map_err(|e| e.to_string())
+        } else if let Some(rest_kind) = data.strip_prefix(CB_PREFIX_REST) {
+            let is_long = rest_kind == "long";
+            ctx.coordinator
+                .take_party_rest(&camp.id, user, is_long, now_ms())
+                .await
+                .map_err(|e| e.to_string())
+        } else if let Some(perk_arg) = data.strip_prefix(CB_PREFIX_PERK) {
+            if let Some((uid_s, perk_id)) = perk_arg.split_once(':')
+                && uid_s.parse::<i64>().ok() == Some(user.0)
+            {
+                ctx.coordinator
+                    .apply_level_perk(&camp.id, user, perk_id, now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                Err("Эта кнопка предназначена другому игроку.".to_owned())
+            }
+        } else if let Some(owner_s) = data.strip_prefix(CB_PREFIX_SHARE_HERO) {
+            if owner_s.parse::<i64>().ok() == Some(user.0) {
+                if let Ok(chars) = storage.list_characters(&camp.id).await
+                    && let Some(sheet) = chars.into_iter().find(|c| c.owner == user)
+                {
+                    let _ =
+                        send_text_html(bot, &ctx.metrics, target, &format_hero_card(&sheet), None)
+                            .await;
+                    let _ = bot.answer_callback_query(q.id.clone()).send().await;
+                    return Ok(());
+                }
+                Err("Герой не найден.".to_owned())
+            } else {
+                Err("Поделиться карточкой может только ее владелец.".to_owned())
+            }
+        } else {
+            ctx.coordinator
+                .spend_inspiration_now(&camp.id, user, now_ms())
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match reply_text {
+            Ok(text) => {
+                let _ = bot.answer_callback_query(q.id.clone()).send().await;
+                let _ = send_plain(bot, &ctx.metrics, target, &text).await;
+            }
+            Err(err) => {
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .text(friendly_error_message(&err))
+                    .show_alert(true)
+                    .send()
+                    .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tracing::instrument(skip_all)]
+async fn handle_callback_inner(
+    bot: TgBot,
+    q: CallbackQuery,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    let user = to_domain_user(q.from.id.0);
+    let (cb_chat_type, cb_chat_title) =
+        q.message
+            .as_ref()
+            .map_or((ChatTypeLabel::Group, None), |m| {
+                let meta = chat_meta(m.chat());
+                (meta.0, meta.2)
+            });
+    ctx.metrics
+        .record_update(UpdateKind::CallbackQuery, cb_chat_type);
+
+    let Some(data) = q.data.as_deref() else {
+        return Ok(());
+    };
+    if data == CB_NOOP_DISABLED {
+        let _ = observe_tg(
+            &ctx.metrics,
+            "answerCallbackQuery",
+            bot.answer_callback_query(q.id).send(),
+        )
+        .await;
+        return Ok(());
+    }
+    if data.starts_with(CB_PREFIX_SECRET)
+        || data.starts_with(CB_PREFIX_PAY)
+        || data.starts_with(CB_PREFIX_FORMAT)
+        || data.starts_with(CB_PREFIX_ABILITY)
         || data.starts_with(CB_PREFIX_AID)
         || data.starts_with(CB_PREFIX_REVIVE)
         || data.starts_with(CB_PREFIX_REST)
@@ -3954,104 +4202,28 @@ pub async fn handle_callback(
         || data.starts_with(CB_PREFIX_SHARE_HERO)
         || data.starts_with(CB_PREFIX_INSPIRATION)
     {
-        if let Some(msg) = q.message.as_ref() {
-            let target = ChatTarget::from_db(msg.chat().id.0, None);
-            let storage = &ctx.coordinator.storage;
-            let camp_opt = storage
-                .get_campaign_by_chat(msg.chat().id.0)
-                .await
-                .ok()
-                .flatten();
-            let Some(camp) = camp_opt else {
-                let _ = bot
-                    .answer_callback_query(q.id)
-                    .text("Нет активной партии.")
-                    .show_alert(true)
-                    .send()
-                    .await;
-                return Ok(());
-            };
-            let reply_text = if let Some(ability_id) = data.strip_prefix(CB_PREFIX_ABILITY) {
-                ctx.coordinator
-                    .use_class_ability(&camp.id, user, ability_id, None, now_ms())
-                    .await
-                    .map_err(|e| e.to_string())
-            } else if let Some(target_uid) = data
-                .strip_prefix(CB_PREFIX_AID)
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                ctx.coordinator
-                    .aid_ally(&camp.id, user, UserId(target_uid), now_ms())
-                    .await
-                    .map_err(|e| e.to_string())
-            } else if let Some(downed_uid) = data
-                .strip_prefix(CB_PREFIX_REVIVE)
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                ctx.coordinator
-                    .revive_ally(&camp.id, user, UserId(downed_uid), now_ms())
-                    .await
-                    .map_err(|e| e.to_string())
-            } else if let Some(rest_kind) = data.strip_prefix(CB_PREFIX_REST) {
-                let is_long = rest_kind == "long";
-                ctx.coordinator
-                    .take_party_rest(&camp.id, user, is_long, now_ms())
-                    .await
-                    .map_err(|e| e.to_string())
-            } else if let Some(perk_arg) = data.strip_prefix(CB_PREFIX_PERK) {
-                if let Some((uid_s, perk_id)) = perk_arg.split_once(':')
-                    && uid_s.parse::<i64>().ok() == Some(user.0)
-                {
-                    ctx.coordinator
-                        .apply_level_perk(&camp.id, user, perk_id, now_ms())
-                        .await
-                        .map_err(|e| e.to_string())
-                } else {
-                    Err("Эта кнопка предназначена другому игроку.".to_owned())
-                }
-            } else if let Some(owner_s) = data.strip_prefix(CB_PREFIX_SHARE_HERO) {
-                if owner_s.parse::<i64>().ok() == Some(user.0) {
-                    if let Ok(chars) = storage.list_characters(&camp.id).await
-                        && let Some(sheet) = chars.into_iter().find(|c| c.owner == user)
-                    {
-                        let _ = send_text_html(
-                            &bot,
-                            &ctx.metrics,
-                            target,
-                            &format_hero_card(&sheet),
-                            None,
-                        )
-                        .await;
-                        let _ = bot.answer_callback_query(q.id).send().await;
-                        return Ok(());
-                    }
-                    Err("Герой не найден.".to_owned())
-                } else {
-                    Err("Поделиться карточкой может только ее владелец.".to_owned())
-                }
-            } else {
-                ctx.coordinator
-                    .spend_inspiration_now(&camp.id, user, now_ms())
-                    .await
-                    .map_err(|e| e.to_string())
-            };
-            match reply_text {
-                Ok(text) => {
-                    let _ = bot.answer_callback_query(q.id).send().await;
-                    let _ = send_plain(&bot, &ctx.metrics, target, &text).await;
-                }
-                Err(err) => {
-                    let _ = bot
-                        .answer_callback_query(q.id)
-                        .text(friendly_error_message(&err))
-                        .show_alert(true)
-                        .send()
-                        .await;
-                }
-            }
-        }
-        return Ok(());
+        return Box::pin(handle_v012_callback(&bot, &q, &ctx, data, user)).await;
     }
+    Box::pin(handle_ui_token_callback(
+        &bot,
+        &q,
+        &ctx,
+        data,
+        user,
+        cb_chat_title,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_ui_token_callback(
+    bot: &TgBot,
+    q: &CallbackQuery,
+    ctx: &Arc<BotContext>,
+    data: &str,
+    user: UserId,
+    cb_chat_title: Option<&str>,
+) -> ResponseResult<()> {
     let cancel_token = data
         .strip_prefix(CB_PREFIX_RESTART_CANCEL)
         .or_else(|| data.strip_prefix(CANCEL_ONESHOT_PREFIX));
@@ -4078,21 +4250,21 @@ pub async fn handle_callback(
         let _ = observe_tg(
             &ctx.metrics,
             "answerCallbackQuery",
-            bot.answer_callback_query(q.id).send(),
+            bot.answer_callback_query(q.id.clone()).send(),
         )
         .await;
-        if let Some(msg) = q.message {
+        if let Some(msg) = q.message.as_ref() {
             let target =
                 callback_target.unwrap_or_else(|| ChatTarget::from_db(msg.chat().id.0, None));
             let sent = send_text_html(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 &rules_guide_html(ctx.donate_url.as_deref()),
                 None,
             )
             .await?;
-            schedule_service_cleanup(&bot, &ctx, target.chat_id, sent.id).await;
+            schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
         }
         return Ok(());
     }
@@ -4104,7 +4276,7 @@ pub async fn handle_callback(
             let _ = observe_tg(
                 &ctx.metrics,
                 "answerCallbackQuery",
-                bot.answer_callback_query(q.id).send(),
+                bot.answer_callback_query(q.id.clone()).send(),
             )
             .await;
             cb
@@ -4113,7 +4285,7 @@ pub async fn handle_callback(
             let _ = observe_tg(
                 &ctx.metrics,
                 "answerCallbackQuery",
-                bot.answer_callback_query(q.id)
+                bot.answer_callback_query(q.id.clone())
                     .text("Эта кнопка принадлежит другому игроку.")
                     .send(),
             )
@@ -4124,7 +4296,7 @@ pub async fn handle_callback(
             let _ = observe_tg(
                 &ctx.metrics,
                 "answerCallbackQuery",
-                bot.answer_callback_query(q.id)
+                bot.answer_callback_query(q.id.clone())
                     .text("Кнопка устарела.")
                     .send(),
             )
@@ -4136,7 +4308,7 @@ pub async fn handle_callback(
             let _ = observe_tg(
                 &ctx.metrics,
                 "answerCallbackQuery",
-                bot.answer_callback_query(q.id).send(),
+                bot.answer_callback_query(q.id.clone()).send(),
             )
             .await;
             return Ok(());
@@ -4179,22 +4351,22 @@ pub async fn handle_callback(
                 ctx
             ) {
                 let sent = send_plain(
-                    &bot,
+                    bot,
                     &ctx.metrics,
                     target,
                     "Подтверждение уже использовано или устарело.",
                 )
                 .await?;
-                schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                 return Ok(());
             }
             if let Some(msg_id) = callback_msg_id {
-                clear_inline_buttons(&bot, &ctx.metrics, chat, msg_id).await;
+                clear_inline_buttons(bot, &ctx.metrics, chat, msg_id).await;
             }
             if cancel_token.is_some() {
                 let sent =
-                    send_plain(&bot, &ctx.metrics, target, "Текущая партия продолжается.").await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                    send_plain(bot, &ctx.metrics, target, "Текущая партия продолжается.").await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
                 return Ok(());
             }
             let window_id = WindowId(window_id.to_owned());
@@ -4210,13 +4382,13 @@ pub async fn handle_callback(
             ) {
                 let Some(gen_guard) = ctx.try_begin_generation(chat.0) else {
                     let sent = send_plain(
-                        &bot,
+                        bot,
                         &ctx.metrics,
                         target,
                         "Приключение уже генерируется для этого чата, подождите несколько секунд.",
                     )
                     .await?;
-                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                     return Ok(());
                 };
                 let bg_bot = bot.clone();
@@ -4234,18 +4406,16 @@ pub async fn handle_callback(
                             GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now)
                                 .await;
                         let mode = parse_oneshot_mode(&requested_arg);
-                        let replace_res = bg_ctx
-                            .coordinator
-                            .replace_oneshot_with_mode(
-                                chat.0,
-                                target.thread_id_i32(),
-                                user,
-                                &prev_campaign_id,
-                                &window_id,
-                                mode,
-                                now_ms(),
-                            )
-                            .await;
+                        let replace_res = Box::pin(bg_ctx.coordinator.replace_oneshot_with_mode(
+                            chat.0,
+                            target.thread_id_i32(),
+                            user,
+                            &prev_campaign_id,
+                            &window_id,
+                            mode,
+                            now_ms(),
+                        ))
+                        .await;
                         if let Some(p) = progress {
                             p.finish(&bg_ctx).await;
                         }
@@ -4300,23 +4470,21 @@ pub async fn handle_callback(
             }
             let mode = parse_oneshot_mode(&requested_arg);
             let (campaign, window) = try_or_report!(
-                ctx.coordinator
-                    .replace_oneshot_with_mode(
-                        chat.0,
-                        target.thread_id_i32(),
-                        user,
-                        &cb.campaign_id,
-                        &window_id,
-                        mode,
-                        now,
-                    )
-                    .await,
+                Box::pin(ctx.coordinator.replace_oneshot_with_mode(
+                    chat.0,
+                    target.thread_id_i32(),
+                    user,
+                    &cb.campaign_id,
+                    &window_id,
+                    mode,
+                    now,
+                ))
+                .await,
                 bot,
                 target,
                 ctx
             );
-            send_started_oneshot(&bot, target, &ctx, &campaign, &window, is_private_cb, now)
-                .await?;
+            send_started_oneshot(bot, target, ctx, &campaign, &window, is_private_cb, now).await?;
         }
         "roll_now" => {
             if let Some(msg_id) = callback_msg_id {
@@ -4344,16 +4512,16 @@ pub async fn handle_callback(
                     Ok(Some(open)) if &open.id == exp_win => {}
                     Ok(_) => {
                         if let Some(msg_id) = callback_msg_id {
-                            clear_inline_buttons(&bot, &ctx.metrics, chat, msg_id).await;
+                            clear_inline_buttons(bot, &ctx.metrics, chat, msg_id).await;
                         }
                         let sent = send_plain(
-                            &bot,
+                            bot,
                             &ctx.metrics,
                             target,
                             "Эта карточка ставок относится к прошлому ходу.",
                         )
                         .await?;
-                        schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                        schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                         return Ok(());
                     }
                     Err(_) => {}
@@ -4392,8 +4560,8 @@ pub async fn handle_callback(
                     (None, _, true) => "✅ Подтверждено (мастер пишет...)".to_owned(),
                     (None, _, false) => "✅ Подтверждено".to_owned(),
                 };
-                set_disabled_result_button(&bot, &ctx.metrics, chat, msg_id, &badge).await;
-                schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                set_disabled_result_button(bot, &ctx.metrics, chat, msg_id, &badge).await;
+                schedule_service_cleanup(bot, ctx, chat, msg_id).await;
             }
 
             // Spawn resolution BEFORE replying so a transient Telegram send failure never stalls the turn.
@@ -4413,7 +4581,7 @@ pub async fn handle_callback(
                 return Ok(());
             }
 
-            let names = load_player_names(&ctx, &campaign.id).await;
+            let names = load_player_names(ctx, &campaign.id).await;
             let hero_prefix = names
                 .get(&user)
                 .map(|n| format!("<b>{}</b> · ", escape_html(n)))
@@ -4459,7 +4627,7 @@ pub async fn handle_callback(
                 }
             }
             if let Err(err) =
-                send_text_html_reply(&bot, &ctx.metrics, target, &text, None, reply_to).await
+                send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await
             {
                 tracing::warn!(
                     chat_id = redact_chat_id_for_log(chat.0),
@@ -4494,16 +4662,16 @@ pub async fn handle_callback(
                     Ok(Some(open)) if &open.id == exp_win => {}
                     Ok(_) => {
                         if let Some(msg_id) = callback_msg_id {
-                            clear_inline_buttons(&bot, &ctx.metrics, chat, msg_id).await;
+                            clear_inline_buttons(bot, &ctx.metrics, chat, msg_id).await;
                         }
                         let sent = send_plain(
-                            &bot,
+                            bot,
                             &ctx.metrics,
                             target,
                             "Эта карточка ставок относится к прошлому ходу.",
                         )
                         .await?;
-                        schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                        schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                         return Ok(());
                     }
                     Err(_) => {}
@@ -4536,8 +4704,8 @@ pub async fn handle_callback(
                 } else {
                     "🛡 Безопасный вариант"
                 };
-                set_disabled_result_button(&bot, &ctx.metrics, chat, msg_id, badge).await;
-                schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                set_disabled_result_button(bot, &ctx.metrics, chat, msg_id, badge).await;
+                schedule_service_cleanup(bot, ctx, chat, msg_id).await;
             }
 
             // Spawn resolution BEFORE replying so a transient Telegram send failure never stalls the turn.
@@ -4553,7 +4721,7 @@ pub async fn handle_callback(
                 );
             }
 
-            let names = load_player_names(&ctx, &campaign.id).await;
+            let names = load_player_names(ctx, &campaign.id).await;
             let hero_prefix = names
                 .get(&user)
                 .map(|n| format!("<b>{}</b> · ", escape_html(n)))
@@ -4573,7 +4741,7 @@ pub async fn handle_callback(
                 }
             }
             if let Err(err) =
-                send_text_html_reply(&bot, &ctx.metrics, target, &text, None, reply_to).await
+                send_text_html_reply(bot, &ctx.metrics, target, &text, None, reply_to).await
             {
                 tracing::warn!(
                     chat_id = redact_chat_id_for_log(chat.0),
@@ -4588,19 +4756,19 @@ pub async fn handle_callback(
                 Ok(Some(active)) if active.id == cb.campaign_id => {}
                 Ok(_) => {
                     if let Some(msg_id) = callback_msg_id {
-                        clear_inline_buttons(&bot, &ctx.metrics, chat, msg_id).await;
+                        clear_inline_buttons(bot, &ctx.metrics, chat, msg_id).await;
                     }
                     let sent = send_plain(
-                        &bot,
+                        bot,
                         &ctx.metrics,
                         target,
                         "Эта кнопка относится к прошлой партии. Чтобы вступить в текущую, введите /join.",
                     )
                     .await?;
-                    schedule_error_cleanup(&bot, &ctx, chat, sent.id).await;
+                    schedule_error_cleanup(bot, ctx, chat, sent.id).await;
                     return Ok(());
                 }
-                Err(err) => return report_error_with_ctx(&bot, target, &ctx, err).await,
+                Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
             }
             let archetype = match cb.action_kind.as_str() {
                 "join_fighter" => PregenArchetype::Fighter,
@@ -4616,7 +4784,7 @@ pub async fn handle_callback(
                 target,
                 ctx
             );
-            send_text_html(&bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
+            send_text_html(bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
         }
         "pause" => {
             let ready_window = try_or_report!(
@@ -4626,13 +4794,13 @@ pub async fn handle_callback(
                 ctx
             );
             let sent = send_plain(
-                &bot,
+                bot,
                 &ctx.metrics,
                 target,
                 "Ваш герой на паузе. Вернуться: /resume.",
             )
             .await?;
-            schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+            schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             if let Some(ready_window_id) = ready_window {
                 spawn_window_resolution(
                     bot.clone(),
@@ -4674,7 +4842,7 @@ pub async fn handle_callback(
             if locked.ready_to_resolve {
                 if let Some(msg_id) = callback_msg_id {
                     set_disabled_result_button(
-                        &bot,
+                        bot,
                         &ctx.metrics,
                         chat,
                         msg_id,
@@ -4692,7 +4860,7 @@ pub async fn handle_callback(
                     "resolved_vote",
                 );
             } else {
-                let names = load_player_names(&ctx, &campaign.id).await;
+                let names = load_player_names(ctx, &campaign.id).await;
                 let hero_prefix = names
                     .get(&user)
                     .map(|n| format!("<b>{}</b>: ", escape_html(n)))
@@ -4706,8 +4874,8 @@ pub async fn handle_callback(
                         let _ = write!(text, "\n{waiting}");
                     }
                 }
-                let sent = send_text_html(&bot, &ctx.metrics, target, &text, None).await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                let sent = send_text_html(bot, &ctx.metrics, target, &text, None).await?;
+                schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             }
         }
         other => tracing::warn!("unknown callback action: {other}"),
@@ -5135,8 +5303,16 @@ async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: Cancellation
     }
 }
 
+pub fn handle_my_chat_member(
+    bot: TgBot,
+    update: ChatMemberUpdated,
+    ctx: Arc<BotContext>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(handle_my_chat_member_inner(bot, update, ctx))
+}
+
 #[tracing::instrument(skip_all, fields(chat_id = redact_chat_id_for_log(update.chat.id.0)))]
-pub async fn handle_my_chat_member(
+async fn handle_my_chat_member_inner(
     bot: TgBot,
     update: ChatMemberUpdated,
     ctx: Arc<BotContext>,
@@ -5245,19 +5421,21 @@ async fn handle_pre_checkout_query(
         .await
 }
 
-async fn handle_successful_payment(
+fn handle_successful_payment(
     bot: TgBot,
     msg: Message,
     ctx: Arc<BotContext>,
-) -> ResponseResult<()> {
-    crate::v012::handle_successful_payment_impl(
-        &bot,
-        &ctx.metrics,
-        &ctx.coordinator.storage,
-        &msg,
-        now_ms(),
-    )
-    .await
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ResponseResult<()>> + Send>> {
+    Box::pin(async move {
+        crate::v012::handle_successful_payment_impl(
+            &bot,
+            &ctx.metrics,
+            &ctx.coordinator.storage,
+            &msg,
+            now_ms(),
+        )
+        .await
+    })
 }
 
 pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
@@ -5703,5 +5881,102 @@ mod tests {
         let second = format_generation_progress(1, 0);
         assert!(first.contains("Генерирую новое приключение..."));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn command_names_match_telegram_spec() {
+        let names: Vec<String> = Command::bot_commands()
+            .into_iter()
+            .map(|c| c.command)
+            .collect();
+        for expected in [
+            "/paysupport",
+            "/terms",
+            "/donate",
+            "/byok",
+            "/refund",
+            "/rest",
+            "/tags",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing command {expected} in {names:?}"
+            );
+        }
+        assert!(
+            !names.iter().any(|n| n == "/pay_support"),
+            "unexpected snake_case /pay_support in {names:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn dptree_endpoint_futures_are_heap_boxed() {
+        // Unboxed inner async fn futures must stay <= 64 KiB so debug builds never overflow worker stacks.
+        const MAX_INNER_FUTURE_BYTES: usize = 65_536;
+        fn size_of_future3<A, B, C, Fut>(_: fn(A, B, C) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        fn size_of_future4<A, B, C, D, Fut>(_: fn(A, B, C, D) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        fn size_of_future5<A, B, C, D, E, Fut>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        fn size_of_future6<A, B, C, D, E, F, Fut>(_: fn(A, B, C, D, E, F) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        fn size_of_future10<A, B, C, D, E, F, G, H, I, J, Fut>(
+            _: fn(A, B, C, D, E, F, G, H, I, J) -> Fut,
+        ) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+
+        // Outer dptree endpoints must remain boxed pointers.
+        assert!(size_of_future4(handle_command) <= 32);
+        assert!(size_of_future3(handle_callback) <= 32);
+        assert!(size_of_future3(handle_reply_action) <= 32);
+        assert!(size_of_future3(handle_edited_action) <= 32);
+
+        let checks = [
+            (
+                "handle_command_inner",
+                size_of_future4(handle_command_inner),
+            ),
+            (
+                "cmd_info_and_settings",
+                size_of_future3(cmd_info_and_settings),
+            ),
+            ("cmd_new_oneshot", size_of_future3(cmd_new_oneshot)),
+            (
+                "cmd_monetization_and_tags",
+                size_of_future3(cmd_monetization_and_tags),
+            ),
+            ("cmd_campaign_party", size_of_future4(cmd_campaign_party)),
+            ("cmd_campaign_views", size_of_future4(cmd_campaign_views)),
+            (
+                "handle_callback_inner",
+                size_of_future3(handle_callback_inner),
+            ),
+            (
+                "handle_v012_callback",
+                size_of_future5(handle_v012_callback),
+            ),
+            (
+                "handle_ui_token_callback",
+                size_of_future6(handle_ui_token_callback),
+            ),
+            ("handle_action_inner", size_of_future4(handle_action_inner)),
+            (
+                "handle_byok_command",
+                size_of_future10(crate::v012::handle_byok_command),
+            ),
+        ];
+        for (name, bytes) in checks {
+            assert!(
+                bytes <= MAX_INNER_FUTURE_BYTES,
+                "unboxed async fn `{name}` future too large: {bytes} bytes (limit {MAX_INNER_FUTURE_BYTES})"
+            );
+        }
     }
 }

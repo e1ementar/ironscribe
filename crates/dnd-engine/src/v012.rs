@@ -17,7 +17,7 @@ use dnd_domain::scenario::{
     CombatEnemy, ScenarioGraph, SceneEdge, SceneId, SceneKind, SceneNode, SceneTrack,
     SceneTrackKind, TelegraphedAttack,
 };
-use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowPreset};
+use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowPreset, WindowStatus};
 use dnd_rules::bestiary::{boss_template_for_level, to_combat_enemy};
 use dnd_rules::combat::{
     AbilityRecharge, apply_level_up, class_abilities_for, find_class_ability, resolve_enemy_attack,
@@ -706,6 +706,18 @@ impl TurnCoordinator {
         Ok((campaign, window))
     }
 
+    async fn ensure_window_not_closing(&self, campaign_id: &CampaignId) -> Result<(), EngineError> {
+        if self
+            .storage
+            .get_open_window(campaign_id)
+            .await?
+            .is_some_and(|w| w.status == WindowStatus::Closing)
+        {
+            return Err(EngineError::OneshotResolving);
+        }
+        Ok(())
+    }
+
     /// Activate a hero's class signature ability (`second_wind`, `action_surge`, `sneak_strike`,
     /// `cunning_evade`, `healing_word`, `bless_ally`, `magic_missile`, `arcane_shield`).
     #[allow(clippy::too_many_lines)]
@@ -717,6 +729,7 @@ impl TurnCoordinator {
         target_user: Option<UserId>,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         let def = find_class_ability(ability_id)
             .ok_or_else(|| EngineError::InvalidToolArgs("неизвестная способность".into()))?;
         let mut sheets = self.storage.list_characters(campaign_id).await?;
@@ -758,7 +771,7 @@ impl TurnCoordinator {
             ));
         }
 
-        // Validate explicit target before spending a slot or charge.
+        // Validate explicit target and prevent wasting a charge if target already has Advantage queued.
         let resolved_target_idx = if matches!(def.id, "healing_word" | "bless_ally") {
             let target_uid = target_user.unwrap_or(user);
             let Some(idx) = sheets.iter().position(|s| s.owner == target_uid) else {
@@ -768,6 +781,14 @@ impl TurnCoordinator {
         } else {
             None
         };
+        if matches!(def.id, "action_surge" | "sneak_strike" | "bless_ally") {
+            let advantage_target = resolved_target_idx.map_or(user, |idx| sheets[idx].owner);
+            if projection.aided_users.contains_key(&advantage_target) {
+                return Err(EngineError::InvalidToolArgs(
+                    "на следующий бросок уже действует преимущество".into(),
+                ));
+            }
+        }
 
         // Consume either a spell slot or a class ability charge.
         let mut pending_slot_event: Option<GameEvent> = None;
@@ -823,19 +844,19 @@ impl TurnCoordinator {
                 )
             }
             "action_surge" => {
-                let actor = &mut sheets[actor_idx];
-                actor.inspiration = true;
+                projection.aided_users.insert(user, user);
+                proj_dirty = true;
                 format!(
-                    "{} использует «Натиск» и получает вдохновение на следующий бросок!",
-                    actor.name
+                    "{} использует «Натиск»: следующий бросок пойдет с преимуществом!",
+                    sheets[actor_idx].name
                 )
             }
             "sneak_strike" => {
-                let actor = &mut sheets[actor_idx];
-                actor.inspiration = true;
+                projection.aided_users.insert(user, user);
+                proj_dirty = true;
                 format!(
-                    "{} готовит «Скрытую атаку» и получает вдохновение (+преимущество)!",
-                    actor.name
+                    "{} готовит «Скрытую атаку»: следующий бросок пойдет с преимуществом!",
+                    sheets[actor_idx].name
                 )
             }
             "cunning_evade" => {
@@ -873,13 +894,12 @@ impl TurnCoordinator {
             }
             "bless_ally" => {
                 let target_idx = resolved_target_idx.unwrap_or(actor_idx);
-                sheets[target_idx].inspiration = true;
+                let target_owner = sheets[target_idx].owner;
                 let target_name = sheets[target_idx].name.clone();
-                if target_idx != actor_idx {
-                    self.storage.upsert_character(&sheets[target_idx]).await?;
-                }
+                projection.aided_users.insert(target_owner, user);
+                proj_dirty = true;
                 format!(
-                    "{} благословляет {}: получено вдохновение!",
+                    "{} благословляет {}: следующий бросок пойдет с преимуществом!",
                     sheets[actor_idx].name, target_name
                 )
             }
@@ -947,6 +967,7 @@ impl TurnCoordinator {
         target_user: UserId,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         if helper == target_user {
             return Err(EngineError::InvalidToolArgs(
                 "нельзя помочь самому себе; выберите союзника".into(),
@@ -991,6 +1012,7 @@ impl TurnCoordinator {
         downed_user: UserId,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         let mut sheets = self.storage.list_characters(campaign_id).await?;
         let Some(helper_idx) = sheets.iter().position(|s| s.owner == helper) else {
             return Err(EngineError::NotMember);
@@ -1077,6 +1099,7 @@ impl TurnCoordinator {
         is_long: bool,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         let campaign = self.load_campaign(campaign_id).await?;
         if campaign.role_of(actor).is_none() {
             return Err(EngineError::NotMember);
@@ -1200,6 +1223,7 @@ impl TurnCoordinator {
         perk_id: &str,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         let scenario = self.scenario_for_campaign(campaign_id).await?;
         let scene_id = self
             .storage
@@ -1253,6 +1277,7 @@ impl TurnCoordinator {
         user: UserId,
         now_ms: u64,
     ) -> Result<String, EngineError> {
+        self.ensure_window_not_closing(campaign_id).await?;
         let mut sheets = self.storage.list_characters(campaign_id).await?;
         let Some(sheet) = sheets.iter_mut().find(|s| s.owner == user) else {
             return Err(EngineError::NotMember);
@@ -1262,9 +1287,6 @@ impl TurnCoordinator {
                 "у героя сейчас нет вдохновения".into(),
             ));
         }
-        sheet.inspiration = false;
-        let name = sheet.name.clone();
-        self.storage.upsert_character(sheet).await?;
         let scenario = self.scenario_for_campaign(campaign_id).await?;
         let scene_id = self
             .storage
@@ -1274,6 +1296,14 @@ impl TurnCoordinator {
         let mut projection = self
             .load_or_init_projection(campaign_id, &scenario, &scene_id)
             .await?;
+        if projection.aided_users.contains_key(&user) {
+            return Err(EngineError::InvalidToolArgs(
+                "на следующий бросок уже действует преимущество".into(),
+            ));
+        }
+        sheet.inspiration = false;
+        let name = sheet.name.clone();
+        self.storage.upsert_character(sheet).await?;
         projection.aided_users.insert(user, user);
         self.storage
             .upsert_campaign_projection(campaign_id, &projection, now_ms)
@@ -1484,6 +1514,26 @@ mod tests {
             .await
             .unwrap();
         assert!(ab_msg.contains("Второе дыхание"));
+
+        // Active advantage ability (action_surge) queues immediate Advantage in projection.aided_users.
+        let surge_msg = coord
+            .use_class_ability(&camp.id, UserId(1), "action_surge", None, 1_350)
+            .await
+            .unwrap();
+        assert!(surge_msg.contains("преимуществом"));
+        let proj_after_surge = storage
+            .get_campaign_projection(&camp.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(proj_after_surge.aided_users.contains_key(&UserId(1)));
+        // Second advantage ability while already aided must not waste a charge.
+        assert!(
+            coord
+                .use_class_ability(&camp.id, UserId(1), "action_surge", None, 1_360)
+                .await
+                .is_err()
+        );
 
         // Down player 2 and revive.
         let mut chars = storage.list_characters(&camp.id).await.unwrap();

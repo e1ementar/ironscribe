@@ -1585,6 +1585,7 @@ fn main() -> Result<()> {
     });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()?;
     let result = rt.block_on(run_app(cli, version));
