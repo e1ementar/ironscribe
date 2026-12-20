@@ -92,7 +92,7 @@ pub fn build_pregen(
     campaign_id: CampaignId,
     owner: UserId,
 ) -> CharacterSheet {
-    match archetype {
+    let mut sheet = match archetype {
         PregenArchetype::Fighter => {
             let mut s = CharacterSheet::new(id, campaign_id, owner, "Торин", 12, 16);
             s.archetype = Some(archetype.id().to_owned());
@@ -156,7 +156,15 @@ pub fn build_pregen(
             ];
             s
         }
+    };
+    for ability in crate::combat::class_abilities_for(archetype.id()) {
+        if ability.max_uses > 0 {
+            sheet
+                .class_ability_uses
+                .insert(ability.id.to_owned(), ability.max_uses);
+        }
     }
+    sheet
 }
 
 #[cfg(test)]

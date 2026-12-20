@@ -3,5 +3,7 @@
 
 pub mod coordinator;
 pub mod scenario_gen;
+pub mod v012;
 
 pub use coordinator::{EngineError, TurnCoordinator, WindowResolution};
+pub use v012::SecretStub;

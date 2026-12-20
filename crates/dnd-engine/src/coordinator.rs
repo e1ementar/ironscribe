@@ -168,6 +168,15 @@ pub struct WindowResolution {
     /// Outbox delivery ID committed atomically inside `commit_turn_resolution`, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_delivery_id: Option<String>,
+    /// Public metadata stubs for personal DM secrets delivered this turn (NEVER includes body).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_secrets: Vec<crate::v012::SecretStub>,
+    /// Users who unlocked a level-up perk choice during this resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leveled_up_users: Vec<UserId>,
+    /// Set when an `Evening`/`Saga` adventure lazily advances into Act 2 or Act 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_to_act: Option<u8>,
 }
 
 type WindowUsageMap = HashMap<(String, i64), (u8, u8, u64)>;
@@ -297,7 +306,7 @@ impl TurnCoordinator {
             .map(|scene| (scene.title.clone(), scene.player_intro.clone()))
     }
 
-    async fn load_campaign(&self, id: &CampaignId) -> Result<Campaign, EngineError> {
+    pub(crate) async fn load_campaign(&self, id: &CampaignId) -> Result<Campaign, EngineError> {
         self.storage
             .get_campaign(id)
             .await?
@@ -612,6 +621,7 @@ impl TurnCoordinator {
                 locale: Locale::Ru,
                 show_en_terms_hint: false,
                 window_preset: preset,
+                campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
             },
             owner,
             members: BTreeMap::from([(owner, CampaignRole::Owner)]),
@@ -649,6 +659,11 @@ impl TurnCoordinator {
         self.storage
             .create_oneshot(&campaign, &hero, &window, scenario, previous, replaced)
             .await?;
+        let init_proj = crate::v012::initial_projection(scenario, &start.id.0);
+        let _ = self
+            .storage
+            .upsert_campaign_projection(&campaign.id, &init_proj, now_ms)
+            .await;
         Ok((campaign, window))
     }
 
@@ -1351,7 +1366,22 @@ impl TurnCoordinator {
                     (cached_r.clone(), *cached_o)
                 }
                 _ => {
-                    let r = formula.as_ref().map(DiceExpression::roll);
+                    let aided = self
+                        .storage
+                        .get_campaign_projection(campaign_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| p.aided_users.contains_key(&user));
+                    let effective_formula = if aided {
+                        formula
+                            .as_ref()
+                            .and_then(crate::v012::upgrade_formula_to_advantage)
+                            .or_else(|| formula.clone())
+                    } else {
+                        formula.clone()
+                    };
+                    let r = effective_formula.as_ref().map(DiceExpression::roll);
                     let o = r
                         .as_ref()
                         .and_then(|res| dc.map(|target| classify_roll_outcome(res, target)));
@@ -1385,6 +1415,44 @@ impl TurnCoordinator {
                                 now_ms,
                             )
                             .await?;
+                        // Consume party Aid once applied; award Inspiration on nat 20; queue complication on nat 1.
+                        let nat = roll.natural_d20();
+                        if let Ok(Some(mut proj)) =
+                            self.storage.get_campaign_projection(campaign_id).await
+                        {
+                            let mut proj_dirty = proj.aided_users.remove(&user).is_some();
+                            if nat == Some(1) {
+                                proj.complications_pending =
+                                    proj.complications_pending.saturating_add(1);
+                                proj_dirty = true;
+                            }
+                            if proj_dirty {
+                                let _ = self
+                                    .storage
+                                    .upsert_campaign_projection(campaign_id, &proj, now_ms)
+                                    .await;
+                            }
+                        }
+                        if nat == Some(20)
+                            && let Ok(mut sheets) = self.storage.list_characters(campaign_id).await
+                            && let Some(sheet) = sheets.iter_mut().find(|s| s.owner == user)
+                            && !sheet.inspiration
+                        {
+                            sheet.inspiration = true;
+                            let _ = self.storage.upsert_character(sheet).await;
+                            let _ = self
+                                .storage
+                                .append_event(
+                                    &GameEvent::InspirationChanged {
+                                        campaign_id: campaign_id.clone(),
+                                        user_id: user,
+                                        has_inspiration: true,
+                                        reason: "Критический успех (натуральная 20)!".to_owned(),
+                                    },
+                                    now_ms,
+                                )
+                                .await;
+                        }
                     }
                     let ready_to_resolve = saved.can_close_early();
                     return Ok(RollLockOutcome {
@@ -2015,6 +2083,9 @@ impl TurnCoordinator {
                 next_scene_intro: None,
                 summary: None,
                 outbox_delivery_id: None,
+                delivered_secrets: Vec::new(),
+                leveled_up_users: Vec::new(),
+                advanced_to_act: None,
             });
         }
 
@@ -2043,6 +2114,9 @@ impl TurnCoordinator {
                 next_scene_intro: None,
                 summary: None,
                 outbox_delivery_id: None,
+                delivered_secrets: Vec::new(),
+                leveled_up_users: Vec::new(),
+                advanced_to_act: None,
             });
         }
 
@@ -2186,6 +2260,10 @@ impl TurnCoordinator {
         };
         let mut state_changes: Vec<String> = Vec::new();
         let mut used_vote_extension = false;
+        let mut projection = self
+            .load_or_init_projection(campaign_id, &scenario, &window.scene_id)
+            .await?;
+        let mut delivered_secrets: Vec<crate::v012::SecretStub> = Vec::new();
         let (narration, next_scene, mut entries, finale_finished, mut pending_events, dirty_sheets) =
             if window.kind == WindowKind::Vote {
                 let (narration, next_scene, entries) =
@@ -2214,6 +2292,9 @@ impl TurnCoordinator {
                         &roll_summaries,
                         prev_summary.as_ref(),
                         &mut state_changes,
+                        &mut projection,
+                        &mut delivered_secrets,
+                        now_ms,
                     )
                     .await
                 {
@@ -2415,8 +2496,53 @@ impl TurnCoordinator {
         summary.entries = merge_summary_entries(prior_entries, entries);
         summary.editable_until_window_id = Some(window.id.clone());
 
-        let raw_next_scene_id = next_scene.unwrap_or_else(|| window.scene_id.clone());
-        let next_scene_id = if scenario
+        let mut raw_next_scene_id = next_scene.unwrap_or_else(|| window.scene_id.clone());
+        let mut updated_scenario: Option<ScenarioGraph> = None;
+        let mut advanced_to_act: Option<u8> = None;
+        let mut leveled_up_users: Vec<UserId> = Vec::new();
+        let mut effective_finale_finished = finale_finished;
+        // Multi-act lazy continuation: if Act N < total_acts concludes without defeat, advance to Act N+1!
+        let finished_with_defeat = all_events.iter().any(|(ev, _)| {
+            matches!(
+                ev,
+                GameEvent::CampaignFinished { outcome, .. } if outcome == "defeat"
+            )
+        });
+        if finale_finished && !finished_with_defeat && scenario.current_act < scenario.total_acts {
+            let next_act = scenario.current_act.saturating_add(1);
+            let mut next_scen = scenario.clone();
+            let party_level = dirty_sheets
+                .iter()
+                .map(|s| s.level)
+                .max()
+                .unwrap_or(1)
+                .min(3);
+            let entry_id = crate::v012::append_fallback_next_act(
+                &mut next_scen,
+                next_act,
+                &window.scene_id,
+                party_level,
+            );
+            raw_next_scene_id.clone_from(&entry_id.0);
+            projection.current_act = next_act;
+            projection.front_clock_current = next_scen.front.current;
+            for &uid in campaign.members.keys() {
+                if !projection.pending_level_ups.contains(&uid) {
+                    projection.pending_level_ups.push(uid);
+                }
+                leveled_up_users.push(uid);
+            }
+            state_changes.push(format!(
+                "Акт {next_act} начинается! Героям доступно повышение уровня (выберите перк кнопками ниже)."
+            ));
+            // Drop the intermediate CampaignFinished event because the multi-act saga continues.
+            all_events.retain(|(ev, _)| !matches!(ev, GameEvent::CampaignFinished { .. }));
+            updated_scenario = Some(next_scen);
+            advanced_to_act = Some(next_act);
+            effective_finale_finished = false;
+        }
+        let active_scenario = updated_scenario.as_ref().unwrap_or(&scenario);
+        let next_scene_id = if active_scenario
             .scenes
             .contains_key(&SceneId(raw_next_scene_id.clone()))
         {
@@ -2430,11 +2556,25 @@ impl TurnCoordinator {
             );
             window.scene_id.clone()
         };
-        let next_scene_intro = scenario
+        let next_scene_intro = active_scenario
             .scenes
             .get(&SceneId(next_scene_id.clone()))
             .filter(|node| next_scene_id != window.scene_id && !node.player_intro.is_empty())
             .map(|node| node.player_intro.clone());
+
+        // Sync O(1) campaign projection for next turn.
+        crate::v012::sync_projection_for_scene(&mut projection, active_scenario, &next_scene_id);
+        projection.aided_users.clear();
+        projection.complications_pending = 0;
+        if let Some((ev_clock, _)) = all_events
+            .iter()
+            .rev()
+            .find(|(e, _)| matches!(e, GameEvent::ClockAdvanced { .. }))
+            && let GameEvent::ClockAdvanced { new_value, .. } = ev_clock
+        {
+            projection.front_clock_current = *new_value;
+        }
+        crate::v012::push_recent_narration(&mut projection, &narration);
 
         // Atomic turn commit with CAS reload on Campaign VersionConflict (fixes P0-1 /join race!)
         // AND transactional outbox insertion so a crash between commit and send never loses narration.
@@ -2488,14 +2628,15 @@ impl TurnCoordinator {
             let all_heroes_down =
                 !merged_chars.is_empty() && merged_chars.values().all(|s| s.hp_current <= 0);
             let hit_max_windows = !used_vote_extension
-                && scenario.max_windows > 0
-                && fresh_campaign.turn.0 >= u32::from(scenario.max_windows);
-            let is_campaign_finished =
-                (current_is_finale && finale_finished) || all_heroes_down || hit_max_windows;
+                && active_scenario.max_windows > 0
+                && fresh_campaign.turn.0 >= u32::from(active_scenario.max_windows);
+            let is_campaign_finished = (current_is_finale && effective_finale_finished)
+                || all_heroes_down
+                || hit_max_windows;
 
             let mut attempt_narration = narration.clone();
             let mut attempt_events = all_events.clone();
-            if is_campaign_finished && all_heroes_down && !finale_finished {
+            if is_campaign_finished && all_heroes_down && !effective_finale_finished {
                 attempt_narration
                     .push_str("\n\nВсе герои пали без сознания. Приключение завершено.");
                 attempt_events.push((
@@ -2508,7 +2649,7 @@ impl TurnCoordinator {
                 ));
             } else if is_campaign_finished
                 && hit_max_windows
-                && !finale_finished
+                && !effective_finale_finished
                 && !all_heroes_down
             {
                 attempt_narration
@@ -2524,7 +2665,7 @@ impl TurnCoordinator {
             }
 
             let next_window = if !is_campaign_finished
-                && let Some(node) = scenario.scenes.get(&SceneId(next_scene_id.clone()))
+                && let Some(node) = active_scenario.scenes.get(&SceneId(next_scene_id.clone()))
             {
                 let requires_vote = node.edges.iter().any(|edge| edge.requires_vote);
                 let mut slots: BTreeMap<UserId, PlayerSlotState> = fresh_campaign
@@ -2621,6 +2762,9 @@ impl TurnCoordinator {
                 },
                 summary: Some(summary.clone()),
                 outbox_delivery_id: Some(delivery_id.clone()),
+                delivered_secrets: delivered_secrets.clone(),
+                leveled_up_users: leveled_up_users.clone(),
+                advanced_to_act,
             };
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
@@ -2649,7 +2793,8 @@ impl TurnCoordinator {
                     characters: merged_chars,
                 }),
                 episode_summary: Some(summary.clone()),
-                updated_scenario: None,
+                updated_scenario: updated_scenario.clone(),
+                updated_projection: Some(projection.clone()),
                 outbox_delivery,
                 advance_turn: !used_vote_extension,
             };
@@ -2689,6 +2834,9 @@ impl TurnCoordinator {
             },
             summary: Some(summary),
             outbox_delivery_id: committed_delivery_id,
+            delivered_secrets,
+            leveled_up_users,
+            advanced_to_act,
         })
     }
 
@@ -2729,7 +2877,7 @@ impl TurnCoordinator {
         (narration, destination, entries)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn dm_resolution_loop(
         &self,
         scenario: &ScenarioGraph,
@@ -2738,6 +2886,9 @@ impl TurnCoordinator {
         roll_summaries: &[String],
         prev_summary: Option<&EpisodeSummary>,
         state_changes: &mut Vec<String>,
+        projection: &mut dnd_domain::model::CampaignProjection,
+        delivered_secrets: &mut Vec<crate::v012::SecretStub>,
+        now_ms: u64,
     ) -> Result<
         (
             String,
@@ -2768,7 +2919,7 @@ impl TurnCoordinator {
             &past_events,
             prev_summary,
         );
-        let system = Self::dm_system_prompt(
+        let mut system = Self::dm_system_prompt(
             scenario,
             campaign.settings.ruleset,
             &window.scene_id,
@@ -2778,6 +2929,11 @@ impl TurnCoordinator {
             clock_state.as_ref(),
             &hook_states,
         );
+        let proj_ctx = crate::v012::format_projection_for_dm(projection, &heroes);
+        if !proj_ctx.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&proj_ctx);
+        }
         let mut messages = vec![ChatMessage {
             role: "system".into(),
             content: system,
@@ -2819,6 +2975,7 @@ impl TurnCoordinator {
         let mut entries: Vec<EpistemicEntry> = Vec::new();
         let mut finale_finished = false;
         let mut clock_maxed_in_finale = false;
+        let mut enemy_attacked_this_turn = false;
 
         for _step in 0..MAX_DM_STEPS {
             let response = self
@@ -2879,6 +3036,9 @@ impl TurnCoordinator {
                         sheet.hp_current = i32::try_from(hp).unwrap_or(sheet.hp_current);
                         let new_hp = sheet.hp_current;
                         let actual_delta = new_hp - old_hp;
+                        if actual_delta < 0 {
+                            enemy_attacked_this_turn = true;
+                        }
                         if actual_delta != 0 {
                             state_changes.push(format!(
                                 "{}: HP {old_hp} -> {new_hp}/{} ({actual_delta:+})",
@@ -3482,6 +3642,435 @@ impl TurnCoordinator {
                         ));
                         messages.push(tool_message(call, &json!({ "ok": true })));
                     }
+                    "damage_enemy" => {
+                        let Some(enemy_id) = call.arguments.get("enemy_id").and_then(Value::as_str)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "enemy_id required" })));
+                            continue;
+                        };
+                        let raw_dmg = call
+                            .arguments
+                            .get("damage")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let dmg = i32::try_from(raw_dmg.clamp(1, 100)).unwrap_or(1);
+                        let Some(enemy) = projection
+                            .active_enemies
+                            .iter_mut()
+                            .find(|e| e.id == enemy_id && e.is_alive())
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "living enemy not found" }),
+                            ));
+                            continue;
+                        };
+                        let (notes, evs) =
+                            crate::v012::apply_damage_to_enemy(enemy, dmg, &campaign.id);
+                        state_changes.extend(notes);
+                        pending_events.extend(evs);
+                        messages.push(tool_message(
+                            call,
+                            &json!({
+                                "ok": true,
+                                "hp_current": enemy.hp_current,
+                                "defeated": enemy.defeated,
+                                "phase": enemy.phase,
+                            }),
+                        ));
+                    }
+                    "enemy_attack" => {
+                        let Some(enemy_id) = call.arguments.get("enemy_id").and_then(Value::as_str)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "enemy_id required" })));
+                            continue;
+                        };
+                        let Ok(target_uid) = arg_user_field(call, "target_user_id") else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "invalid target_user_id" }),
+                            ));
+                            continue;
+                        };
+                        let Some(enemy) = projection
+                            .active_enemies
+                            .iter()
+                            .find(|e| e.id == enemy_id && e.is_alive())
+                            .cloned()
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "living enemy not found" }),
+                            ));
+                            continue;
+                        };
+                        let Some(sheet) = buffered_heroes.get_mut(&target_uid) else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "target hero not found" }),
+                            ));
+                            continue;
+                        };
+                        let mut rng = rand::rng();
+                        let (line, evs) = crate::v012::apply_enemy_attack_to_hero(
+                            &enemy,
+                            sheet,
+                            &campaign.id,
+                            &mut rng,
+                        );
+                        dirty_heroes.insert(target_uid);
+                        enemy_attacked_this_turn = true;
+                        state_changes.push(line.clone());
+                        pending_events.extend(evs);
+                        messages.push(tool_message(
+                            call,
+                            &json!({
+                                "ok": true,
+                                "summary": line,
+                                "target_hp": sheet.hp_current,
+                            }),
+                        ));
+                    }
+                    "telegraph_boss_attack" => {
+                        let Some(enemy_id) = call.arguments.get("enemy_id").and_then(Value::as_str)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "enemy_id required" })));
+                            continue;
+                        };
+                        let name = call
+                            .arguments
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Тяжелый удар");
+                        let formula = call
+                            .arguments
+                            .get("damage_formula")
+                            .and_then(Value::as_str)
+                            .unwrap_or("2d6");
+                        let save_ab = call
+                            .arguments
+                            .get("save_ability")
+                            .and_then(Value::as_str)
+                            .and_then(crate::v012::parse_ability_short)
+                            .unwrap_or(Ability::Dex);
+                        let save_dc = u8::try_from(
+                            call.arguments
+                                .get("save_dc")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(13)
+                                .clamp(8, 22),
+                        )
+                        .unwrap_or(13);
+                        let desc = call
+                            .arguments
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if DiceExpression::parse(formula).is_err() {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "invalid damage_formula" }),
+                            ));
+                            continue;
+                        }
+                        let Some(enemy) = projection
+                            .active_enemies
+                            .iter_mut()
+                            .find(|e| e.id == enemy_id && e.is_alive())
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "living enemy not found" }),
+                            ));
+                            continue;
+                        };
+                        enemy.telegraphed_attack = Some(dnd_domain::scenario::TelegraphedAttack {
+                            name: truncate_chars(&sanitize_prompt_data(name), 60),
+                            damage_formula: formula.to_owned(),
+                            save_ability: save_ab,
+                            save_dc,
+                            description: truncate_chars(&sanitize_prompt_data(desc), 160),
+                        });
+                        state_changes.push(format!(
+                            "{} готовит «{}» (DC {} {:?})!",
+                            enemy.name, name, save_dc, save_ab
+                        ));
+                        messages.push(tool_message(call, &json!({ "ok": true })));
+                    }
+                    "resolve_telegraphed_attack" => {
+                        let Some(enemy_id) = call.arguments.get("enemy_id").and_then(Value::as_str)
+                        else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "enemy_id required" })));
+                            continue;
+                        };
+                        let Some(enemy) = projection
+                            .active_enemies
+                            .iter_mut()
+                            .find(|e| e.id == enemy_id && e.is_alive())
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "living enemy not found" }),
+                            ));
+                            continue;
+                        };
+                        let mut rng = rand::rng();
+                        let hero_keys: Vec<UserId> = buffered_heroes.keys().copied().collect();
+                        let mut refs: Vec<&mut CharacterSheet> =
+                            buffered_heroes.values_mut().collect();
+                        if let Some((notes, evs)) = crate::v012::apply_telegraphed_to_heroes(
+                            enemy,
+                            &mut refs,
+                            &campaign.id,
+                            &mut rng,
+                        ) {
+                            enemy_attacked_this_turn = true;
+                            for uid in hero_keys {
+                                dirty_heroes.insert(uid);
+                            }
+                            state_changes.extend(notes);
+                            pending_events.extend(evs);
+                            messages.push(tool_message(call, &json!({ "ok": true })));
+                        } else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "no telegraphed attack active" }),
+                            ));
+                        }
+                    }
+                    "spend_spell_slot" => {
+                        let Ok(user) = arg_user(call) else {
+                            messages.push(tool_message(call, &json!({ "error": "invalid user" })));
+                            continue;
+                        };
+                        let level = u8::try_from(
+                            call.arguments
+                                .get("slot_level")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1)
+                                .clamp(1, 9),
+                        )
+                        .unwrap_or(1);
+                        let Some(sheet) = buffered_heroes.get_mut(&user) else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "character not found" }),
+                            ));
+                            continue;
+                        };
+                        if let Some(tier) = sheet
+                            .spell_slots
+                            .iter_mut()
+                            .find(|t| t.level == level && t.used < t.total)
+                        {
+                            tier.used += 1;
+                            let rem = tier.total.saturating_sub(tier.used);
+                            dirty_heroes.insert(user);
+                            pending_events.push(GameEvent::SpellSlotSpent {
+                                campaign_id: campaign.id.clone(),
+                                character: sheet.id.clone(),
+                                slot_level: level,
+                                remaining: rem,
+                            });
+                            state_changes.push(format!(
+                                "{}: потрачена ячейка {} круга (осталось {})",
+                                sheet.name, level, rem
+                            ));
+                            messages
+                                .push(tool_message(call, &json!({ "ok": true, "remaining": rem })));
+                        } else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "no spell slots left" }),
+                            ));
+                        }
+                    }
+                    "advance_scene_track" => {
+                        let delta = i16::try_from(
+                            call.arguments
+                                .get("delta")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .clamp(-3, 3),
+                        )
+                        .unwrap_or(0);
+                        let reason = call
+                            .arguments
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if let Some(track) = projection.active_track.as_mut() {
+                            let next =
+                                (i16::from(track.current) + delta).clamp(0, i16::from(track.max));
+                            track.current = u8::try_from(next).unwrap_or(track.current);
+                            state_changes.push(format!(
+                                "{} «{}»: {}/{} ({})",
+                                track.kind.label_ru(),
+                                track.label,
+                                track.current,
+                                track.max,
+                                sanitize_prompt_data(reason)
+                            ));
+                            pending_events.push(GameEvent::SceneTrackUpdated {
+                                campaign_id: campaign.id.clone(),
+                                kind: track.kind,
+                                label: track.label.clone(),
+                                current: track.current,
+                                max: track.max,
+                            });
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "ok": true, "current": track.current, "max": track.max }),
+                            ));
+                        } else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "no active scene track" }),
+                            ));
+                        }
+                    }
+                    "use_heist_flashback" => {
+                        let desc = call
+                            .arguments
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if let Some(track) = projection.active_track.as_mut()
+                            && track.flashbacks_left > 0
+                        {
+                            track.flashbacks_left -= 1;
+                            let safe = truncate_chars(&sanitize_prompt_data(desc), 160);
+                            state_changes.push(format!(
+                                "Флешбек (осталось {}): {safe}",
+                                track.flashbacks_left
+                            ));
+                            entries.push(EpistemicEntry::new(
+                                Uuid::new_v4().to_string(),
+                                campaign.id.clone(),
+                                EpistemicStatus::ObservedFact,
+                                format!("Флешбек: {safe}"),
+                                campaign.turn,
+                            ));
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "ok": true, "flashbacks_left": track.flashbacks_left }),
+                            ));
+                        } else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "no flashbacks left" }),
+                            ));
+                        }
+                    }
+                    "adjust_faction" => {
+                        let Some(fid) = call.arguments.get("faction_id").and_then(Value::as_str)
+                        else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "faction_id required" }),
+                            ));
+                            continue;
+                        };
+                        let delta = i8::try_from(
+                            call.arguments
+                                .get("delta")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0)
+                                .clamp(-2, 2),
+                        )
+                        .unwrap_or(0);
+                        let reason = truncate_chars(
+                            &sanitize_prompt_data(
+                                call.arguments
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            ),
+                            120,
+                        );
+                        if let Some(fac) = projection.factions.iter_mut().find(|f| f.id == fid) {
+                            fac.score = fac.score.saturating_add(delta).clamp(-3, 3);
+                            state_changes.push(format!(
+                                "Фракция «{}»: {:+} ({})",
+                                fac.name, fac.score, reason
+                            ));
+                            pending_events.push(GameEvent::FactionChanged {
+                                campaign_id: campaign.id.clone(),
+                                faction_id: fac.id.clone(),
+                                new_score: fac.score,
+                                reason,
+                            });
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "ok": true, "score": fac.score }),
+                            ));
+                        } else {
+                            messages
+                                .push(tool_message(call, &json!({ "error": "faction not found" })));
+                        }
+                    }
+                    "send_secret" => {
+                        let Ok(recipient_uid) = arg_user_field(call, "recipient_user_id") else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "invalid recipient_user_id" }),
+                            ));
+                            continue;
+                        };
+                        let title = truncate_chars(
+                            &sanitize_prompt_data(
+                                call.arguments
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Личное наблюдение"),
+                            ),
+                            48,
+                        );
+                        let body = truncate_chars(
+                            &sanitize_prompt_data(
+                                call.arguments
+                                    .get("body")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            ),
+                            800,
+                        );
+                        if body.is_empty() {
+                            messages.push(tool_message(call, &json!({ "error": "body required" })));
+                            continue;
+                        }
+                        let Some(recipient_sheet) = buffered_heroes.get(&recipient_uid) else {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "recipient hero not found" }),
+                            ));
+                            continue;
+                        };
+                        match self
+                            .create_party_secret(&campaign.id, recipient_sheet, title, body, now_ms)
+                            .await
+                        {
+                            Ok((stub, ev)) => {
+                                state_changes.push(format!(
+                                    "{} получает личную тайну: «{}»",
+                                    stub.recipient_name, stub.title
+                                ));
+                                pending_events.push(ev);
+                                delivered_secrets.push(stub);
+                                messages.push(tool_message(call, &json!({ "ok": true, "note": "Не раскрывай текст тайны в общем ответе." })));
+                            }
+                            Err(err) => {
+                                messages
+                                    .push(tool_message(call, &json!({ "error": err.to_string() })));
+                            }
+                        }
+                    }
                     "advance_clock" => {
                         let Some(reason) = call
                             .arguments
@@ -3718,6 +4307,44 @@ impl TurnCoordinator {
                 } else {
                     narration_parts.push("Ход завершен, события сцены зафиксированы.".to_owned());
                 }
+            }
+        }
+        // Side Initiative counterattack: if living enemies remain in a Combat/BossFinale scene
+        // and the DM did not trigger any enemy attack this turn, execute one deterministic AC-checked strike.
+        let in_combat = scenario
+            .scenes
+            .get(&SceneId(window.scene_id.clone()))
+            .is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    dnd_domain::scenario::SceneKind::Combat
+                        | dnd_domain::scenario::SceneKind::BossFinale
+                )
+            });
+        if in_combat
+            && !enemy_attacked_this_turn
+            && !finale_finished
+            && next_scene.is_none()
+            && let Some(enemy) = projection
+                .active_enemies
+                .iter()
+                .find(|e| e.is_alive())
+                .cloned()
+        {
+            let target_uid = buffered_heroes
+                .values()
+                .filter(|h| h.hp_current > 0)
+                .max_by_key(|h| h.hp_current)
+                .map(|h| h.owner);
+            if let Some(uid) = target_uid
+                && let Some(sheet) = buffered_heroes.get_mut(&uid)
+            {
+                let mut rng = rand::rng();
+                let (line, evs) =
+                    crate::v012::apply_enemy_attack_to_hero(&enemy, sheet, &campaign.id, &mut rng);
+                dirty_heroes.insert(uid);
+                state_changes.push(line);
+                pending_events.extend(evs);
             }
         }
         let narration = narration_parts.join("\n\n");
@@ -4796,6 +5423,10 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
             clues,
             edges,
             no_vote_world_event: None,
+            kind: dnd_domain::scenario::SceneKind::Explore,
+            enemies: Vec::new(),
+            act: 1,
+            track: None,
         };
         scenes.insert(scene_id, node);
     }
@@ -4817,6 +5448,10 @@ fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
         pregens,
         concept: None,
         story_hooks,
+        mode: dnd_domain::model::CampaignMode::Oneshot,
+        total_acts: 1,
+        current_act: 1,
+        factions: Vec::new(),
     };
     graph.validate_generated().map_err(|errors| {
         errors
@@ -4902,7 +5537,7 @@ fn answer_question_tool() -> ToolDefinition {
 
 #[allow(clippy::too_many_lines)]
 fn dm_tools() -> Vec<ToolDefinition> {
-    vec![
+    let base = vec![
         ToolDefinition {
             name: "change_hp".into(),
             description: "Изменить текущее HP персонажа.".into(),
@@ -5018,7 +5653,10 @@ fn dm_tools() -> Vec<ToolDefinition> {
         },
         advance_clock_tool(),
         finish_campaign_tool(),
-    ]
+    ];
+    let mut all = base;
+    all.extend(crate::v012::v012_dm_tools());
+    all
 }
 
 fn ability_modifiers_line(sheet: &CharacterSheet) -> String {
@@ -5864,6 +6502,14 @@ fn arg_user(call: &ToolCall) -> Result<UserId, EngineError> {
         .or_else(|| call.arguments.get("user_id").and_then(parse_user_id_value))
         .map(UserId)
         .ok_or_else(|| EngineError::InvalidToolArgs(format!("{}: user required", call.id)))
+}
+
+fn arg_user_field(call: &ToolCall, field: &str) -> Result<UserId, EngineError> {
+    call.arguments
+        .get(field)
+        .and_then(parse_user_id_value)
+        .map(UserId)
+        .ok_or_else(|| EngineError::InvalidToolArgs(format!("{}: {field} required", call.id)))
 }
 
 fn tool_message(call: &ToolCall, content: &Value) -> ChatMessage {
@@ -6855,6 +7501,7 @@ mod tests {
                 locale: Locale::Ru,
                 show_en_terms_hint: false,
                 window_preset: WindowPreset::Standard12h,
+                campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
             },
             owner,
             members,

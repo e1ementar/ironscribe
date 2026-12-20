@@ -866,6 +866,10 @@ mod tests {
                 clues: Vec::new(),
                 edges: Vec::new(),
                 no_vote_world_event: None,
+                kind: dnd_domain::scenario::SceneKind::Explore,
+                enemies: Vec::new(),
+                act: 1,
+                track: None,
             },
         );
         ScenarioGraph {
@@ -887,6 +891,10 @@ mod tests {
                 ..ScenarioConcept::default()
             }),
             story_hooks: Vec::new(),
+            mode: dnd_domain::model::CampaignMode::Oneshot,
+            total_acts: 1,
+            current_act: 1,
+            factions: Vec::new(),
         }
     }
 

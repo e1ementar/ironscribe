@@ -11,7 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
-use dnd_domain::model::{Campaign, CampaignId, CharacterSheet, UserId};
+use dnd_domain::model::{
+    Campaign, CampaignId, CampaignMode, CampaignProjection, CharacterSheet, PartySecret, UserId,
+};
 use dnd_domain::window::{ActionWindow, WindowId, WindowKind, WindowStatus};
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +109,7 @@ pub struct LlmUsageRecord {
     pub est_cost_micros: i64,
 }
 
-/// Per-chat service settings (message cleanup TTL and release changelog announcements).
+/// Per-chat service settings (message cleanup TTL, release changelog announcements, role tags).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSettings {
     /// Auto-delete TTL in seconds for service messages (`0` disables auto-cleanup).
@@ -116,6 +118,9 @@ pub struct ChatSettings {
     pub changelog_enabled: bool,
     /// Last release version announced to this chat, if any.
     pub last_announced_version: Option<String>,
+    /// Whether opt-in Bot API 9.5+/10.5 member role tags are enabled for this chat.
+    #[serde(default)]
+    pub tags_enabled: bool,
 }
 
 impl Default for ChatSettings {
@@ -124,8 +129,56 @@ impl Default for ChatSettings {
             auto_cleanup_secs: 300,
             changelog_enabled: true,
             last_announced_version: None,
+            tags_enabled: false,
         }
     }
+}
+
+/// Saved original member tag and active role tag for restoring tags on `/tags off` or campaign end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMemberTagRecord {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub original_tag: Option<String>,
+    pub active_role_tag: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Idempotent Telegram Stars (`XTR`) payment record keyed on `telegram_payment_charge_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarPaymentRecord {
+    pub telegram_payment_charge_id: String,
+    pub user_id: i64,
+    pub chat_id: i64,
+    pub product_kind: String,
+    pub amount_xtr: i32,
+    pub payload: String,
+    pub refunded: bool,
+    pub created_at_ms: u64,
+}
+
+/// Per-chat purchased multi-act adventure credits and optional patron timestamp.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEntitlements {
+    pub chat_id: i64,
+    pub evening_credits: i32,
+    pub saga_credits: i32,
+    pub patron_until_ms: Option<u64>,
+    pub updated_at_ms: u64,
+}
+
+/// Encrypted BYOK OpenAI-compatible provider config scoped to one chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatByokRecord {
+    pub chat_id: i64,
+    /// Original `chat_id` used to build the encryption AAD (preserved across supergroup migration).
+    pub aad_chat_id: i64,
+    pub owner_user_id: i64,
+    pub base_url: String,
+    pub model_dm: String,
+    pub model_router: Option<String>,
+    pub encrypted_api_key: String,
+    pub updated_at_ms: u64,
 }
 
 /// An outgoing message queued for delivery to a chat (outbox row).
@@ -161,6 +214,7 @@ pub struct TurnCommit {
     pub snapshot: Option<TurnSnapshot>,
     pub episode_summary: Option<EpisodeSummary>,
     pub updated_scenario: Option<dnd_domain::scenario::ScenarioGraph>,
+    pub updated_projection: Option<CampaignProjection>,
     pub outbox_delivery: Option<PendingDelivery>,
     pub advance_turn: bool,
 }
@@ -387,6 +441,35 @@ pub trait Storage: Send + Sync {
     ) -> Result<Vec<dnd_domain::scenario::ScenarioGraph>>;
     async fn record_llm_usage(&self, rec: &LlmUsageRecord) -> Result<()>;
     async fn get_llm_usage_summary(&self, days: i64) -> Result<Vec<LlmUsageRecord>>;
+    async fn get_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<CampaignProjection>>;
+    async fn upsert_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+        projection: &CampaignProjection,
+        updated_at_ms: u64,
+    ) -> Result<()>;
+    async fn save_party_secret(&self, secret: &PartySecret) -> Result<()>;
+    async fn get_party_secret(&self, id: &str) -> Result<Option<PartySecret>>;
+    async fn list_party_secrets(&self, campaign_id: &CampaignId) -> Result<Vec<PartySecret>>;
+    async fn mark_party_secret_revealed(&self, id: &str) -> Result<()>;
+    async fn set_chat_tags_enabled(&self, chat_id: i64, enabled: bool) -> Result<()>;
+    async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> Result<()>;
+    async fn list_chat_member_tags(&self, chat_id: i64) -> Result<Vec<ChatMemberTagRecord>>;
+    async fn delete_chat_member_tag(&self, chat_id: i64, user_id: i64) -> Result<()>;
+    /// Atomically insert a Stars payment record keyed by `telegram_payment_charge_id` and grant
+    /// its credits. Returns `true` if newly recorded, `false` if already processed.
+    async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool>;
+    async fn mark_star_payment_refunded(&self, charge_id: &str) -> Result<()>;
+    async fn get_chat_entitlements(&self, chat_id: i64) -> Result<ChatEntitlements>;
+    async fn consume_chat_credit(&self, chat_id: i64, mode: CampaignMode) -> Result<bool>;
+    async fn count_chat_generated_oneshots_since(&self, chat_id: i64, since_ms: u64)
+    -> Result<i64>;
+    async fn upsert_chat_byok(&self, rec: &ChatByokRecord) -> Result<()>;
+    async fn get_chat_byok(&self, chat_id: i64) -> Result<Option<ChatByokRecord>>;
+    async fn delete_chat_byok(&self, chat_id: i64) -> Result<()>;
     /// Gracefully checkpoint (SQLite WAL truncate) and close database pools on shutdown.
     async fn close(&self) -> Result<()>;
 }

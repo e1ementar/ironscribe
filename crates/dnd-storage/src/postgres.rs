@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
 use dnd_domain::model::{
-    Campaign, CampaignId, CampaignRole, CampaignSettings, CharacterId, CharacterSheet, TurnNumber,
-    UserId,
+    Campaign, CampaignId, CampaignMode, CampaignProjection, CampaignRole, CampaignSettings,
+    CharacterId, CharacterSheet, PartySecret, TurnNumber, UserId,
 };
 use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowStatus};
 use sqlx::migrate::Migrator;
@@ -16,7 +16,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
 
 use crate::{
-    LlmUsageRecord, LoreHit, PendingDelivery, Result, Storage, StorageError, TurnCommit,
+    ChatByokRecord, ChatEntitlements, ChatMemberTagRecord, LlmUsageRecord, LoreHit,
+    PendingDelivery, Result, StarPaymentRecord, Storage, StorageError, TurnCommit,
     TurnCommitResult, UiCallback, parse_window_status, strip_nul_json, to_i32, to_i64, to_u64,
     validate_create_oneshot, validate_turn_commit, window_kind_str, window_status_str,
     window_write_error,
@@ -554,10 +555,10 @@ impl Storage for PostgresStorage {
             "INSERT INTO bot_chats
                 (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms,
                  turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                 last_announced_version, changelog_thread_id)
+                 last_announced_version, changelog_thread_id, tags_enabled)
              SELECT $2, 'supergroup', title, 'active', added_at_ms, last_activity_ms, NULL,
                     turns_count, rolls_count, commands_count, auto_cleanup_secs, changelog_enabled,
-                    last_announced_version, changelog_thread_id
+                    last_announced_version, changelog_thread_id, tags_enabled
                FROM bot_chats
               WHERE chat_id = $1
              ON CONFLICT (chat_id) DO UPDATE SET
@@ -571,7 +572,8 @@ impl Storage for PostgresStorage {
                 auto_cleanup_secs = EXCLUDED.auto_cleanup_secs,
                 changelog_enabled = EXCLUDED.changelog_enabled,
                 last_announced_version = COALESCE(bot_chats.last_announced_version, EXCLUDED.last_announced_version),
-                changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id)",
+                changelog_thread_id = COALESCE(bot_chats.changelog_thread_id, EXCLUDED.changelog_thread_id),
+                tags_enabled = bot_chats.tags_enabled OR EXCLUDED.tags_enabled",
         )
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -585,6 +587,67 @@ impl Storage for PostgresStorage {
         sqlx::query("UPDATE pending_deliveries SET chat_id = $2 WHERE chat_id = $1")
             .bind(old_chat_id)
             .bind(new_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("UPDATE star_payments SET chat_id = $2 WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .bind(new_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO chat_member_tags
+                (chat_id, user_id, original_tag, active_role_tag, updated_at_ms)
+             SELECT $2, user_id, original_tag, active_role_tag, updated_at_ms
+               FROM chat_member_tags
+              WHERE chat_id = $1
+             ON CONFLICT (chat_id, user_id) DO NOTHING",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM chat_member_tags WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO chat_entitlements
+                (chat_id, evening_credits, saga_credits, patron_until_ms, updated_at_ms)
+             SELECT $2, evening_credits, saga_credits, patron_until_ms, updated_at_ms
+               FROM chat_entitlements
+              WHERE chat_id = $1
+             ON CONFLICT (chat_id) DO UPDATE SET
+                evening_credits = chat_entitlements.evening_credits + EXCLUDED.evening_credits,
+                saga_credits = chat_entitlements.saga_credits + EXCLUDED.saga_credits,
+                patron_until_ms = NULLIF(GREATEST(COALESCE(chat_entitlements.patron_until_ms, 0), COALESCE(EXCLUDED.patron_until_ms, 0)), 0),
+                updated_at_ms = GREATEST(chat_entitlements.updated_at_ms, EXCLUDED.updated_at_ms)",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM chat_entitlements WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "INSERT INTO chat_byok_keys
+                (chat_id, aad_chat_id, owner_user_id, base_url, model_dm, model_router, encrypted_api_key, updated_at_ms)
+             SELECT $2, aad_chat_id, owner_user_id, base_url, model_dm, model_router, encrypted_api_key, updated_at_ms
+               FROM chat_byok_keys
+              WHERE chat_id = $1
+             ON CONFLICT (chat_id) DO NOTHING",
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM chat_byok_keys WHERE chat_id = $1")
+            .bind(old_chat_id)
             .execute(&mut *tx)
             .await?;
 
@@ -754,6 +817,22 @@ impl Storage for PostgresStorage {
             .bind(&scenario.id)
             .bind(i64::from(scenario.version))
             .bind(safe_json(scenario)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        if let Some(projection) = &commit.updated_projection {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            sqlx::query(
+                "INSERT INTO campaign_projections (campaign_id, state_json, updated_at_ms)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (campaign_id) DO UPDATE SET
+                    state_json = EXCLUDED.state_json,
+                    updated_at_ms = EXCLUDED.updated_at_ms",
+            )
+            .bind(&commit.campaign_id.0)
+            .bind(serde_json::to_string(projection)?)
+            .bind(now_ms)
             .execute(&mut *tx)
             .await?;
         }
@@ -1746,9 +1825,10 @@ impl Storage for PostgresStorage {
             auto_cleanup_secs: i32,
             changelog_enabled: bool,
             last_announced_version: Option<String>,
+            tags_enabled: bool,
         }
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version
+            "SELECT auto_cleanup_secs, changelog_enabled, last_announced_version, tags_enabled
                FROM bot_chats
               WHERE chat_id = $1",
         )
@@ -1760,6 +1840,7 @@ impl Storage for PostgresStorage {
                 auto_cleanup_secs: u64::try_from(r.auto_cleanup_secs).unwrap_or(300),
                 changelog_enabled: r.changelog_enabled,
                 last_announced_version: r.last_announced_version,
+                tags_enabled: r.tags_enabled,
             },
             None => crate::ChatSettings::default(),
         })
@@ -2173,6 +2254,408 @@ impl Storage for PostgresStorage {
         Ok(rows.into_iter().map(LlmUsageRow::into_domain).collect())
     }
 
+    async fn get_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Option<CampaignProjection>> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT state_json FROM campaign_projections WHERE campaign_id = $1",
+        )
+        .bind(&campaign_id.0)
+        .fetch_optional(&self.pool)
+        .await?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StorageError::from))
+            .transpose()
+    }
+
+    async fn upsert_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+        projection: &CampaignProjection,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO campaign_projections (campaign_id, state_json, updated_at_ms)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (campaign_id) DO UPDATE SET
+                state_json = EXCLUDED.state_json,
+                updated_at_ms = EXCLUDED.updated_at_ms",
+        )
+        .bind(&campaign_id.0)
+        .bind(serde_json::to_string(projection)?)
+        .bind(to_i64(updated_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn save_party_secret(&self, secret: &PartySecret) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO party_secrets
+                (id, campaign_id, recipient_user_id, title, body, revealed_to_party, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE SET
+                title = EXCLUDED.title,
+                body = EXCLUDED.body,
+                revealed_to_party = EXCLUDED.revealed_to_party",
+        )
+        .bind(&secret.id)
+        .bind(&secret.campaign_id.0)
+        .bind(secret.recipient_user_id.0)
+        .bind(&secret.title)
+        .bind(&secret.body)
+        .bind(secret.revealed_to_party)
+        .bind(to_i64(secret.created_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_party_secret(&self, id: &str) -> Result<Option<PartySecret>> {
+        #[derive(sqlx::FromRow)]
+        struct SecretRow {
+            id: String,
+            campaign_id: String,
+            recipient_user_id: i64,
+            title: String,
+            body: String,
+            revealed_to_party: bool,
+            created_at_ms: i64,
+        }
+        let row = sqlx::query_as::<_, SecretRow>(
+            "SELECT id, campaign_id, recipient_user_id, title, body, revealed_to_party, created_at_ms
+               FROM party_secrets
+              WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| PartySecret {
+            id: r.id,
+            campaign_id: CampaignId(r.campaign_id),
+            recipient_user_id: UserId(r.recipient_user_id),
+            title: r.title,
+            body: r.body,
+            revealed_to_party: r.revealed_to_party,
+            created_at_ms: to_u64(r.created_at_ms).unwrap_or(0),
+        }))
+    }
+
+    async fn list_party_secrets(&self, campaign_id: &CampaignId) -> Result<Vec<PartySecret>> {
+        #[derive(sqlx::FromRow)]
+        struct SecretRow {
+            id: String,
+            campaign_id: String,
+            recipient_user_id: i64,
+            title: String,
+            body: String,
+            revealed_to_party: bool,
+            created_at_ms: i64,
+        }
+        let rows = sqlx::query_as::<_, SecretRow>(
+            "SELECT id, campaign_id, recipient_user_id, title, body, revealed_to_party, created_at_ms
+               FROM party_secrets
+              WHERE campaign_id = $1
+              ORDER BY created_at_ms ASC",
+        )
+        .bind(&campaign_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PartySecret {
+                id: r.id,
+                campaign_id: CampaignId(r.campaign_id),
+                recipient_user_id: UserId(r.recipient_user_id),
+                title: r.title,
+                body: r.body,
+                revealed_to_party: r.revealed_to_party,
+                created_at_ms: to_u64(r.created_at_ms).unwrap_or(0),
+            })
+            .collect())
+    }
+
+    async fn mark_party_secret_revealed(&self, id: &str) -> Result<()> {
+        sqlx::query("UPDATE party_secrets SET revealed_to_party = TRUE WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_chat_tags_enabled(&self, chat_id: i64, enabled: bool) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, tags_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3)
+             ON CONFLICT (chat_id) DO UPDATE SET tags_enabled = EXCLUDED.tags_enabled",
+        )
+        .bind(chat_id)
+        .bind(now)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_member_tags (chat_id, user_id, original_tag, active_role_tag, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                active_role_tag = EXCLUDED.active_role_tag,
+                updated_at_ms = EXCLUDED.updated_at_ms",
+        )
+        .bind(rec.chat_id)
+        .bind(rec.user_id)
+        .bind(&rec.original_tag)
+        .bind(&rec.active_role_tag)
+        .bind(to_i64(rec.updated_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_chat_member_tags(&self, chat_id: i64) -> Result<Vec<ChatMemberTagRecord>> {
+        #[derive(sqlx::FromRow)]
+        struct TagRow {
+            chat_id: i64,
+            user_id: i64,
+            original_tag: Option<String>,
+            active_role_tag: Option<String>,
+            updated_at_ms: i64,
+        }
+        let rows = sqlx::query_as::<_, TagRow>(
+            "SELECT chat_id, user_id, original_tag, active_role_tag, updated_at_ms
+               FROM chat_member_tags
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ChatMemberTagRecord {
+                chat_id: r.chat_id,
+                user_id: r.user_id,
+                original_tag: r.original_tag,
+                active_role_tag: r.active_role_tag,
+                updated_at_ms: to_u64(r.updated_at_ms).unwrap_or(0),
+            })
+            .collect())
+    }
+
+    async fn delete_chat_member_tag(&self, chat_id: i64, user_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM chat_member_tags WHERE chat_id = $1 AND user_id = $2")
+            .bind(chat_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query(
+            "INSERT INTO star_payments
+                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
+        )
+        .bind(&payment.telegram_payment_charge_id)
+        .bind(payment.user_id)
+        .bind(payment.chat_id)
+        .bind(&payment.product_kind)
+        .bind(payment.amount_xtr)
+        .bind(&payment.payload)
+        .bind(payment.refunded)
+        .bind(to_i64(payment.created_at_ms)?)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let (evening_delta, saga_delta) = match payment.product_kind.as_str() {
+            "evening_1" => (1_i32, 0_i32),
+            "evening_5" => (5_i32, 0_i32),
+            "saga_1" => (0_i32, 1_i32),
+            _ => (0_i32, 0_i32),
+        };
+        if evening_delta > 0 || saga_delta > 0 {
+            sqlx::query(
+                "INSERT INTO chat_entitlements (chat_id, evening_credits, saga_credits, patron_until_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, NULL, $4)
+                 ON CONFLICT (chat_id) DO UPDATE SET
+                    evening_credits = chat_entitlements.evening_credits + EXCLUDED.evening_credits,
+                    saga_credits = chat_entitlements.saga_credits + EXCLUDED.saga_credits,
+                    updated_at_ms = EXCLUDED.updated_at_ms",
+            )
+            .bind(payment.chat_id)
+            .bind(evening_delta)
+            .bind(saga_delta)
+            .bind(to_i64(payment.created_at_ms)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn mark_star_payment_refunded(&self, charge_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE star_payments SET refunded = TRUE WHERE telegram_payment_charge_id = $1",
+        )
+        .bind(charge_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_chat_entitlements(&self, chat_id: i64) -> Result<ChatEntitlements> {
+        #[derive(sqlx::FromRow)]
+        struct EntRow {
+            chat_id: i64,
+            evening_credits: i32,
+            saga_credits: i32,
+            patron_until_ms: Option<i64>,
+            updated_at_ms: i64,
+        }
+        let row = sqlx::query_as::<_, EntRow>(
+            "SELECT chat_id, evening_credits, saga_credits, patron_until_ms, updated_at_ms
+               FROM chat_entitlements
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => ChatEntitlements {
+                chat_id: r.chat_id,
+                evening_credits: r.evening_credits,
+                saga_credits: r.saga_credits,
+                patron_until_ms: r.patron_until_ms.and_then(|v| to_u64(v).ok()),
+                updated_at_ms: to_u64(r.updated_at_ms).unwrap_or(0),
+            },
+            None => ChatEntitlements {
+                chat_id,
+                ..ChatEntitlements::default()
+            },
+        })
+    }
+
+    async fn consume_chat_credit(&self, chat_id: i64, mode: CampaignMode) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let query = match mode {
+            CampaignMode::Oneshot => return Ok(true),
+            CampaignMode::Evening => {
+                "UPDATE chat_entitlements
+                    SET evening_credits = evening_credits - 1, updated_at_ms = $2
+                  WHERE chat_id = $1 AND evening_credits > 0"
+            }
+            CampaignMode::Saga => {
+                "UPDATE chat_entitlements
+                    SET saga_credits = saga_credits - 1, updated_at_ms = $2
+                  WHERE chat_id = $1 AND saga_credits > 0"
+            }
+        };
+        let res = sqlx::query(query)
+            .bind(chat_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn count_chat_generated_oneshots_since(
+        &self,
+        chat_id: i64,
+        since_ms: u64,
+    ) -> Result<i64> {
+        let cutoff = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(to_i64(since_ms)?)
+            .unwrap_or_else(chrono::Utc::now);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+               FROM campaign_scenarios cs
+               JOIN campaigns c ON c.id = cs.campaign_id
+              WHERE c.telegram_chat_id = $1
+                AND cs.scenario_id LIKE 'gen-%'
+                AND cs.created_at >= $2",
+        )
+        .bind(chat_id)
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    async fn upsert_chat_byok(&self, rec: &ChatByokRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_byok_keys
+                (chat_id, aad_chat_id, owner_user_id, base_url, model_dm, model_router, encrypted_api_key, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (chat_id) DO UPDATE SET
+                aad_chat_id = EXCLUDED.aad_chat_id,
+                owner_user_id = EXCLUDED.owner_user_id,
+                base_url = EXCLUDED.base_url,
+                model_dm = EXCLUDED.model_dm,
+                model_router = EXCLUDED.model_router,
+                encrypted_api_key = EXCLUDED.encrypted_api_key,
+                updated_at_ms = EXCLUDED.updated_at_ms",
+        )
+        .bind(rec.chat_id)
+        .bind(rec.aad_chat_id)
+        .bind(rec.owner_user_id)
+        .bind(&rec.base_url)
+        .bind(&rec.model_dm)
+        .bind(&rec.model_router)
+        .bind(&rec.encrypted_api_key)
+        .bind(to_i64(rec.updated_at_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_chat_byok(&self, chat_id: i64) -> Result<Option<ChatByokRecord>> {
+        #[derive(sqlx::FromRow)]
+        struct ByokRow {
+            chat_id: i64,
+            aad_chat_id: i64,
+            owner_user_id: i64,
+            base_url: String,
+            model_dm: String,
+            model_router: Option<String>,
+            encrypted_api_key: String,
+            updated_at_ms: i64,
+        }
+        let row = sqlx::query_as::<_, ByokRow>(
+            "SELECT chat_id, aad_chat_id, owner_user_id, base_url, model_dm, model_router, encrypted_api_key, updated_at_ms
+               FROM chat_byok_keys
+              WHERE chat_id = $1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| ChatByokRecord {
+            chat_id: r.chat_id,
+            aad_chat_id: r.aad_chat_id,
+            owner_user_id: r.owner_user_id,
+            base_url: r.base_url,
+            model_dm: r.model_dm,
+            model_router: r.model_router,
+            encrypted_api_key: r.encrypted_api_key,
+            updated_at_ms: to_u64(r.updated_at_ms).unwrap_or(0),
+        }))
+    }
+
+    async fn delete_chat_byok(&self, chat_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM chat_byok_keys WHERE chat_id = $1")
+            .bind(chat_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn close(&self) -> Result<()> {
         self.pool.close().await;
         Ok(())
@@ -2211,6 +2694,7 @@ mod tests {
                 locale: Locale::Ru,
                 show_en_terms_hint: false,
                 window_preset: dnd_domain::window::WindowPreset::Standard12h,
+                campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
             },
             owner: UserId(10),
             members: BTreeMap::from([(UserId(10), CampaignRole::Owner)]),

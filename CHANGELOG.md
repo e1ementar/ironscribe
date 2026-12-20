@@ -4,6 +4,23 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-20
+
+### Для пользователей
+
+- Полноценный бой и боссы: противники теперь бьют детерминированно по AC героя (с критами на 20 и промахами на 1), а финальные боссы переходят во вторую фазу при половине HP и заранее объявляют тяжелую атаку, от которой можно уклониться спасброском.
+- Классовые способности, помощь и спасение: у Воина, Плута, Жреца и Мага появились кнопки фирменных приемов и ячеек заклинаний (`●●○`) прямо в `/hero`. Союзникам можно помогать на преимущество и поднимать павших с 0 HP кнопкой под сценой.
+- Три формата приключений и прокачка: команда `/new_oneshot` предлагает выбор длины («Вылазка» на 1 акт, «Вечер» на 2 акта или «Сага» на 3 акта). Между актами герои повышают уровень с 1 до 3 через выбор перка, а команда `/rest` позволяет устроить короткий или долгий привал (долгий восстанавливает ячейки заклинаний, но двигает часы угрозы).
+- Режимы сцен, фракции и вдохновение: добавлены шкалы для переговоров (Решимость), погони (Дистанция) и проникновения (Тревога с флешбеками), отношения с фракциями (`-3..+3`) и экономика вдохновения (выпадает за натуральную 20 и тратится на преимущество).
+- Возможности Telegram Bot API 10.5: в группах карточка `/hero` и личные тайны мастера приходят скрытым сообщением только нужному игроку (с кнопкой «Показать отряду» для `/hero` и безопасной ссылкой в личку для тайн на старых клиентах). Администраторы могут включить ролевые теги участников командой `/tags on|off` с восстановлением прежних тегов после финала.
+- Опциональная поддержка и свои ключи: добавлены команды `/donate`, `/paysupport`, `/terms` (оплата Telegram Stars `XTR`) и `/byok` (шифрование ключей `XChaCha20-Poly1305` строго в личке). По умолчанию обе функции выключены.
+
+### Added
+
+- Slice 0 & 1 (Foundation, Combat & 2-Phase Boss): `CampaignMode` (`Oneshot`/`Evening`/`Saga`), `SceneKind`, `CombatEnemy`, `TelegraphedAttack`, `SceneTrack`, `FactionStanding`, `PartySecret`, and O(1) `CampaignProjection` (`campaign_projections` table in migration `0011_v012_projection_secrets_payments.sql` for SQLite and PostgreSQL, with `aad_chat_id` preservation on `migrate_chat` and non-negative credit `CHECK` constraints). Expanded SRD bestiary with `bugbear`, `ogre`, `cult_fanatic`, and `wight`, deterministic `resolve_enemy_attack` / `resolve_telegraphed_save`, Side Initiative guard, and automatic Boss Phase 2 transitions. Golden backward-compatibility tests cover `v0.10`/`v0.11` JSON rows.
+- Slice 2 & 3 (Classes, Spells, Formats, Rest & Leveling): `ClassAbilityDef` catalog across all 4 starter archetypes, `effective_max_uses`, `use_class_ability`, `aid_ally`, `revive_ally`, `unpause_user_in_open_window`, `take_party_rest` (short/long with front clock tick trade-off and combat guard), `LevelPerkDef` (`1 -> 2 -> 3`), `apply_level_perk`, `start_oneshot_with_length`, and lazy fallback multi-act continuation (`append_fallback_next_act`).
+- Slice 4 & 5 (Bot API 10.5, Stars `XTR` & BYOK): `send_ephemeral_message` for group `/hero` and DM secrets (checks `is_ephemeral()` and deletes accidental non-ephemeral fallback; DM deep-link fallback never leaks secret bodies into groups), `setMyCommands` with `is_ephemeral: true` fallback, opt-in `/tags on|off` with tag restoration, 9 new DM tools (`damage_enemy`, `enemy_attack`, `telegraph_boss_attack`, `resolve_telegraphed_attack`, `spend_spell_slot`, `advance_scene_track`, `use_heist_flashback`, `adjust_faction`, `send_secret`), fail-closed disabled-by-default `STARS_PAYMENTS_ENABLED=false` (`sendInvoice` `XTR`, `pre_checkout_query`, idempotent `successful_payment` keyed on `telegram_payment_charge_id`, post-creation credit deduction, `/paysupport`, `/terms`, admin `/refund`) and `BYOK_ENABLED=false` (`ByokRoutingProvider` with `KeyCipher` `XChaCha20-Poly1305` AAD v2 binding `chat_id` and `base_url`, SSRF-safe `allow_private_urls: false`, and best-effort message deletion).
+
 ## [0.11.1] - 2026-12-20
 
 ### Для пользователей

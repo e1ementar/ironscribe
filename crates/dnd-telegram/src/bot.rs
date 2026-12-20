@@ -19,8 +19,10 @@ use crate::target::{
     strip_html_tags,
 };
 use crate::{
-    CB_NOOP_DISABLED, CB_PREFIX_JOIN, CB_PREFIX_RESTART_CANCEL, CB_PREFIX_RESTART_OK,
-    CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_VOTE, TgBot, observe_tg,
+    CB_NOOP_DISABLED, CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_FORMAT, CB_PREFIX_INSPIRATION,
+    CB_PREFIX_JOIN, CB_PREFIX_PAY, CB_PREFIX_PERK, CB_PREFIX_REST, CB_PREFIX_RESTART_CANCEL,
+    CB_PREFIX_RESTART_OK, CB_PREFIX_REVIVE, CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET,
+    CB_PREFIX_SHARE_HERO, CB_PREFIX_VOTE, TgBot, observe_tg,
 };
 
 use dnd_domain::CampaignId;
@@ -214,6 +216,20 @@ mod commands {
         ChangelogStatus,
         #[command(description = "привязать партию к текущему топику")]
         Topic,
+        #[command(description = "устроить короткий или долгий привал")]
+        Rest,
+        #[command(description = "вкл/выкл ролевые теги участников (/tags on|off)")]
+        Tags(String),
+        #[command(description = "поддержать проект или купить кредиты Stars")]
+        Donate,
+        #[command(description = "поддержка по оплате Telegram Stars")]
+        PaySupport,
+        #[command(description = "условия использования бота")]
+        Terms,
+        #[command(description = "настроить свой API-ключ (только в личке)")]
+        Byok(String),
+        #[command(description = "возврат оплаты Stars (только администратор)")]
+        Refund(String),
     }
 }
 
@@ -288,10 +304,13 @@ pub struct BotContext {
     generating_chats: Arc<std::sync::Mutex<HashSet<i64>>>,
     tasks: TaskDrain,
     bot_id: OnceLock<teloxide::types::UserId>,
+    bot_username: OnceLock<String>,
     /// Optional validated HTTP(S) donation URL shown on billing exhaustion and `/start` / `/rules`.
     pub donate_url: Option<String>,
     /// Optional Telegram chat/topic for admin alerts (e.g. LLM balance/quota exhausted or dead outbox).
     pub admin_alert_target: Option<ChatTarget>,
+    /// Disabled-by-default Telegram Stars (`XTR`) & BYOK config.
+    pub monetization: crate::v012::MonetizationConfig,
     last_billing_alert_ms: AtomicU64,
     last_dead_outbox_alert_ms: AtomicU64,
 }
@@ -309,11 +328,27 @@ impl BotContext {
             generating_chats: Arc::new(std::sync::Mutex::new(HashSet::new())),
             tasks: TaskDrain::new(),
             bot_id: OnceLock::new(),
+            bot_username: OnceLock::new(),
             donate_url: None,
             admin_alert_target: None,
+            monetization: crate::v012::MonetizationConfig::default(),
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_monetization(mut self, cfg: crate::v012::MonetizationConfig) -> Self {
+        self.monetization = cfg;
+        self
+    }
+
+    fn set_bot_username(&self, username: String) {
+        let _ = self.bot_username.set(username);
+    }
+
+    fn bot_username(&self) -> Option<&str> {
+        self.bot_username.get().map(String::as_str)
     }
 
     #[must_use]
@@ -574,6 +609,13 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::ChangelogPost => CommandLabel::ChangelogPost,
         Command::ChangelogStatus => CommandLabel::ChangelogStatus,
         Command::Topic => CommandLabel::Topic,
+        Command::Rest => CommandLabel::Rest,
+        Command::Tags(_) => CommandLabel::Tags,
+        Command::Donate => CommandLabel::Donate,
+        Command::PaySupport => CommandLabel::PaySupport,
+        Command::Terms => CommandLabel::Terms,
+        Command::Byok(_) => CommandLabel::Byok,
+        Command::Refund(_) => CommandLabel::Refund,
     }
 }
 
@@ -1617,8 +1659,14 @@ fn format_hero_card(sheet: &CharacterSheet) -> String {
         format!("\nСостояния: {}", status_tags.join(", "))
     };
     let m = |ab: Ability| format!("{:+}", sheet.abilities.modifier(ab));
+    let extra = crate::v012::render_v012_hero_extra(sheet);
+    let extra_block = if extra.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", extra.trim_end())
+    };
     format!(
-        "<b>Герой: {}</b> ({class_part}ур. {})\nHP {}/{} | AC {}{status_line}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
+        "<b>Герой: {}</b> ({class_part}ур. {})\nHP {}/{} | AC {}{status_line}{extra_block}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
         escape_html(&sheet.name),
         sheet.level,
         sheet.hp_current,
@@ -1945,6 +1993,7 @@ async fn send_active_oneshot(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn send_resolution_parts(
     bot: &TgBot,
     mut target: ChatTarget,
@@ -2046,6 +2095,42 @@ async fn send_resolution_parts(
             if let Some(id) = delivery_id {
                 let _ = storage.mark_delivery_progress(id, vote_part_idx + 1).await;
             }
+        }
+    }
+    if start_part <= vote_part_idx {
+        if !res.delivered_secrets.is_empty() {
+            crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets)
+                .await;
+        }
+        if !res.leveled_up_users.is_empty()
+            && let Ok(chars) = storage.list_characters(&res.campaign_id).await
+        {
+            for uid in &res.leveled_up_users {
+                if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
+                    let html = format!(
+                        "⬆️ <b>{}</b> может перейти на уровень {}! Выберите перк:",
+                        escape_html(&sheet.name),
+                        (sheet.level + 1).min(3)
+                    );
+                    let kb = crate::v012::level_perk_keyboard(sheet);
+                    let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
+                }
+            }
+        }
+        if res.is_campaign_finished {
+            crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
+        } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
+            && chars.iter().any(CharacterSheet::is_unconscious)
+            && let Some(kb) = crate::v012::party_support_keyboard(&chars)
+        {
+            let _ = send_text_html(
+                bot,
+                &ctx.metrics,
+                target,
+                "<i>Один из героев без сознания! Помогите союзнику кнопкой ниже:</i>",
+                Some(kb),
+            )
+            .await;
         }
     }
     Ok(())
@@ -2186,7 +2271,31 @@ pub async fn handle_command(
     );
 
     match cmd {
-        Command::Start(_payload) => {
+        Command::Start(payload) => {
+            if is_private && let Some(secret_id) = payload.trim().strip_prefix("secret_") {
+                if let Ok(Some(secret)) = storage.get_party_secret(secret_id).await {
+                    if secret.recipient_user_id == user {
+                        let html = format!(
+                            "🔒 <b>Личная тайна: {}</b>\n\n{}",
+                            escape_html(&secret.title),
+                            escape_html(&secret.body)
+                        );
+                        send_text_html(&bot, &ctx.metrics, target, &html, None).await?;
+                    } else {
+                        send_plain(
+                            &bot,
+                            &ctx.metrics,
+                            target,
+                            "Эта тайна предназначена другому герою.",
+                        )
+                        .await?;
+                    }
+                } else {
+                    send_plain(&bot, &ctx.metrics, target, "Эта тайна больше не найдена.").await?;
+                }
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
             let welcome = if is_private {
                 WELCOME_PRIVATE
             } else {
@@ -2346,6 +2455,34 @@ pub async fn handle_command(
                 cmd_guard.mark_ok();
                 return Ok(());
             }
+            if raw_arg.trim().is_empty() {
+                if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
+                    && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
+                {
+                    send_active_oneshot(
+                        &bot,
+                        target,
+                        &ctx,
+                        &prev,
+                        &open_window,
+                        user,
+                        &raw_arg,
+                        now_ms(),
+                    )
+                    .await?;
+                } else {
+                    send_text_html(
+                        &bot,
+                        &ctx.metrics,
+                        target,
+                        "<b>Выберите формат приключения:</b>\n• <b>Вылазка</b>: 1 акт, быстрая игра на час.\n• <b>Вечер</b>: 2 акта, прокачка до 2 уровня.\n• <b>Сага</b>: 3 акта, боссы и прокачка до 3 уровня.\n\n<i>Или сразу с темой: /new_oneshot детектив на дирижабле\nГотовый стартовый ваншот без генерации: /new_oneshot старт</i>",
+                        Some(crate::v012::adventure_format_keyboard("")),
+                    )
+                    .await?;
+                }
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
             let now = now_ms();
             let mode_preview = parse_oneshot_mode(&raw_arg);
             if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
@@ -2490,6 +2627,172 @@ pub async fn handle_command(
             }
             return Ok(());
         }
+        Command::Donate => {
+            let mut text = String::from("<b>Поддержать Ironscribe</b>\n\n");
+            if let Some(url) = ctx.donate_url.as_deref() {
+                let _ = writeln!(
+                    text,
+                    "Внешняя ссылка для поддержки: <a href=\"{0}\">{0}</a>\n",
+                    escape_html(url)
+                );
+            }
+            let kb = if ctx.monetization.stars_payments_enabled {
+                text.push_str(
+                    "Или поддержите проект и откройте длинные форматы за Telegram Stars (★):",
+                );
+                Some(crate::v012::stars_donate_keyboard())
+            } else {
+                if ctx.donate_url.is_none() {
+                    text.push_str("Оплата через Telegram Stars сейчас выключена на этом сервере.");
+                }
+                None
+            };
+            send_text_html(&bot, &ctx.metrics, target, &text, kb).await?;
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
+        Command::PaySupport => {
+            send_text_html(
+                &bot,
+                &ctx.metrics,
+                target,
+                crate::v012::PAYSUPPORT_TEXT,
+                None,
+            )
+            .await?;
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
+        Command::Terms => {
+            send_text_html(&bot, &ctx.metrics, target, crate::v012::TERMS_TEXT, None).await?;
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
+        Command::Byok(raw_args) => {
+            crate::v012::handle_byok_command(
+                &bot,
+                &ctx.metrics,
+                &storage,
+                &ctx.monetization,
+                &msg,
+                target,
+                is_private,
+                user.0,
+                &raw_args,
+                now_ms(),
+            )
+            .await?;
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
+        Command::Refund(raw_args) => {
+            crate::v012::handle_refund_command(
+                &bot,
+                &ctx.metrics,
+                &storage,
+                target,
+                chat_id,
+                ctx.monetization.admin_owner_chat_id,
+                &raw_args,
+            )
+            .await?;
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
+        Command::Tags(raw_arg) => {
+            if is_private {
+                send_plain(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    "Команда /tags работает только в групповых чатах.",
+                )
+                .await?;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            if !is_chat_admin(&bot, &ctx.metrics, &msg, from.id).await {
+                send_plain(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    "Включать и выключать /tags могут только администраторы чата.",
+                )
+                .await?;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            let arg = raw_arg.trim().to_ascii_lowercase();
+            match arg.as_str() {
+                "on" | "вкл" => {
+                    use tg_raw::BotApi10Ext as _;
+                    let can_manage = if let Some(bid) = ctx.bot_id() {
+                        bot.get_chat_member_ext(chat, bid)
+                            .await
+                            .is_ok_and(|m| m.can_manage_tags())
+                    } else {
+                        false
+                    };
+                    if can_manage {
+                        let _ = storage.set_chat_tags_enabled(chat.0, true).await;
+                        if let Ok(Some(camp)) = storage.get_campaign_by_chat(chat.0).await
+                            && let Ok(chars) = storage.list_characters(&camp.id).await
+                        {
+                            for ch in chars {
+                                crate::v012::maybe_apply_role_tag(
+                                    &bot,
+                                    &storage,
+                                    chat.0,
+                                    ch.owner.0,
+                                    ctx.bot_id(),
+                                    ch.archetype.as_deref(),
+                                    &ch.name,
+                                    now_ms(),
+                                )
+                                .await;
+                            }
+                        }
+                        send_plain(
+                            &bot,
+                            &ctx.metrics,
+                            target,
+                            "Ролевые теги включены! После финала партии бот вернет прежние теги участников.",
+                        )
+                        .await?;
+                    } else {
+                        send_plain(
+                            &bot,
+                            &ctx.metrics,
+                            target,
+                            "Чтобы бот ставил ролевые теги, выдайте ему право «Управление тегами участников» в настройках группы.",
+                        )
+                        .await?;
+                    }
+                }
+                "off" | "выкл" => {
+                    let _ = storage.set_chat_tags_enabled(chat.0, false).await;
+                    crate::v012::restore_all_member_tags(&bot, &storage, chat.0).await;
+                    send_plain(
+                        &bot,
+                        &ctx.metrics,
+                        target,
+                        "Ролевые теги выключены, прежние теги восстановлены.",
+                    )
+                    .await?;
+                }
+                _ => {
+                    send_plain(
+                        &bot,
+                        &ctx.metrics,
+                        target,
+                        "Использование: /tags on или /tags off",
+                    )
+                    .await?;
+                }
+            }
+            cmd_guard.mark_ok();
+            return Ok(());
+        }
         Command::Join(_)
         | Command::Hero
         | Command::Rename(_)
@@ -2500,7 +2803,8 @@ pub async fn handle_command(
         | Command::Map
         | Command::Extend
         | Command::Export
-        | Command::Topic => {}
+        | Command::Topic
+        | Command::Rest => {}
     }
 
     let Some(campaign) = try_or_report!(
@@ -2588,10 +2892,22 @@ pub async fn handle_command(
                 ctx
             );
             if let Some(sheet) = chars.into_iter().find(|c| c.owner == user) {
-                let sent =
-                    send_text_html(&bot, &ctx.metrics, target, &format_hero_card(&sheet), None)
-                        .await?;
-                schedule_service_cleanup(&bot, &ctx, chat, sent.id).await;
+                let html = format_hero_card(&sheet);
+                let kb = crate::v012::hero_card_keyboard(&sheet, !is_private);
+                if is_private {
+                    send_text_html(&bot, &ctx.metrics, target, &html, Some(kb)).await?;
+                } else if let Some(msg_id) = crate::v012::send_ephemeral_hero(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    from.id.0,
+                    &html,
+                    kb,
+                )
+                .await
+                {
+                    schedule_service_cleanup(&bot, &ctx, chat, msg_id).await;
+                }
             } else {
                 let sent = send_plain(
                     &bot,
@@ -2630,6 +2946,32 @@ pub async fn handle_command(
                 ctx
             );
             send_text_html(&bot, &ctx.metrics, target, &format_hero_card(&sheet), None).await?;
+            crate::v012::maybe_apply_role_tag(
+                &bot,
+                &storage,
+                chat.0,
+                user.0,
+                ctx.bot_id(),
+                sheet.archetype.as_deref(),
+                &sheet.name,
+                now_ms(),
+            )
+            .await;
+        }
+        Command::Rest => {
+            if is_non_personal {
+                reject_anonymous_player(&bot, target, &ctx).await?;
+                cmd_guard.mark_ok();
+                return Ok(());
+            }
+            send_text_html(
+                &bot,
+                &ctx.metrics,
+                target,
+                "<b>Привал отряда</b>\nВыберите отдых:\n• Короткий: половина HP и заряды способностей.\n• Долгий: полное HP, все ячейки заклинаний, но +1 к часам угрозы.",
+                Some(crate::v012::rest_keyboard()),
+            )
+            .await?;
         }
         Command::Pause => {
             if is_non_personal {
@@ -2979,7 +3321,13 @@ pub async fn handle_command(
         | Command::Cleanup(_)
         | Command::Changelog
         | Command::ChangelogPost
-        | Command::ChangelogStatus => {}
+        | Command::ChangelogStatus
+        | Command::Donate
+        | Command::PaySupport
+        | Command::Terms
+        | Command::Byok(_)
+        | Command::Refund(_)
+        | Command::Tags(_) => {}
     }
     cmd_guard.mark_ok();
     Ok(())
@@ -3454,6 +3802,254 @@ pub async fn handle_callback(
             bot.answer_callback_query(q.id).send(),
         )
         .await;
+        return Ok(());
+    }
+    // v0.12 interactive callback prefixes (ephemeral secrets, abilities, aid/revive, rest, perks, share hero, format, inspiration, Stars pay).
+    if let Some(secret_id) = data.strip_prefix(CB_PREFIX_SECRET) {
+        crate::v012::deliver_secret_ephemeral_or_deeplink(
+            &bot,
+            &ctx.metrics,
+            &ctx.coordinator.storage,
+            &q,
+            secret_id,
+            ctx.bot_username(),
+        )
+        .await;
+        return Ok(());
+    }
+    if let Some(product_id) = data.strip_prefix(CB_PREFIX_PAY) {
+        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        if ctx.monetization.stars_payments_enabled
+            && let Some(msg) = q.message.as_ref()
+            && let Err(err) = crate::v012::send_stars_invoice(
+                &bot,
+                &ctx.metrics,
+                msg.chat().id,
+                user.0,
+                product_id,
+            )
+            .await
+        {
+            let target = ChatTarget::from_db(msg.chat().id.0, None);
+            let _ = send_plain(
+                &bot,
+                &ctx.metrics,
+                target,
+                &format!("Не удалось открыть счет: {err}"),
+            )
+            .await;
+        }
+        return Ok(());
+    }
+    if let Some(fmt_arg) = data.strip_prefix(CB_PREFIX_FORMAT) {
+        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        if let Some(msg) = q.message.as_ref() {
+            let (code, theme_opt) = fmt_arg
+                .split_once(':')
+                .map_or((fmt_arg, None), |(c, t)| (c, (!t.is_empty()).then_some(t)));
+            let c_mode = match code {
+                "2" => dnd_domain::model::CampaignMode::Evening,
+                "3" => dnd_domain::model::CampaignMode::Saga,
+                _ => dnd_domain::model::CampaignMode::Oneshot,
+            };
+            let chat_id = msg.chat().id.0;
+            let thread_id = msg
+                .regular_message()
+                .and_then(|m| m.thread_id)
+                .map(|t| t.0.0);
+            let is_private = chat_id > 0;
+            let target = ChatTarget::from_db(chat_id, thread_id);
+            if let Err(reason) = crate::v012::check_generation_quota(
+                &ctx.coordinator.storage,
+                &ctx.monetization,
+                chat_id,
+                c_mode,
+                now_ms(),
+            )
+            .await
+            {
+                let _ = send_plain(&bot, &ctx.metrics, target, &reason).await;
+                return Ok(());
+            }
+            let Some(gen_guard) = ctx.try_begin_generation(chat_id) else {
+                let _ = send_plain(
+                    &bot,
+                    &ctx.metrics,
+                    target,
+                    "Приключение уже генерируется для этого чата, подождите несколько секунд.",
+                )
+                .await;
+                return Ok(());
+            };
+            let bg_bot = bot.clone();
+            let bg_ctx = ctx.clone();
+            let owned_theme = theme_opt.map(str::to_owned);
+            ctx.tasks.spawn(async move {
+                let _gen_guard = gen_guard;
+                let progress =
+                    GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now_ms())
+                        .await;
+                let res = bg_ctx
+                    .coordinator
+                    .start_oneshot_with_length(
+                        chat_id,
+                        thread_id,
+                        user,
+                        WindowPreset::Standard12h,
+                        OneshotMode::Generated {
+                            theme: owned_theme.as_deref(),
+                        },
+                        c_mode,
+                        now_ms(),
+                    )
+                    .await;
+                if let Some(p) = progress {
+                    p.finish(&bg_ctx).await;
+                }
+                match res {
+                    Ok((camp, win)) => {
+                        if bg_ctx.monetization.stars_payments_enabled
+                            && matches!(
+                                c_mode,
+                                dnd_domain::model::CampaignMode::Evening
+                                    | dnd_domain::model::CampaignMode::Saga
+                            )
+                            && !bg_ctx
+                                .coordinator
+                                .storage
+                                .consume_chat_credit(chat_id, c_mode)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            tracing::warn!(
+                                chat_id,
+                                mode = ?c_mode,
+                                "campaign created but credit deduction returned false"
+                            );
+                        }
+                        let _ = send_started_oneshot(
+                            &bg_bot,
+                            target,
+                            &bg_ctx,
+                            &camp,
+                            &win,
+                            is_private,
+                            now_ms(),
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = report_error_with_ctx(&bg_bot, target, &bg_ctx, err).await;
+                    }
+                }
+            });
+        }
+        return Ok(());
+    }
+    if data.starts_with(CB_PREFIX_ABILITY)
+        || data.starts_with(CB_PREFIX_AID)
+        || data.starts_with(CB_PREFIX_REVIVE)
+        || data.starts_with(CB_PREFIX_REST)
+        || data.starts_with(CB_PREFIX_PERK)
+        || data.starts_with(CB_PREFIX_SHARE_HERO)
+        || data.starts_with(CB_PREFIX_INSPIRATION)
+    {
+        if let Some(msg) = q.message.as_ref() {
+            let target = ChatTarget::from_db(msg.chat().id.0, None);
+            let storage = &ctx.coordinator.storage;
+            let camp_opt = storage
+                .get_campaign_by_chat(msg.chat().id.0)
+                .await
+                .ok()
+                .flatten();
+            let Some(camp) = camp_opt else {
+                let _ = bot
+                    .answer_callback_query(q.id)
+                    .text("Нет активной партии.")
+                    .show_alert(true)
+                    .send()
+                    .await;
+                return Ok(());
+            };
+            let reply_text = if let Some(ability_id) = data.strip_prefix(CB_PREFIX_ABILITY) {
+                ctx.coordinator
+                    .use_class_ability(&camp.id, user, ability_id, None, now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let Some(target_uid) = data
+                .strip_prefix(CB_PREFIX_AID)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                ctx.coordinator
+                    .aid_ally(&camp.id, user, UserId(target_uid), now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let Some(downed_uid) = data
+                .strip_prefix(CB_PREFIX_REVIVE)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                ctx.coordinator
+                    .revive_ally(&camp.id, user, UserId(downed_uid), now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let Some(rest_kind) = data.strip_prefix(CB_PREFIX_REST) {
+                let is_long = rest_kind == "long";
+                ctx.coordinator
+                    .take_party_rest(&camp.id, user, is_long, now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            } else if let Some(perk_arg) = data.strip_prefix(CB_PREFIX_PERK) {
+                if let Some((uid_s, perk_id)) = perk_arg.split_once(':')
+                    && uid_s.parse::<i64>().ok() == Some(user.0)
+                {
+                    ctx.coordinator
+                        .apply_level_perk(&camp.id, user, perk_id, now_ms())
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("Эта кнопка предназначена другому игроку.".to_owned())
+                }
+            } else if let Some(owner_s) = data.strip_prefix(CB_PREFIX_SHARE_HERO) {
+                if owner_s.parse::<i64>().ok() == Some(user.0) {
+                    if let Ok(chars) = storage.list_characters(&camp.id).await
+                        && let Some(sheet) = chars.into_iter().find(|c| c.owner == user)
+                    {
+                        let _ = send_text_html(
+                            &bot,
+                            &ctx.metrics,
+                            target,
+                            &format_hero_card(&sheet),
+                            None,
+                        )
+                        .await;
+                        let _ = bot.answer_callback_query(q.id).send().await;
+                        return Ok(());
+                    }
+                    Err("Герой не найден.".to_owned())
+                } else {
+                    Err("Поделиться карточкой может только ее владелец.".to_owned())
+                }
+            } else {
+                ctx.coordinator
+                    .spend_inspiration_now(&camp.id, user, now_ms())
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match reply_text {
+                Ok(text) => {
+                    let _ = bot.answer_callback_query(q.id).send().await;
+                    let _ = send_plain(&bot, &ctx.metrics, target, &text).await;
+                }
+                Err(err) => {
+                    let _ = bot
+                        .answer_callback_query(q.id)
+                        .text(friendly_error_message(&err))
+                        .show_alert(true)
+                        .send()
+                        .await;
+                }
+            }
+        }
         return Ok(());
     }
     let cancel_token = data
@@ -4636,22 +5232,39 @@ async fn register_scoped_commands(bot: &TgBot, metrics: &Metrics) {
         (BotCommandScope::AllGroupChats, group_cmds),
         (BotCommandScope::AllChatAdministrators, all),
     ] {
-        if let Err(err) = observe_tg(
-            metrics,
-            "setMyCommands",
-            bot.set_my_commands(cmds).scope(scope).send(),
-        )
-        .await
-        {
-            tracing::warn!("set_my_commands: {err}");
-        }
+        crate::v012::register_commands_ephemeral_fallback(bot, metrics, scope, cmds).await;
     }
+}
+
+async fn handle_pre_checkout_query(
+    bot: TgBot,
+    q: teloxide::types::PreCheckoutQuery,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    crate::v012::handle_pre_checkout_query_impl(bot, q, ctx.monetization.stars_payments_enabled)
+        .await
+}
+
+async fn handle_successful_payment(
+    bot: TgBot,
+    msg: Message,
+    ctx: Arc<BotContext>,
+) -> ResponseResult<()> {
+    crate::v012::handle_successful_payment_impl(
+        &bot,
+        &ctx.metrics,
+        &ctx.coordinator.storage,
+        &msg,
+        now_ms(),
+    )
+    .await
 }
 
 pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
     match observe_tg(&ctx.metrics, "getMe", bot.get_me().send()).await {
         Ok(me) => {
             ctx.set_bot_id(me.id);
+            ctx.set_bot_username(me.username().to_owned());
             tracing::info!(bot_id = me.id.0, username = ?me.username(), "authenticated Telegram bot");
         }
         Err(err) => {
@@ -4669,6 +5282,12 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
     ));
 
     let handler = dptree::entry()
+        .branch(Update::filter_pre_checkout_query().endpoint(handle_pre_checkout_query))
+        .branch(
+            Update::filter_message()
+                .filter(|msg: Message| msg.successful_payment().is_some())
+                .endpoint(handle_successful_payment),
+        )
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(
             Update::filter_message()
@@ -4875,6 +5494,9 @@ mod tests {
             next_scene_intro: Some("Впереди **ниша** & лестница.".into()),
             summary: None,
             outbox_delivery_id: None,
+            delivered_secrets: Vec::new(),
+            leveled_up_users: Vec::new(),
+            advanced_to_act: None,
         };
         let text = format_resolution(&result);
         assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди <b>ниша</b> &amp; лестница."));

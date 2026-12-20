@@ -275,6 +275,13 @@ pub enum CommandLabel {
     ChangelogPost,
     ChangelogStatus,
     Topic,
+    Rest,
+    Tags,
+    Donate,
+    PaySupport,
+    Terms,
+    Byok,
+    Refund,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]

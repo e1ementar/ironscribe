@@ -9,22 +9,27 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
 use clap::Parser;
+use dnd_ai::crypto::KeyCipher;
 use dnd_ai::openai::{OpenAiCompatibleProvider, OpenAiConfig};
 use dnd_ai::provider::{
-    CompletionRequest, CompletionResponse, LlmError, LlmProvider, ProviderKind,
+    CompletionRequest, CompletionResponse, LlmError, LlmProvider, LlmStage, ProviderKind,
 };
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
-use dnd_domain::model::{Campaign, CampaignId, CharacterSheet, UserId};
+use dnd_domain::model::{
+    Campaign, CampaignId, CampaignMode, CampaignProjection, CharacterSheet, PartySecret, UserId,
+};
 use dnd_domain::scenario::{ScenarioGraph, starter_oneshot_ashen_dawn};
 use dnd_domain::window::{ActionWindow, WindowId};
 use dnd_engine::TurnCoordinator;
 use dnd_storage::{
-    BusinessStats, ChatSettings, LlmUsageRecord, LoreHit, PendingDelivery, Storage, StorageError,
-    TurnCommit, TurnCommitResult, UiCallback,
+    BusinessStats, ChatByokRecord, ChatEntitlements, ChatMemberTagRecord, ChatSettings,
+    LlmUsageRecord, LoreHit, PendingDelivery, StarPaymentRecord, Storage, StorageError, TurnCommit,
+    TurnCommitResult, UiCallback,
 };
 use dnd_telegram::bot::{BotContext, run_polling};
 use dnd_telegram::build_styled_bot;
+use dnd_telegram::v012::MonetizationConfig;
 use dnd_telemetry::{Metrics, TelemetryConfig, init_telemetry, start_observability_server};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::sync::mpsc;
@@ -155,6 +160,26 @@ struct Cli {
     /// Optional secret key for deterministic HMAC-SHA256 pseudonymization of private chat IDs when `LOG_PII=false`
     #[arg(long, env = "PII_PSEUDONYM_KEY", hide_env_values = true)]
     pii_pseudonym_key: Option<SecretString>,
+
+    /// Enable Telegram Stars (`XTR`) payments in `/donate` (disabled by default)
+    #[arg(long, env = "STARS_PAYMENTS_ENABLED", default_value_t = false)]
+    stars_payments_enabled: bool,
+
+    /// Enable private-DM `/byok` user API key overrides (disabled by default)
+    #[arg(long, env = "BYOK_ENABLED", default_value_t = false)]
+    byok_enabled: bool,
+
+    /// Base64-encoded 32-byte master key for BYOK XChaCha20-Poly1305 encryption
+    #[arg(long, env = "BYOK_MASTER_KEY", hide_env_values = true)]
+    byok_master_key: Option<SecretString>,
+
+    /// Optional weekly limit on generated oneshots per chat (`0` = unlimited)
+    #[arg(long, env = "FREE_WEEKLY_GENERATED_ONESHOTS", default_value_t = 0)]
+    free_weekly_generated_oneshots: u32,
+
+    /// Optional global daily LLM budget in USD micros (`0` = disabled)
+    #[arg(long, env = "GLOBAL_DAILY_BUDGET_USD_MICROS", default_value_t = 0)]
+    global_daily_budget_usd_micros: i64,
 
     /// Run database migrations and exit
     #[arg(long, default_value_t = false)]
@@ -874,6 +899,230 @@ impl Storage for InstrumentedStorage {
             self.inner.get_llm_usage_summary(days).await,
         )
     }
+    async fn get_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> dnd_storage::Result<Option<CampaignProjection>> {
+        let t0 = Instant::now();
+        self.observe(
+            "get_campaign_projection",
+            t0,
+            self.inner.get_campaign_projection(campaign_id).await,
+        )
+    }
+    async fn upsert_campaign_projection(
+        &self,
+        campaign_id: &CampaignId,
+        projection: &CampaignProjection,
+        updated_at_ms: u64,
+    ) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "upsert_campaign_projection",
+            t0,
+            self.inner
+                .upsert_campaign_projection(campaign_id, projection, updated_at_ms)
+                .await,
+        )
+    }
+    async fn save_party_secret(&self, secret: &PartySecret) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "save_party_secret",
+            t0,
+            self.inner.save_party_secret(secret).await,
+        )
+    }
+    async fn get_party_secret(&self, id: &str) -> dnd_storage::Result<Option<PartySecret>> {
+        let t0 = Instant::now();
+        self.observe(
+            "get_party_secret",
+            t0,
+            self.inner.get_party_secret(id).await,
+        )
+    }
+    async fn list_party_secrets(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> dnd_storage::Result<Vec<PartySecret>> {
+        let t0 = Instant::now();
+        self.observe(
+            "list_party_secrets",
+            t0,
+            self.inner.list_party_secrets(campaign_id).await,
+        )
+    }
+    async fn mark_party_secret_revealed(&self, id: &str) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "mark_party_secret_revealed",
+            t0,
+            self.inner.mark_party_secret_revealed(id).await,
+        )
+    }
+    async fn set_chat_tags_enabled(&self, chat_id: i64, enabled: bool) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "set_chat_tags_enabled",
+            t0,
+            self.inner.set_chat_tags_enabled(chat_id, enabled).await,
+        )
+    }
+    async fn upsert_chat_member_tag(&self, rec: &ChatMemberTagRecord) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "upsert_chat_member_tag",
+            t0,
+            self.inner.upsert_chat_member_tag(rec).await,
+        )
+    }
+    async fn list_chat_member_tags(
+        &self,
+        chat_id: i64,
+    ) -> dnd_storage::Result<Vec<ChatMemberTagRecord>> {
+        let t0 = Instant::now();
+        self.observe(
+            "list_chat_member_tags",
+            t0,
+            self.inner.list_chat_member_tags(chat_id).await,
+        )
+    }
+    async fn delete_chat_member_tag(&self, chat_id: i64, user_id: i64) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "delete_chat_member_tag",
+            t0,
+            self.inner.delete_chat_member_tag(chat_id, user_id).await,
+        )
+    }
+    async fn record_star_payment_idempotent(
+        &self,
+        payment: &StarPaymentRecord,
+    ) -> dnd_storage::Result<bool> {
+        let t0 = Instant::now();
+        self.observe(
+            "record_star_payment_idempotent",
+            t0,
+            self.inner.record_star_payment_idempotent(payment).await,
+        )
+    }
+    async fn mark_star_payment_refunded(&self, charge_id: &str) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "mark_star_payment_refunded",
+            t0,
+            self.inner.mark_star_payment_refunded(charge_id).await,
+        )
+    }
+    async fn get_chat_entitlements(&self, chat_id: i64) -> dnd_storage::Result<ChatEntitlements> {
+        let t0 = Instant::now();
+        self.observe(
+            "get_chat_entitlements",
+            t0,
+            self.inner.get_chat_entitlements(chat_id).await,
+        )
+    }
+    async fn consume_chat_credit(
+        &self,
+        chat_id: i64,
+        mode: CampaignMode,
+    ) -> dnd_storage::Result<bool> {
+        let t0 = Instant::now();
+        self.observe(
+            "consume_chat_credit",
+            t0,
+            self.inner.consume_chat_credit(chat_id, mode).await,
+        )
+    }
+    async fn count_chat_generated_oneshots_since(
+        &self,
+        chat_id: i64,
+        since_ms: u64,
+    ) -> dnd_storage::Result<i64> {
+        let t0 = Instant::now();
+        self.observe(
+            "count_chat_generated_oneshots_since",
+            t0,
+            self.inner
+                .count_chat_generated_oneshots_since(chat_id, since_ms)
+                .await,
+        )
+    }
+    async fn upsert_chat_byok(&self, rec: &ChatByokRecord) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "upsert_chat_byok",
+            t0,
+            self.inner.upsert_chat_byok(rec).await,
+        )
+    }
+    async fn get_chat_byok(&self, chat_id: i64) -> dnd_storage::Result<Option<ChatByokRecord>> {
+        let t0 = Instant::now();
+        self.observe("get_chat_byok", t0, self.inner.get_chat_byok(chat_id).await)
+    }
+    async fn delete_chat_byok(&self, chat_id: i64) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "delete_chat_byok",
+            t0,
+            self.inner.delete_chat_byok(chat_id).await,
+        )
+    }
+}
+
+/// Optional per-chat BYOK LLM router: strictly disabled unless `BYOK_ENABLED=true` AND
+/// a valid `KeyCipher` master key is configured. Always enforces `allow_private_urls: false`.
+struct ByokRoutingProvider {
+    default_llm: Arc<dyn LlmProvider>,
+    storage: Arc<dyn Storage>,
+    cipher: Option<Arc<KeyCipher>>,
+    enabled: bool,
+    proxy_url: Option<String>,
+}
+
+#[async_trait]
+impl LlmProvider for ByokRoutingProvider {
+    fn kind(&self) -> ProviderKind {
+        self.default_llm.kind()
+    }
+
+    async fn complete(
+        &self,
+        mut req: CompletionRequest,
+    ) -> std::result::Result<CompletionResponse, LlmError> {
+        if self.enabled
+            && let Some(cipher) = &self.cipher
+            && let Some(chat_id) = req.chat_id
+            && let Ok(Some(rec)) = self.storage.get_chat_byok(chat_id).await
+        {
+            let aad = format!("chat:{}|url:{}|byok|v2", rec.aad_chat_id, rec.base_url);
+            match cipher.decrypt(&rec.encrypted_api_key, aad.as_bytes()) {
+                Ok(api_key) => {
+                    let provider = OpenAiCompatibleProvider::new(OpenAiConfig {
+                        base_url: rec.base_url,
+                        api_key,
+                        allow_private_urls: false,
+                        timeout_secs: 120,
+                        proxy_url: self.proxy_url.clone(),
+                    })?;
+                    req.model = match req.stage {
+                        LlmStage::StakesRouter | LlmStage::AnswerQuestion => {
+                            rec.model_router.unwrap_or(rec.model_dm)
+                        }
+                        _ => rec.model_dm,
+                    };
+                    return provider.complete(req).await;
+                }
+                Err(_) => {
+                    warn!(
+                        chat_id,
+                        "failed to decrypt chat BYOK key; falling back to default LLM"
+                    );
+                }
+            }
+        }
+        self.default_llm.complete(req).await
+    }
 }
 
 fn classify_llm_error_kind(err: &LlmError) -> &'static str {
@@ -1203,11 +1452,47 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         timeout_secs: 120,
         proxy_url: llm_proxy,
     })?;
-    let llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
+    let default_llm: Arc<dyn LlmProvider> = Arc::new(InstrumentedLlmProvider {
         inner: raw_llm,
         metrics: metrics.clone(),
         usage_tx,
     });
+    let (byok_enabled, byok_cipher) = if cli.byok_enabled {
+        if let Some(master) = cli.byok_master_key.as_ref() {
+            match KeyCipher::from_base64_master_key("k1", master) {
+                Ok(c) => (true, Some(Arc::new(c))),
+                Err(err) => {
+                    warn!(error = %err, "BYOK_MASTER_KEY invalid; keeping BYOK disabled (fail-closed)");
+                    (false, None)
+                }
+            }
+        } else {
+            warn!(
+                "BYOK_ENABLED=true but BYOK_MASTER_KEY is unset; keeping BYOK disabled (fail-closed)"
+            );
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+    let llm: Arc<dyn LlmProvider> = Arc::new(ByokRoutingProvider {
+        default_llm,
+        storage: storage.clone(),
+        cipher: byok_cipher.clone(),
+        enabled: byok_enabled,
+        proxy_url: cli
+            .https_proxy
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned()),
+    });
+    let monetization = MonetizationConfig {
+        stars_payments_enabled: cli.stars_payments_enabled,
+        byok_enabled,
+        byok_cipher,
+        free_weekly_generated_oneshots: cli.free_weekly_generated_oneshots,
+        global_daily_budget_usd_micros: cli.global_daily_budget_usd_micros,
+        admin_owner_chat_id: cli.admin_alert_chat_id,
+    };
 
     let normalized_dm_effort = cli
         .llm_reasoning_effort
@@ -1257,7 +1542,8 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
     let ctx = Arc::new(
         BotContext::new(coordinator, metrics)
             .with_donate_url(cli.donate_url)
-            .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id),
+            .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
+            .with_monetization(monetization),
     );
 
     info!("Starting Telegram long polling + deadline sweeper");

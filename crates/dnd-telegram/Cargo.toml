@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+dnd-ai.workspace = true
 dnd-domain.workspace = true
 dnd-engine.workspace = true
 dnd-map.workspace = true

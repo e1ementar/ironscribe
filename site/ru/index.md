@@ -2,7 +2,7 @@
 
 Ironscribe четко разделяет роли. Языковая модель описывает сцены, а детерминированный движок на Rust считает броски CSPRNG, сроки ходов, листы персонажей и рендерит 2D-карты боя в PNG.
 
-Version 0.11.1, released 2026-12-20. Source repository at https://github.com/websanya/ironscribe.
+Version 0.12.0, released 2026-12-20. Source repository at https://github.com/websanya/ironscribe.
 
 ## Спроектирован для живых групп, а не хрупких демо
 

@@ -2,6 +2,7 @@
 //! SRD monster stat blocks (the `CC-BY-4.0` SRD) with Russian and English names.
 
 use dnd_domain::model::AbilityScores;
+use dnd_domain::scenario::CombatEnemy;
 use serde::{Deserialize, Serialize};
 
 /// A single weapon or spell attack from a monster's action list.
@@ -54,7 +55,7 @@ fn attack(name: &str, to_hit: i8, damage_formula: &str, damage_type: &str) -> Mo
 /// The six starting SRD monsters, with clean Russian and English names.
 #[must_use]
 // `srd_bestiary` repeats the module name; it is the crate's public entry point.
-#[allow(clippy::module_name_repetitions)]
+#[allow(clippy::module_name_repetitions, clippy::too_many_lines)]
 pub fn srd_bestiary() -> Vec<MonsterStatBlock> {
     vec![
         MonsterStatBlock {
@@ -147,7 +148,108 @@ pub fn srd_bestiary() -> Vec<MonsterStatBlock> {
             attacks: vec![attack("Scimitar", 3, "1d6+1", "slashing")],
             traits: vec!["Dark Devotion".to_owned()],
         },
+        MonsterStatBlock {
+            id: "bugbear".to_owned(),
+            name_ru: "Багбир".to_owned(),
+            name_en: "Bugbear".to_owned(),
+            cr: "1".to_owned(),
+            ac: 16,
+            hp_max: 27,
+            speed_ft: 30,
+            abilities: AbilityScores::new(15, 14, 13, 8, 11, 9),
+            attacks: vec![
+                attack("Morningstar", 4, "2d8+2", "piercing"),
+                attack("Javelin", 4, "1d6+2", "piercing"),
+            ],
+            traits: vec!["Brute".to_owned(), "Surprise Attack".to_owned()],
+        },
+        MonsterStatBlock {
+            id: "ogre".to_owned(),
+            name_ru: "Огр".to_owned(),
+            name_en: "Ogre".to_owned(),
+            cr: "2".to_owned(),
+            ac: 11,
+            hp_max: 59,
+            speed_ft: 40,
+            abilities: AbilityScores::new(19, 8, 16, 5, 7, 7),
+            attacks: vec![
+                attack("Greatclub", 6, "2d8+4", "bludgeoning"),
+                attack("Javelin", 6, "2d6+4", "piercing"),
+            ],
+            traits: Vec::new(),
+        },
+        MonsterStatBlock {
+            id: "cult_fanatic".to_owned(),
+            name_ru: "Фанатик культа".to_owned(),
+            name_en: "Cult Fanatic".to_owned(),
+            cr: "2".to_owned(),
+            ac: 13,
+            hp_max: 33,
+            speed_ft: 30,
+            abilities: AbilityScores::new(11, 14, 12, 10, 13, 14),
+            attacks: vec![attack("Dagger", 4, "1d4+2", "piercing")],
+            traits: vec!["Dark Devotion".to_owned(), "Spellcasting".to_owned()],
+        },
+        MonsterStatBlock {
+            id: "wight".to_owned(),
+            name_ru: "Умертвие".to_owned(),
+            name_en: "Wight".to_owned(),
+            cr: "3".to_owned(),
+            ac: 14,
+            hp_max: 45,
+            speed_ft: 30,
+            abilities: AbilityScores::new(15, 14, 16, 10, 13, 15),
+            attacks: vec![
+                attack("Longsword", 4, "1d8+2", "slashing"),
+                attack("Life Drain", 4, "1d6+2", "necrotic"),
+            ],
+            traits: vec!["Sunlight Sensitivity".to_owned()],
+        },
     ]
+}
+
+/// Convert an SRD monster template into a live [`CombatEnemy`] instance.
+#[must_use]
+pub fn to_combat_enemy(
+    monster: &MonsterStatBlock,
+    instance_id: impl Into<String>,
+    is_boss: bool,
+) -> CombatEnemy {
+    let primary = monster.attacks.first();
+    let (to_hit, damage_formula, damage_type) = match primary {
+        Some(atk) => (
+            atk.to_hit,
+            atk.damage_formula.clone(),
+            atk.damage_type.clone(),
+        ),
+        None => (3, "1d6+1".to_owned(), "bludgeoning".to_owned()),
+    };
+    CombatEnemy {
+        id: instance_id.into(),
+        name: monster.name_ru.clone(),
+        hp_current: i32::from(monster.hp_max),
+        hp_max: monster.hp_max,
+        ac: monster.ac,
+        to_hit,
+        damage_formula,
+        damage_type,
+        is_boss,
+        phase: 1,
+        max_phases: if is_boss { 2 } else { 1 },
+        telegraphed_attack: None,
+        defeated: false,
+    }
+}
+
+/// Pick a balanced SRD boss stat block for a given party level (`1..=3+`).
+#[must_use]
+pub fn boss_template_for_level(party_level: u8) -> MonsterStatBlock {
+    let id = match party_level {
+        0..=1 => "bugbear",
+        2 => "cult_fanatic",
+        _ => "wight",
+    };
+    find_monster(id).unwrap_or_else(|| srd_bestiary().remove(0))
 }
 
 /// Look up a monster by id, English name, or Russian name (case-insensitive).
@@ -166,14 +268,29 @@ mod tests {
     use dnd_domain::dice::DiceExpression;
 
     #[test]
-    fn srd_bestiary_contains_the_six_srd_monsters() {
+    fn srd_bestiary_contains_starter_and_boss_srd_monsters() {
         let monsters = srd_bestiary();
-        assert_eq!(monsters.len(), 6);
+        assert_eq!(monsters.len(), 10);
         let ids: Vec<&str> = monsters.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["goblin", "skeleton", "wolf", "bandit", "orc", "cultist"]
+            vec![
+                "goblin",
+                "skeleton",
+                "wolf",
+                "bandit",
+                "orc",
+                "cultist",
+                "bugbear",
+                "ogre",
+                "cult_fanatic",
+                "wight"
+            ]
         );
+        let boss = to_combat_enemy(&boss_template_for_level(1), "boss-1", true);
+        assert!(boss.is_boss);
+        assert_eq!(boss.max_phases, 2);
+        assert!(boss.is_alive());
     }
 
     #[test]

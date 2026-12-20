@@ -5,6 +5,104 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::{Ability, CampaignMode};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneKind {
+    #[default]
+    Explore,
+    Combat,
+    Social,
+    Chase,
+    Heist,
+    Rest,
+    BossFinale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegraphedAttack {
+    pub name: String,
+    pub damage_formula: String,
+    pub save_ability: Ability,
+    pub save_dc: u8,
+    pub description: String,
+}
+
+const fn default_phase() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombatEnemy {
+    pub id: String,
+    pub name: String,
+    pub hp_current: i32,
+    pub hp_max: u16,
+    pub ac: u8,
+    pub to_hit: i8,
+    pub damage_formula: String,
+    pub damage_type: String,
+    #[serde(default)]
+    pub is_boss: bool,
+    #[serde(default = "default_phase")]
+    pub phase: u8,
+    #[serde(default = "default_phase")]
+    pub max_phases: u8,
+    #[serde(default)]
+    pub telegraphed_attack: Option<TelegraphedAttack>,
+    #[serde(default)]
+    pub defeated: bool,
+}
+
+impl CombatEnemy {
+    #[must_use]
+    pub const fn is_alive(&self) -> bool {
+        !self.defeated && self.hp_current > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneTrackKind {
+    Resolve,
+    Distance,
+    Alert,
+}
+
+impl SceneTrackKind {
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Resolve => "Решимость",
+            Self::Distance => "Дистанция",
+            Self::Alert => "Тревога",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneTrack {
+    pub kind: SceneTrackKind,
+    pub label: String,
+    #[serde(default)]
+    pub current: u8,
+    pub max: u8,
+    #[serde(default)]
+    pub flashbacks_left: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactionStanding {
+    pub id: String,
+    pub name: String,
+    pub score: i8,
+}
+
+const fn default_act() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SceneId(pub String);
@@ -30,6 +128,14 @@ pub struct SceneNode {
     pub clues: Vec<String>,
     pub edges: Vec<SceneEdge>,
     pub no_vote_world_event: Option<String>,
+    #[serde(default)]
+    pub kind: SceneKind,
+    #[serde(default)]
+    pub enemies: Vec<CombatEnemy>,
+    #[serde(default = "default_act")]
+    pub act: u8,
+    #[serde(default)]
+    pub track: Option<SceneTrack>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +298,14 @@ pub struct ScenarioGraph {
     pub concept: Option<ScenarioConcept>,
     #[serde(default)]
     pub story_hooks: Vec<StoryHook>,
+    #[serde(default)]
+    pub mode: CampaignMode,
+    #[serde(default = "default_act")]
+    pub total_acts: u8,
+    #[serde(default = "default_act")]
+    pub current_act: u8,
+    #[serde(default)]
+    pub factions: Vec<FactionStanding>,
 }
 
 impl ScenarioGraph {
@@ -553,6 +667,10 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Пока герои спорят, трактирщик гасит свечи и закрывает зал.".into()),
+            kind: SceneKind::Social,
+            enemies: Vec::new(),
+            act: 1,
+            track: None,
         },
     );
     scenes.insert(
@@ -582,6 +700,10 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 },
             ],
             no_vote_world_event: Some("Пока группа медлит на развилке, патруль «Ржавых ключей» выходит первым.".into()),
+            kind: SceneKind::Explore,
+            enemies: Vec::new(),
+            act: 1,
+            track: None,
         },
     );
     scenes.insert(
@@ -605,6 +727,41 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Бандиты переходят в атаку, если партия медлит.".into()),
+            kind: SceneKind::Combat,
+            enemies: vec![
+                CombatEnemy {
+                    id: "bandit-lead".into(),
+                    name: "Атаман засады".into(),
+                    hp_current: 15,
+                    hp_max: 15,
+                    ac: 13,
+                    to_hit: 4,
+                    damage_formula: "1d6+2".into(),
+                    damage_type: "slashing".into(),
+                    is_boss: false,
+                    phase: 1,
+                    max_phases: 1,
+                    telegraphed_attack: None,
+                    defeated: false,
+                },
+                CombatEnemy {
+                    id: "bandit-lookout".into(),
+                    name: "Дозорный с крюком".into(),
+                    hp_current: 11,
+                    hp_max: 11,
+                    ac: 12,
+                    to_hit: 3,
+                    damage_formula: "1d6+1".into(),
+                    damage_type: "piercing".into(),
+                    is_boss: false,
+                    phase: 1,
+                    max_phases: 1,
+                    telegraphed_attack: None,
+                    defeated: false,
+                },
+            ],
+            act: 1,
+            track: None,
         },
     );
     scenes.insert(
@@ -627,6 +784,16 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 requires_vote: false,
             }],
             no_vote_world_event: Some("Проводник уходит, если решение затягивается.".into()),
+            kind: SceneKind::Social,
+            enemies: Vec::new(),
+            act: 1,
+            track: Some(SceneTrack {
+                kind: SceneTrackKind::Resolve,
+                label: "Доверие дозорного".into(),
+                current: 1,
+                max: 4,
+                flashbacks_left: 0,
+            }),
         },
     );
     scenes.insert(
@@ -645,6 +812,24 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
             ],
             edges: vec![],
             no_vote_world_event: Some("Если партия медлит, культ завершает ритуал.".into()),
+            kind: SceneKind::BossFinale,
+            enemies: vec![CombatEnemy {
+                id: "cult-warden".into(),
+                name: "Хранитель алтаря".into(),
+                hp_current: 32,
+                hp_max: 32,
+                ac: 14,
+                to_hit: 5,
+                damage_formula: "1d8+2".into(),
+                damage_type: "necrotic".into(),
+                is_boss: true,
+                phase: 1,
+                max_phases: 2,
+                telegraphed_attack: None,
+                defeated: false,
+            }],
+            act: 1,
+            track: None,
         },
     );
 
@@ -691,6 +876,21 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
                 fallback_note: "Без жетона приходится обходить патруль скрытно или договариваться ценой времени.".into(),
             },
         ],
+        mode: CampaignMode::Oneshot,
+        total_acts: 1,
+        current_act: 1,
+        factions: vec![
+            FactionStanding {
+                id: "city-watch".into(),
+                name: "Городская стража".into(),
+                score: 0,
+            },
+            FactionStanding {
+                id: "rust-keys".into(),
+                name: "Банда «Ржавые ключи»".into(),
+                score: 0,
+            },
+        ],
     }
 }
 
@@ -717,6 +917,10 @@ mod tests {
                 })
                 .collect(),
             no_vote_world_event: None,
+            kind: SceneKind::Explore,
+            enemies: Vec::new(),
+            act: 1,
+            track: None,
         }
     }
 
@@ -739,6 +943,10 @@ mod tests {
             pregens: Vec::new(),
             concept: None,
             story_hooks: Vec::new(),
+            mode: CampaignMode::Oneshot,
+            total_acts: 1,
+            current_act: 1,
+            factions: Vec::new(),
         }
     }
 

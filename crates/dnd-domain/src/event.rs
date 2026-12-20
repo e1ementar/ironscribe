@@ -9,6 +9,7 @@ use crate::model::{
     CampaignId, CharacterId, CharacterSheet, Condition, Item, RollId, RollPurpose, TurnNumber,
     UserId,
 };
+use crate::scenario::SceneTrackKind;
 use crate::window::RollOutcome;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +130,75 @@ pub enum GameEvent {
         outcome: String,
         summary: String,
     },
+    EnemyDamaged {
+        campaign_id: CampaignId,
+        enemy_id: String,
+        enemy_name: String,
+        damage: i32,
+        remaining_hp: i32,
+        defeated: bool,
+    },
+    EnemyAttacked {
+        campaign_id: CampaignId,
+        enemy_id: String,
+        enemy_name: String,
+        target_user_id: UserId,
+        hit: bool,
+        critical: bool,
+        total: i32,
+        target_ac: u8,
+        damage: i32,
+    },
+    BossPhaseChanged {
+        campaign_id: CampaignId,
+        enemy_id: String,
+        enemy_name: String,
+        phase: u8,
+        telegraphed_attack: Option<String>,
+    },
+    ClassAbilityUsed {
+        campaign_id: CampaignId,
+        user_id: UserId,
+        ability_id: String,
+        ability_name: String,
+        effect: String,
+    },
+    PartyRested {
+        campaign_id: CampaignId,
+        long_rest: bool,
+        clock_ticked: bool,
+    },
+    CharacterLeveledUp {
+        campaign_id: CampaignId,
+        user_id: UserId,
+        new_level: u8,
+        perk_id: String,
+    },
+    FactionChanged {
+        campaign_id: CampaignId,
+        faction_id: String,
+        new_score: i8,
+        reason: String,
+    },
+    SceneTrackUpdated {
+        campaign_id: CampaignId,
+        kind: SceneTrackKind,
+        label: String,
+        current: u8,
+        max: u8,
+    },
+    InspirationChanged {
+        campaign_id: CampaignId,
+        user_id: UserId,
+        has_inspiration: bool,
+        reason: String,
+    },
+    SecretDelivered {
+        campaign_id: CampaignId,
+        secret_id: String,
+        recipient_user_id: UserId,
+        title: String,
+    },
 }
 
 impl GameEvent {
@@ -152,7 +222,17 @@ impl GameEvent {
             | Self::ItemUsed { campaign_id, .. }
             | Self::LeadPlanted { campaign_id, .. }
             | Self::LeadResolved { campaign_id, .. }
-            | Self::CampaignFinished { campaign_id, .. } => campaign_id,
+            | Self::CampaignFinished { campaign_id, .. }
+            | Self::EnemyDamaged { campaign_id, .. }
+            | Self::EnemyAttacked { campaign_id, .. }
+            | Self::BossPhaseChanged { campaign_id, .. }
+            | Self::ClassAbilityUsed { campaign_id, .. }
+            | Self::PartyRested { campaign_id, .. }
+            | Self::CharacterLeveledUp { campaign_id, .. }
+            | Self::FactionChanged { campaign_id, .. }
+            | Self::SceneTrackUpdated { campaign_id, .. }
+            | Self::InspirationChanged { campaign_id, .. }
+            | Self::SecretDelivered { campaign_id, .. } => campaign_id,
         }
     }
 }

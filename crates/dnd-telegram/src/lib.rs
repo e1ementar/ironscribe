@@ -5,6 +5,7 @@ pub mod bot;
 pub mod cleanup;
 pub mod releases;
 pub mod target;
+pub mod v012;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -29,6 +30,16 @@ pub const CB_PREFIX_JOIN: &str = "jc:";
 pub const CB_PREFIX_VOTE: &str = "v:";
 pub const CB_PREFIX_RESTART_OK: &str = "ro:";
 pub const CB_PREFIX_RESTART_CANCEL: &str = "rc:";
+pub const CB_PREFIX_ABILITY: &str = "ab:";
+pub const CB_PREFIX_AID: &str = "aid:";
+pub const CB_PREFIX_REVIVE: &str = "rev:";
+pub const CB_PREFIX_REST: &str = "rst:";
+pub const CB_PREFIX_PERK: &str = "prk:";
+pub const CB_PREFIX_SECRET: &str = "sec:";
+pub const CB_PREFIX_SHARE_HERO: &str = "sh:";
+pub const CB_PREFIX_FORMAT: &str = "fmt:";
+pub const CB_PREFIX_INSPIRATION: &str = "ins:";
+pub const CB_PREFIX_PAY: &str = "pay:";
 pub const CB_NOOP_DISABLED: &str = "noop";
 
 /// Maps Ironscribe inline button `callback_data` prefixes to Bot API 10.5 styles/disabled state.
@@ -47,9 +58,23 @@ impl ButtonPolicy for IronscribeButtonPolicy {
                 disabled: true,
             };
         }
-        let style = if data.starts_with(CB_PREFIX_ROLL) || data.starts_with(CB_PREFIX_VOTE) {
+        let style = if data.starts_with(CB_PREFIX_ROLL)
+            || data.starts_with(CB_PREFIX_VOTE)
+            || data.starts_with(CB_PREFIX_ABILITY)
+            || data.starts_with(CB_PREFIX_REST)
+            || data.starts_with(CB_PREFIX_SECRET)
+            || data.starts_with(CB_PREFIX_FORMAT)
+            || data.starts_with(CB_PREFIX_INSPIRATION)
+            || data.starts_with(CB_PREFIX_PAY)
+        {
             Some(ButtonStyle::Primary)
-        } else if data.starts_with(CB_PREFIX_SAFE) || data.starts_with(CB_PREFIX_JOIN) {
+        } else if data.starts_with(CB_PREFIX_SAFE)
+            || data.starts_with(CB_PREFIX_JOIN)
+            || data.starts_with(CB_PREFIX_AID)
+            || data.starts_with(CB_PREFIX_REVIVE)
+            || data.starts_with(CB_PREFIX_PERK)
+            || data.starts_with(CB_PREFIX_SHARE_HERO)
+        {
             Some(ButtonStyle::Success)
         } else if data.starts_with(CB_PREFIX_RESTART_OK) {
             Some(ButtonStyle::Danger)
@@ -78,6 +103,10 @@ impl RawObserver for MetricsRawObserver {
             "deleteMessage" => "deleteMessage",
             "deleteMessages" => "deleteMessages",
             "setMessageReaction" => "setMessageReaction",
+            "sendEphemeralMessage" => "sendEphemeralMessage",
+            "setChatMemberTag" => "setChatMemberTag",
+            "getChatMember" => "getChatMember",
+            "setMyCommands" => "setMyCommands",
             _ => "raw_other",
         };
         self.metrics

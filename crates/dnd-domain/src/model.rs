@@ -84,6 +84,108 @@ impl CampaignRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CampaignMode {
+    #[default]
+    Oneshot,
+    Evening,
+    Saga,
+}
+
+impl CampaignMode {
+    #[must_use]
+    pub const fn total_acts(self) -> u8 {
+        match self {
+            Self::Oneshot => 1,
+            Self::Evening => 2,
+            Self::Saga => 3,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_max_windows(self) -> u16 {
+        match self {
+            Self::Oneshot => 12,
+            Self::Evening => 24,
+            Self::Saga => 36,
+        }
+    }
+
+    #[must_use]
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Oneshot => "Вылазка (1 акт)",
+            Self::Evening => "Вечер (2 акта)",
+            Self::Saga => "Сага (3 акта)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartySecret {
+    pub id: String,
+    pub campaign_id: CampaignId,
+    pub recipient_user_id: UserId,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub revealed_to_party: bool,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+const fn default_current_act() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignProjection {
+    #[serde(default)]
+    pub current_scene_id: String,
+    #[serde(default = "default_current_act")]
+    pub current_act: u8,
+    #[serde(default)]
+    pub front_clock_current: u8,
+    #[serde(default)]
+    pub short_rests_taken: u8,
+    #[serde(default)]
+    pub long_rests_taken: u8,
+    #[serde(default)]
+    pub active_enemies: Vec<crate::scenario::CombatEnemy>,
+    #[serde(default)]
+    pub active_track: Option<crate::scenario::SceneTrack>,
+    #[serde(default)]
+    pub factions: Vec<crate::scenario::FactionStanding>,
+    #[serde(default)]
+    pub aided_users: BTreeMap<UserId, UserId>,
+    #[serde(default)]
+    pub pending_level_ups: Vec<UserId>,
+    #[serde(default)]
+    pub recent_narrations: Vec<String>,
+    #[serde(default)]
+    pub complications_pending: u8,
+}
+
+impl Default for CampaignProjection {
+    fn default() -> Self {
+        Self {
+            current_scene_id: String::new(),
+            current_act: default_current_act(),
+            front_clock_current: 0,
+            short_rests_taken: 0,
+            long_rests_taken: 0,
+            active_enemies: Vec::new(),
+            active_track: None,
+            factions: Vec::new(),
+            aided_users: BTreeMap::new(),
+            pending_level_ups: Vec::new(),
+            recent_narrations: Vec::new(),
+            complications_pending: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignSettings {
     pub ruleset: RulesetKind,
@@ -94,6 +196,8 @@ pub struct CampaignSettings {
     pub show_en_terms_hint: bool,
     #[serde(default)]
     pub window_preset: crate::window::WindowPreset,
+    #[serde(default)]
+    pub campaign_mode: CampaignMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +467,12 @@ pub struct CharacterSheet {
     #[serde(default)]
     pub exhaustion_level: u8,
     pub auto_roll: bool,
+    #[serde(default)]
+    pub inspiration: bool,
+    #[serde(default)]
+    pub perks: Vec<String>,
+    #[serde(default)]
+    pub class_ability_uses: BTreeMap<String, u8>,
 }
 
 impl CharacterSheet {
@@ -396,6 +506,9 @@ impl CharacterSheet {
             conditions: Vec::new(),
             exhaustion_level: 0,
             auto_roll: false,
+            inspiration: false,
+            perks: Vec::new(),
+            class_ability_uses: BTreeMap::new(),
         }
     }
 
