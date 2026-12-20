@@ -12,7 +12,8 @@ use clap::Parser;
 use dnd_ai::crypto::KeyCipher;
 use dnd_ai::openai::{OpenAiCompatibleProvider, OpenAiConfig};
 use dnd_ai::provider::{
-    CompletionRequest, CompletionResponse, LlmError, LlmProvider, LlmStage, ProviderKind,
+    CompletionRequest, CompletionResponse, HttpFailureKind, LlmError, LlmProvider, LlmStage,
+    ProviderKind,
 };
 use dnd_domain::event::{GameEvent, RecordedEvent, TurnSnapshot};
 use dnd_domain::memory::EpisodeSummary;
@@ -1172,8 +1173,15 @@ fn classify_llm_error_kind(err: &LlmError) -> &'static str {
         LlmError::Truncated(_) => "truncated",
         LlmError::InvalidResponse(raw) if raw.contains("429") => "rate_limit",
         LlmError::InvalidResponse(_) => "invalid_response",
-        LlmError::Http(raw) if raw.is_timeout() => "timeout",
-        LlmError::Http(_) => "http",
+        LlmError::Http {
+            kind: HttpFailureKind::Timeout,
+            ..
+        } => "timeout",
+        LlmError::Http {
+            kind: HttpFailureKind::BodyTooLarge { .. },
+            ..
+        } => "response_too_large",
+        LlmError::Http { .. } => "http",
     }
 }
 

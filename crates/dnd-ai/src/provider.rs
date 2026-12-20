@@ -104,10 +104,22 @@ pub struct CompletionResponse {
     pub reasoning_tokens: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpFailureKind {
+    Timeout,
+    Connect,
+    BodyTooLarge { limit: usize },
+    Transport,
+}
+
 #[derive(Debug, Error)]
 pub enum LlmError {
-    #[error("provider HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    #[error("provider HTTP {kind_label} error: {message}")]
+    Http {
+        kind: HttpFailureKind,
+        kind_label: &'static str,
+        message: String,
+    },
     #[error("provider returned invalid response: {0}")]
     InvalidResponse(String),
     #[error("provider response was truncated at max_tokens: {0}")]
@@ -116,6 +128,45 @@ pub enum LlmError {
     QuotaExceeded,
     #[error("provider billing or quota exhausted: {0}")]
     BillingExhausted(String),
+}
+
+impl LlmError {
+    /// Convert a `reqwest::Error` into a URL-redacted [`LlmError::Http`].
+    #[must_use]
+    pub fn from_reqwest(err: reqwest::Error) -> Self {
+        let (kind, kind_label) = if err.is_timeout() {
+            (HttpFailureKind::Timeout, "timeout")
+        } else if err.is_connect() {
+            (HttpFailureKind::Connect, "connect")
+        } else {
+            (HttpFailureKind::Transport, "transport")
+        };
+        Self::Http {
+            kind,
+            kind_label,
+            message: err.without_url().to_string(),
+        }
+    }
+
+    #[must_use]
+    pub fn response_too_large(limit: usize) -> Self {
+        Self::Http {
+            kind: HttpFailureKind::BodyTooLarge { limit },
+            kind_label: "response_too_large",
+            message: format!("response body exceeded {limit} bytes limit"),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Http {
+                kind: HttpFailureKind::Timeout,
+                ..
+            }
+        )
+    }
 }
 
 #[async_trait]

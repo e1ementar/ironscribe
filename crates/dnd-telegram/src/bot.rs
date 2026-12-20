@@ -557,7 +557,10 @@ pub(crate) async fn maybe_notify_admin_billing_exhausted(
     let Some(prev_slot) = ctx.claim_billing_alert_slot(now_ms()) else {
         return;
     };
-    let snippet: String = raw_err.chars().take(240).collect();
+    let snippet: String = dnd_ai::openai::redact_secrets_in_text(raw_err)
+        .chars()
+        .take(240)
+        .collect();
     let mut alert = format!(
         "<b>Ironscribe: закончился баланс или квота LLM API</b>\n\
          Модели: DM=<code>{}</code>, Router=<code>{}</code>\n\
@@ -594,7 +597,10 @@ pub(crate) async fn maybe_notify_admin_dead_outbox(
     let Some(prev_slot) = ctx.claim_dead_outbox_alert_slot(now_ms()) else {
         return;
     };
-    let snippet: String = raw_err.chars().take(240).collect();
+    let snippet: String = dnd_ai::openai::redact_secrets_in_text(raw_err)
+        .chars()
+        .take(240)
+        .collect();
     let alert = format!(
         "<b>Ironscribe: доставка итога хода переведена в dead-letter</b>\n\
          Outbox ID: <code>{}</code>\n\
@@ -616,7 +622,7 @@ pub(crate) async fn report_error_with_ctx<E: std::fmt::Display>(
     ctx: &BotContext,
     err: E,
 ) -> ResponseResult<()> {
-    let raw = err.to_string();
+    let raw = dnd_ai::openai::redact_secrets_in_text(&err.to_string());
     tracing::warn!("bot error: {raw}");
     if is_billing_exhausted_str(&raw) {
         let html = format_billing_exhausted_html(

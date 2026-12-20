@@ -9,8 +9,8 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
-    CompletionRequest, CompletionResponse, LlmError, LlmProvider, ProviderKind, ToolCall,
-    ToolChoice,
+    CompletionRequest, CompletionResponse, HttpFailureKind, LlmError, LlmProvider, ProviderKind,
+    ToolCall, ToolChoice,
 };
 
 const MAX_ERROR_BODY_BYTES: usize = 2048;
@@ -74,7 +74,12 @@ impl Resolve for FilteringDnsResolver {
 /// Validate a base URL against SSRF in hosted mode.
 pub fn validate_base_url(url: &str, allow_private: bool) -> Result<reqwest::Url, LlmError> {
     let raw_parsed = reqwest::Url::parse(url)
-        .map_err(|e| LlmError::InvalidResponse(format!("invalid base_url: {e}")))?;
+        .map_err(|_| LlmError::InvalidResponse("invalid base_url syntax".into()))?;
+    if !raw_parsed.username().is_empty() || raw_parsed.password().is_some() {
+        return Err(LlmError::InvalidResponse(
+            "base_url must not contain userinfo credentials".into(),
+        ));
+    }
     if raw_parsed.query().is_some() || raw_parsed.fragment().is_some() {
         return Err(LlmError::InvalidResponse(
             "base_url must not contain query parameters or fragments".into(),
@@ -86,7 +91,7 @@ pub fn validate_base_url(url: &str, allow_private: bool) -> Result<reqwest::Url,
         format!("{url}/")
     };
     let parsed = reqwest::Url::parse(&normalized)
-        .map_err(|e| LlmError::InvalidResponse(format!("invalid base_url: {e}")))?;
+        .map_err(|_| LlmError::InvalidResponse("invalid base_url syntax".into()))?;
 
     if !allow_private {
         if parsed.scheme() != "https" {
@@ -306,8 +311,10 @@ struct Usage {
 impl OpenAiCompatibleProvider {
     pub fn new(config: OpenAiConfig) -> Result<Self, LlmError> {
         let base = validate_base_url(&config.base_url, config.allow_private_urls)?;
+        let total_timeout = config.timeout_secs.max(1);
         let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            .connect_timeout(Duration::from_secs(15.min(total_timeout)))
+            .timeout(Duration::from_secs(total_timeout))
             .redirect(reqwest::redirect::Policy::none());
         if !config.allow_private_urls {
             builder = builder.dns_resolver(Arc::new(FilteringDnsResolver));
@@ -328,7 +335,7 @@ impl OpenAiCompatibleProvider {
             // Explicitly disable ambient environment proxies unless `proxy_url` was configured.
             builder = builder.no_proxy();
         }
-        let client = builder.build().map_err(LlmError::Http)?;
+        let client = builder.build().map_err(LlmError::from_reqwest)?;
         Ok(Self {
             config,
             base,
@@ -342,10 +349,11 @@ impl OpenAiCompatibleProvider {
             .map_err(|e| LlmError::InvalidResponse(format!("bad endpoint url: {e}")))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn send_with_retry(
         &self,
         body: &serde_json::Value,
-    ) -> Result<serde_json::Value, LlmError> {
+    ) -> Result<ChatCompletionsResponse, LlmError> {
         const MAX_RETRIES: u32 = 3;
         const MAX_TIMEOUT_RETRIES: u32 = 1;
         let mut attempt = 0u32;
@@ -364,7 +372,7 @@ impl OpenAiCompatibleProvider {
                     if err.is_timeout() {
                         timeout_retries += 1;
                         if timeout_retries > MAX_TIMEOUT_RETRIES {
-                            return Err(LlmError::Http(err));
+                            return Err(LlmError::from_reqwest(err));
                         }
                         tokio::time::sleep(backoff_with_jitter(timeout_retries, None)).await;
                         continue;
@@ -372,7 +380,7 @@ impl OpenAiCompatibleProvider {
                     let retryable = err.is_connect();
                     attempt += 1;
                     if !retryable || attempt > MAX_RETRIES {
-                        return Err(LlmError::Http(err));
+                        return Err(LlmError::from_reqwest(err));
                     }
                     tokio::time::sleep(backoff_with_jitter(attempt, None)).await;
                     continue;
@@ -426,49 +434,183 @@ impl OpenAiCompatibleProvider {
                 )));
             }
 
-            let bytes = read_capped_bytes(resp, MAX_SUCCESS_BODY_BYTES).await?;
-            return serde_json::from_slice(&bytes).map_err(|e| {
+            let bytes = match read_capped_bytes(resp, MAX_SUCCESS_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(ReadBodyError::TooLarge) => {
+                    return Err(LlmError::response_too_large(MAX_SUCCESS_BODY_BYTES));
+                }
+                Err(ReadBodyError::Timeout(msg)) => {
+                    timeout_retries += 1;
+                    if timeout_retries > MAX_TIMEOUT_RETRIES {
+                        return Err(LlmError::Http {
+                            kind: HttpFailureKind::Timeout,
+                            kind_label: "timeout",
+                            message: msg,
+                        });
+                    }
+                    tokio::time::sleep(backoff_with_jitter(timeout_retries, None)).await;
+                    continue;
+                }
+                Err(ReadBodyError::Transport(msg)) => {
+                    timeout_retries += 1;
+                    if timeout_retries > MAX_TIMEOUT_RETRIES {
+                        return Err(LlmError::Http {
+                            kind: HttpFailureKind::Transport,
+                            kind_label: "transport",
+                            message: msg,
+                        });
+                    }
+                    tokio::time::sleep(backoff_with_jitter(timeout_retries, None)).await;
+                    continue;
+                }
+            };
+            return serde_json::from_slice::<ChatCompletionsResponse>(&bytes).map_err(|e| {
                 LlmError::InvalidResponse(format!("malformed JSON in response: {e}"))
             });
         }
     }
 }
 
-async fn read_capped_bytes(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>, LlmError> {
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(LlmError::Http)? {
-        if buf.len().saturating_add(chunk.len()) > limit {
-            return Err(LlmError::InvalidResponse(format!(
-                "response body exceeded {limit} bytes limit"
-            )));
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadBodyError {
+    TooLarge,
+    Timeout(String),
+    Transport(String),
+}
+
+async fn read_capped_bytes(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ReadBodyError> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(ReadBodyError::TooLarge);
+    }
+    let init_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(8192, |l| l.min(limit));
+    let mut buf = Vec::with_capacity(init_cap);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return Err(ReadBodyError::TooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let is_timeout = err.is_timeout();
+                let msg = err.without_url().to_string();
+                return Err(if is_timeout {
+                    ReadBodyError::Timeout(msg)
+                } else {
+                    ReadBodyError::Transport(msg)
+                });
+            }
         }
-        buf.extend_from_slice(&chunk);
     }
     Ok(buf)
 }
 
 async fn read_error_body(mut resp: reqwest::Response) -> String {
     let cap = MAX_ERROR_BODY_BYTES * 4;
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remain = cap.saturating_sub(buf.len());
-        if remain == 0 {
-            break;
+    let init_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map_or(512, |l| l.min(cap));
+    let mut buf = Vec::with_capacity(init_cap);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remain = cap.saturating_sub(buf.len());
+                if remain == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err.without_url(),
+                    "error response body truncated mid-stream"
+                );
+                break;
+            }
         }
-        buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
     }
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Mask likely API keys and Bearer tokens before writing provider text to logs or admin alerts.
+#[must_use]
+pub fn redact_secrets_in_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let rem = &input[char_byte_idx(input, i)..];
+        if rem.starts_with("sk-") || rem.starts_with("AIza") {
+            let mut end = i;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | '_'))
+            {
+                end += 1;
+            }
+            if end - i >= 10 {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case("bearer ") {
+            out.push_str(&rem[..7]);
+            let mut end = i + 7;
+            while end < chars.len() && chars[end].is_ascii_whitespace() {
+                out.push(chars[end]);
+                end += 1;
+            }
+            let tok_start = end;
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && !matches!(chars[end], '"' | '\'' | ',' | ';' | ')' | '}')
+            {
+                end += 1;
+            }
+            if end > tok_start {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn char_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
 fn truncate_error_body(raw: &str) -> String {
-    if raw.len() <= MAX_ERROR_BODY_BYTES {
-        return raw.to_owned();
+    let redacted = redact_secrets_in_text(raw);
+    if redacted.len() <= MAX_ERROR_BODY_BYTES {
+        return redacted;
     }
     let mut end = MAX_ERROR_BODY_BYTES;
-    while !raw.is_char_boundary(end) {
+    while !redacted.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}... [truncated {} bytes]", &raw[..end], raw.len() - end)
+    format!(
+        "{}... [truncated {} bytes]",
+        &redacted[..end],
+        redacted.len() - end
+    )
 }
 
 fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -530,6 +672,20 @@ fn encode_tool_choice(choice: Option<&ToolChoice>, has_tools: bool) -> Option<se
     }
 }
 
+fn normalize_reasoning_effort(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+}
+
+fn effective_max_tokens(requested: u32, reasoning_effort: Option<&str>) -> u32 {
+    match reasoning_effort.map(str::to_ascii_lowercase).as_deref() {
+        Some("high" | "xhigh") => requested.max(16_384),
+        Some("medium") => requested.max(12_288),
+        Some("low") => requested.max(4_096),
+        _ => requested,
+    }
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiCompatibleProvider {
     fn kind(&self) -> ProviderKind {
@@ -574,10 +730,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
             .collect();
 
         let tool_choice = encode_tool_choice(request.tool_choice.as_ref(), !tools.is_empty());
+        let reasoning_effort = normalize_reasoning_effort(request.reasoning_effort.as_deref());
+        let scaled_max_tokens = effective_max_tokens(request.max_tokens, reasoning_effort);
         let (max_tokens, max_completion_tokens) = if uses_max_completion_tokens(&request.model) {
-            (None, Some(request.max_tokens))
+            (None, Some(scaled_max_tokens))
         } else {
-            (Some(request.max_tokens), None)
+            (Some(scaled_max_tokens), None)
         };
 
         let body = serde_json::to_value(ChatCompletionsRequest {
@@ -587,16 +745,12 @@ impl LlmProvider for OpenAiCompatibleProvider {
             tool_choice,
             max_tokens,
             max_completion_tokens,
-            reasoning_effort: request
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
+            reasoning_effort,
         })
         .map_err(|e| LlmError::InvalidResponse(format!("failed to encode request: {e}")))?;
 
-        let json = self.send_with_retry(&body).await?;
-        parse_chat_completion(&json)
+        let parsed = self.send_with_retry(&body).await?;
+        parse_chat_completion(parsed)
     }
 }
 
@@ -686,10 +840,7 @@ fn extract_message_text(content: Option<serde_json::Value>) -> Option<String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_chat_completion(json: &serde_json::Value) -> Result<CompletionResponse, LlmError> {
-    let parsed: ChatCompletionsResponse = serde_json::from_value(json.clone())
-        .map_err(|e| LlmError::InvalidResponse(format!("bad completions payload: {e}")))?;
-
+fn parse_chat_completion(parsed: ChatCompletionsResponse) -> Result<CompletionResponse, LlmError> {
     let choice = parsed
         .choices
         .into_iter()
@@ -874,7 +1025,7 @@ mod tests {
             "usage": { "prompt_tokens": 120, "completion_tokens": 35 }
         });
 
-        let resp = parse_chat_completion(&json).unwrap();
+        let resp = parse_chat_completion(serde_json::from_value(json).unwrap()).unwrap();
         assert_eq!(resp.tool_calls.len(), 1);
         assert_eq!(resp.tool_calls[0].name, "propose_stakes");
         assert_eq!(resp.tool_calls[0].arguments["dc"], 15);
@@ -956,7 +1107,7 @@ mod tests {
             }]
         });
         assert!(matches!(
-            parse_chat_completion(&truncated),
+            parse_chat_completion(serde_json::from_value(truncated).unwrap()),
             Err(LlmError::Truncated(_))
         ));
 
@@ -978,8 +1129,162 @@ mod tests {
             }]
         });
         assert!(matches!(
-            parse_chat_completion(&truncated_empty),
+            parse_chat_completion(serde_json::from_value(truncated_empty).unwrap()),
             Err(LlmError::Truncated(_))
         ));
+    }
+
+    #[test]
+    fn rejects_userinfo_url_redacts_secrets_and_scales_thinking_tokens() {
+        let err = validate_base_url("https://user:secret@api.openai.com/v1", false).unwrap_err();
+        assert!(!err.to_string().contains("secret"));
+
+        let masked = redact_secrets_in_text(
+            "bad key sk-proj-1234567890abcdef and AIzaSy1234567890abcdef with Bearer tok_secret_12345",
+        );
+        assert!(!masked.contains("sk-proj-1234567890abcdef"));
+        assert!(!masked.contains("AIzaSy1234567890abcdef"));
+        assert!(!masked.contains("tok_secret_12345"));
+        assert!(masked.contains("[REDACTED]"));
+
+        assert_eq!(normalize_reasoning_effort(Some("none")), None);
+        assert_eq!(normalize_reasoning_effort(Some(" None ")), None);
+        assert_eq!(normalize_reasoning_effort(Some("  ")), None);
+        assert_eq!(normalize_reasoning_effort(Some("high")), Some("high"));
+
+        assert_eq!(effective_max_tokens(2048, None), 2048);
+        assert_eq!(effective_max_tokens(2048, Some("low")), 4096);
+        assert_eq!(effective_max_tokens(4096, Some("medium")), 12_288);
+        assert_eq!(effective_max_tokens(4096, Some("high")), 16_384);
+        assert_eq!(effective_max_tokens(24_000, Some("high")), 24_000);
+    }
+
+    async fn spawn_loopback_server<F, Fut>(handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: FnOnce(tokio::net::TcpStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 1024];
+            let mut total = 0usize;
+            while total < req_buf.len() {
+                match stream.read(&mut req_buf[total..]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        total += n;
+                        if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            handler(stream).await;
+        });
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn loopback_http_body_reader_classifies_limits_timeouts_and_strips_urls() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Reads body within limit.
+        let (addr, server) = spawn_loopback_server(|mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello")
+                .await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(read_capped_bytes(resp, 1024).await.unwrap(), b"hello");
+        server.await.unwrap();
+
+        // 2. Rejects Content-Length over limit early.
+        let (addr, server) = spawn_loopback_server(|mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n")
+                .await;
+            let _ = stream.write_all(&[b'x'; 64]).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(
+            read_capped_bytes(resp, 32).await.unwrap_err(),
+            ReadBodyError::TooLarge
+        );
+        server.await.unwrap();
+
+        // 3. Rejects streamed chunked body over limit.
+        let (addr, server) = spawn_loopback_server(|mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n40\r\n")
+                .await;
+            let _ = stream.write_all(&[b'x'; 64]).await;
+            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(
+            read_capped_bytes(resp, 32).await.unwrap_err(),
+            ReadBodyError::TooLarge
+        );
+        server.await.unwrap();
+
+        // 4. Classifies mid-body timeout separately and strips URL.
+        let (addr, server) = spawn_loopback_server(|mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n0123456789")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let _ = stream.write_all(&[b'y'; 90]).await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let resp = client
+            .get(format!("http://{addr}/secret-path"))
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await
+            .unwrap();
+        match read_capped_bytes(resp, 1024).await.unwrap_err() {
+            ReadBodyError::Timeout(msg) => {
+                assert!(!msg.contains("127.0.0.1"), "URL leaked: {msg}");
+                assert!(!msg.contains("secret-path"), "path leaked: {msg}");
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        server.abort();
+
+        // 5. Classifies truncated body as Transport and strips URL.
+        let (addr, server) = spawn_loopback_server(|mut stream| async move {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n01234")
+                .await;
+            let _ = stream.shutdown().await;
+        })
+        .await;
+        let resp = client
+            .get(format!("http://{addr}/secret-path"))
+            .send()
+            .await
+            .unwrap();
+        match read_capped_bytes(resp, 1024).await.unwrap_err() {
+            ReadBodyError::Transport(msg) => {
+                assert!(!msg.contains("127.0.0.1"), "URL leaked: {msg}");
+                assert!(!msg.contains("secret-path"), "path leaked: {msg}");
+            }
+            other => panic!("expected Transport, got {other:?}"),
+        }
+        server.await.unwrap();
     }
 }
