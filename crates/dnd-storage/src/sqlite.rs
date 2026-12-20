@@ -909,6 +909,53 @@ impl Storage for SqliteStorage {
             }
         }
 
+        if let Some(new_chapter) = commit.prune_stale_rest_before_chapter {
+            let now_ms = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+            sqlx::query(
+                "UPDATE deferred_events
+                    SET status = 'expired',
+                        updated_at_ms = ?3
+                  WHERE campaign_id = ?1
+                    AND status = 'pending'
+                    AND expire_on_chapter_change = 1
+                    AND created_chapter < ?2",
+            )
+            .bind(&commit.campaign_id.0)
+            .bind(to_i32(new_chapter)?)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for deferred in &commit.deferred_events {
+            let status = match deferred.status.as_str() {
+                "pending" | "delivered" | "expired" => deferred.status.as_str(),
+                _ => "pending",
+            };
+            sqlx::query(
+                "INSERT INTO deferred_events
+                    (dedupe_key, campaign_id, source_id, event_kind, effect_key, recipient, reason,
+                     created_chapter, expire_on_chapter_change, status, payload_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(dedupe_key) DO NOTHING",
+            )
+            .bind(&deferred.dedupe_key)
+            .bind(&deferred.campaign_id.0)
+            .bind(&deferred.source_id)
+            .bind(&deferred.event_kind)
+            .bind(&deferred.effect_key)
+            .bind(&deferred.recipient)
+            .bind(&deferred.reason)
+            .bind(to_i32(deferred.created_chapter)?)
+            .bind(i32::from(deferred.expire_on_chapter_change))
+            .bind(status)
+            .bind(serde_json::to_string(&deferred.payload_json)?)
+            .bind(to_i64(deferred.created_at_ms)?)
+            .bind(to_i64(deferred.updated_at_ms)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         if commit.advance_turn {
             campaign.next_turn();
         }
@@ -2826,6 +2873,93 @@ impl Storage for SqliteStorage {
         }
     }
 
+    async fn list_pending_deferred_events(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Vec<crate::DeferredEventRecord>> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT dedupe_key, campaign_id, source_id, event_kind, effect_key, recipient, reason,
+                    created_chapter, expire_on_chapter_change, status, payload_json, created_at_ms, updated_at_ms
+               FROM deferred_events
+              WHERE campaign_id = ?1 AND status = 'pending'
+              ORDER BY created_at_ms ASC, dedupe_key ASC",
+        )
+        .bind(&campaign_id.0)
+        .fetch_all(&self.reader)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            dedupe_key,
+            cid,
+            source_id,
+            event_kind,
+            effect_key,
+            recipient,
+            reason,
+            created_chapter,
+            expire_on_chapter_change,
+            status,
+            payload_str,
+            created_at_ms,
+            updated_at_ms,
+        ) in rows
+        {
+            let payload_json: serde_json::Value =
+                serde_json::from_str(&payload_str).map_err(StorageError::Decode)?;
+            out.push(crate::DeferredEventRecord {
+                dedupe_key,
+                campaign_id: CampaignId(cid),
+                source_id,
+                event_kind,
+                effect_key,
+                recipient,
+                reason,
+                created_chapter: u32::try_from(created_chapter)
+                    .map_err(|_| StorageError::OutOfRange(i128::from(created_chapter)))?,
+                expire_on_chapter_change: expire_on_chapter_change != 0,
+                status,
+                payload_json,
+                created_at_ms: to_u64(created_at_ms)?,
+                updated_at_ms: to_u64(updated_at_ms)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn mark_deferred_event_delivered(
+        &self,
+        campaign_id: &CampaignId,
+        dedupe_key: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE deferred_events
+                SET status = 'delivered', updated_at_ms = ?3
+              WHERE campaign_id = ?1 AND dedupe_key = ?2 AND status = 'pending'",
+        )
+        .bind(&campaign_id.0)
+        .bind(dedupe_key)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn close(&self) -> Result<()> {
         self.close_pools().await;
         Ok(())
@@ -3670,6 +3804,8 @@ mod tests {
             updated_projection: None,
             turn_record: None,
             outbox_delivery: None,
+            deferred_events: Vec::new(),
+            prune_stale_rest_before_chapter: None,
             advance_turn: true,
         };
         assert!(matches!(
@@ -3885,6 +4021,8 @@ mod tests {
             updated_projection: None,
             turn_record: None,
             outbox_delivery: None,
+            deferred_events: Vec::new(),
+            prune_stale_rest_before_chapter: None,
             advance_turn: true,
         };
         assert!(matches!(
@@ -4237,6 +4375,8 @@ mod tests {
             updated_projection: None,
             turn_record: Some(rec.clone()),
             outbox_delivery: None,
+            deferred_events: Vec::new(),
+            prune_stale_rest_before_chapter: None,
             advance_turn: true,
         };
         assert!(matches!(
@@ -4260,10 +4400,166 @@ mod tests {
             updated_projection: None,
             turn_record: Some(rec.clone()),
             outbox_delivery: None,
+            deferred_events: Vec::new(),
+            prune_stale_rest_before_chapter: None,
             advance_turn: true,
         };
         storage.commit_turn_resolution(&good_commit).await.unwrap();
         assert_eq!(storage.get_turn_record(&id).await.unwrap(), Some(rec));
         assert!(storage.get_turn_record("missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn deferred_events_dedupe_chapter_expiry_and_delivery() {
+        use dnd_domain::window::WindowKind;
+        let storage = memory_storage().await;
+        let camp = storage
+            .upsert_campaign(&campaign_fixture("c-def", -955))
+            .await
+            .unwrap();
+        let w1 = storage
+            .upsert_window(&ActionWindow {
+                id: WindowId("w-def-1".into()),
+                campaign_id: camp.id.clone(),
+                scene_id: "s1".into(),
+                kind: WindowKind::Action,
+                status: WindowStatus::Open,
+                opens_at_ms: 100,
+                deadline_ms: 500,
+                version: 1,
+                scoreboard_message_id: None,
+                slots: std::collections::BTreeMap::new(),
+                vote: None,
+                closing_started_at_ms: None,
+                resolve_attempts: 0,
+                next_retry_at_ms: None,
+                reminded_before_deadline: false,
+            })
+            .await
+            .unwrap();
+        let key_rest =
+            crate::deferred_event_dedupe_key(&camp.id, "rest-1", "chapter_rest", "group");
+        let key_reward = crate::deferred_event_dedupe_key(&camp.id, "rew-1", "grant_loot", "group");
+        let ev_rest = crate::DeferredEventRecord {
+            dedupe_key: key_rest.clone(),
+            campaign_id: camp.id.clone(),
+            source_id: "rest-1".into(),
+            event_kind: "rest".into(),
+            effect_key: "chapter_rest".into(),
+            recipient: "group".into(),
+            reason: "deferred_behind_threat".into(),
+            created_chapter: 1,
+            expire_on_chapter_change: true,
+            status: "pending".into(),
+            payload_json: serde_json::json!({"fact": "Привал в башне"}),
+            created_at_ms: 200,
+            updated_at_ms: 200,
+        };
+        let ev_reward = crate::DeferredEventRecord {
+            dedupe_key: key_reward.clone(),
+            campaign_id: camp.id.clone(),
+            source_id: "rew-1".into(),
+            event_kind: "reward".into(),
+            effect_key: "grant_loot".into(),
+            recipient: "group".into(),
+            reason: "deferred_behind_threat".into(),
+            created_chapter: 1,
+            expire_on_chapter_change: false,
+            status: "pending".into(),
+            payload_json: serde_json::json!({"fact": "Склад за аркой"}),
+            created_at_ms: 201,
+            updated_at_ms: 201,
+        };
+        // Duplicate key inside the same commit must be inserted once (idempotent).
+        let commit1 = TurnCommit {
+            campaign_id: camp.id.clone(),
+            expected_campaign_version: camp.version,
+            closed_window: w1,
+            next_window: None,
+            updated_characters: Vec::new(),
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            updated_projection: None,
+            turn_record: None,
+            outbox_delivery: None,
+            deferred_events: vec![ev_rest, ev_reward.clone(), ev_reward],
+            prune_stale_rest_before_chapter: None,
+            advance_turn: true,
+        };
+        let res1 = storage.commit_turn_resolution(&commit1).await.unwrap();
+        let pending = storage
+            .list_pending_deferred_events(&camp.id)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 2);
+
+        // Advancing to chapter 2 expires stale rest but preserves durable reward.
+        let w2 = storage
+            .upsert_window(&ActionWindow {
+                id: WindowId("w-def-2".into()),
+                campaign_id: camp.id.clone(),
+                scene_id: "s2".into(),
+                kind: WindowKind::Action,
+                status: WindowStatus::Open,
+                opens_at_ms: 600,
+                deadline_ms: 900,
+                version: 1,
+                scoreboard_message_id: None,
+                slots: std::collections::BTreeMap::new(),
+                vote: None,
+                closing_started_at_ms: None,
+                resolve_attempts: 0,
+                next_retry_at_ms: None,
+                reminded_before_deadline: false,
+            })
+            .await
+            .unwrap();
+        let commit2 = TurnCommit {
+            campaign_id: camp.id.clone(),
+            expected_campaign_version: res1.campaign.version,
+            closed_window: w2,
+            next_window: None,
+            updated_characters: Vec::new(),
+            events: Vec::new(),
+            snapshot: None,
+            episode_summary: None,
+            updated_scenario: None,
+            updated_projection: None,
+            turn_record: None,
+            outbox_delivery: None,
+            deferred_events: Vec::new(),
+            prune_stale_rest_before_chapter: Some(2),
+            advance_turn: true,
+        };
+        storage.commit_turn_resolution(&commit2).await.unwrap();
+        let pending_after = storage
+            .list_pending_deferred_events(&camp.id)
+            .await
+            .unwrap();
+        assert_eq!(pending_after.len(), 1);
+        assert_eq!(pending_after[0].dedupe_key, key_reward);
+
+        assert!(
+            storage
+                .mark_deferred_event_delivered(&camp.id, &key_reward, 700)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .mark_deferred_event_delivered(&camp.id, &key_reward, 701)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .list_pending_deferred_events(&camp.id)
+                .await
+                .unwrap(),
+            Vec::new()
+        );
     }
 }

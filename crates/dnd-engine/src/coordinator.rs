@@ -196,6 +196,12 @@ pub struct WindowResolution {
     /// Single most urgent public counter for short-delivery cards (never contains secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nearest_counter: Option<String>,
+    /// Deterministic single-post selection computed by `post_decision::decide_primary_post` (#38/#39).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_decision: Option<crate::post_decision::PostDecision>,
+    /// Monotonic version of the card emitted for this resolution (#39).
+    #[serde(default)]
+    pub card_version: u32,
 }
 
 type WindowUsageMap = HashMap<(String, i64), (u8, u8, u64)>;
@@ -266,6 +272,198 @@ fn compute_turn_metadata(
             })
         });
     (urgent_combat, nearest_counter)
+}
+
+fn strip_html_for_fact(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .trim()
+        .to_string()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
+fn build_turn_post_decision(
+    campaign: &Campaign,
+    window: &ActionWindow,
+    is_campaign_finished: bool,
+    urgent_combat: bool,
+    requires_vote: bool,
+    next_scene_changed: bool,
+    next_scene_intro: Option<&str>,
+    nearest_counter: Option<&str>,
+    state_changes: &[String],
+    current_act: u8,
+    unconscious_users: &HashSet<UserId>,
+    now_ms: u64,
+) -> (
+    crate::post_decision::PostDecision,
+    Vec<dnd_storage::DeferredEventRecord>,
+) {
+    use crate::post_decision::{
+        CandidateEvent, DisplayHistory, PostDecisionInput, PrimaryPostKind, decide_primary_post,
+    };
+
+    let chapter_number = u32::from(current_act.max(1));
+    let mut candidates = Vec::new();
+    if is_campaign_finished {
+        candidates.push(CandidateEvent {
+            source_id: format!("{}:finale", window.id.0),
+            kind: PrimaryPostKind::Finale,
+            fact: "Финал партии".to_string(),
+            effect_key: "finale".to_string(),
+            mandatory: true,
+            clue_for_choice: false,
+            hook_heroes: Vec::new(),
+            is_joke_continuation: false,
+        });
+        if !state_changes.is_empty() {
+            candidates.push(CandidateEvent {
+                source_id: format!("{}:outcome", window.id.0),
+                kind: PrimaryPostKind::Outcome,
+                fact: state_changes[0].clone(),
+                effect_key: "turn_outcome".to_string(),
+                mandatory: false,
+                clue_for_choice: false,
+                hook_heroes: Vec::new(),
+                is_joke_continuation: false,
+            });
+        }
+    } else {
+        if urgent_combat {
+            candidates.push(CandidateEvent {
+                source_id: format!("{}:threat", window.id.0),
+                kind: PrimaryPostKind::Threat,
+                fact: nearest_counter.unwrap_or("Активная угроза").to_string(),
+                effect_key: "combat_threat".to_string(),
+                mandatory: true,
+                clue_for_choice: false,
+                hook_heroes: Vec::new(),
+                is_joke_continuation: false,
+            });
+        }
+        if requires_vote {
+            candidates.push(CandidateEvent {
+                source_id: format!("{}:vote", window.id.0),
+                kind: PrimaryPostKind::MandatoryChoice,
+                fact: "Выбор маршрута отряда".to_string(),
+                effect_key: "route_vote".to_string(),
+                mandatory: true,
+                clue_for_choice: false,
+                hook_heroes: Vec::new(),
+                is_joke_continuation: false,
+            });
+        }
+        if next_scene_changed && let Some(intro) = next_scene_intro {
+            let short_intro = strip_html_for_fact(intro, 120);
+            if !short_intro.is_empty() {
+                candidates.push(CandidateEvent {
+                    source_id: format!("{}:loc", window.id.0),
+                    kind: PrimaryPostKind::Location,
+                    fact: short_intro,
+                    effect_key: "scene_intro".to_string(),
+                    mandatory: false,
+                    clue_for_choice: false,
+                    hook_heroes: Vec::new(),
+                    is_joke_continuation: false,
+                });
+            }
+        }
+        if !state_changes.is_empty() {
+            candidates.push(CandidateEvent {
+                source_id: format!("{}:outcome", window.id.0),
+                kind: PrimaryPostKind::Outcome,
+                fact: state_changes[0].clone(),
+                effect_key: "turn_outcome".to_string(),
+                mandatory: false,
+                clue_for_choice: false,
+                hook_heroes: Vec::new(),
+                is_joke_continuation: false,
+            });
+        }
+    }
+
+    let present_hero_ids: Vec<String> = window
+        .slots
+        .iter()
+        .filter(|(uid, state)| {
+            !matches!(state, PlayerSlotState::Paused { .. }) && !unconscious_users.contains(uid)
+        })
+        .map(|(uid, _)| uid.0.to_string())
+        .collect();
+    let input = PostDecisionInput {
+        is_campaign_finished,
+        is_paused: false,
+        is_prologue: false,
+        is_unaddressed_chatter: false,
+        has_intent_update_only: false,
+        has_pending_private_secret: false,
+        missing_rules: false,
+        has_available_decisions: !is_campaign_finished,
+        present_hero_ids,
+        candidates,
+        history: DisplayHistory {
+            chapter_number,
+            turn_number: campaign.turn.0,
+            turns_since_optional_stop: 1,
+            optional_twist_shown_this_chapter: false,
+            joke_continued_this_action: false,
+            has_new_game_action: true,
+            hero_last_spotlight_turn: Vec::new(),
+        },
+    };
+    let decision = decide_primary_post(&input);
+    let deferred_records = decision
+        .deferred
+        .iter()
+        .map(|def| {
+            let dedupe_key = dnd_storage::deferred_event_dedupe_key(
+                &campaign.id,
+                &def.source_id,
+                &def.effect_key,
+                "group",
+            );
+            dnd_storage::DeferredEventRecord {
+                dedupe_key,
+                campaign_id: campaign.id.clone(),
+                source_id: def.source_id.clone(),
+                event_kind: def.kind.as_str().to_string(),
+                effect_key: def.effect_key.clone(),
+                recipient: "group".to_string(),
+                reason: def.reason.clone(),
+                created_chapter: def.created_chapter,
+                expire_on_chapter_change: def.expire_on_chapter_change,
+                status: "pending".to_string(),
+                payload_json: serde_json::json!({
+                    "source_id": def.source_id,
+                    "kind": def.kind.as_str(),
+                    "fact": def.fact,
+                    "reason": def.reason,
+                }),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            }
+        })
+        .collect();
+    (decision, deferred_records)
 }
 
 impl TurnCoordinator {
@@ -924,13 +1122,8 @@ impl TurnCoordinator {
 
         let (questions_used, stakes_used) = self.window_usage_counts(&initial_window.id.0, user);
 
-        // Cap repeated stakes recalculations (e.g. from message edits) to save LLM calls.
-        if stakes_used >= MAX_STAKES_RECALCS_PER_WINDOW
-            && matches!(
-                initial_window.slots.get(&user),
-                Some(PlayerSlotState::ActionRecorded { .. })
-            )
-        {
+        // Cap repeated stakes recalculations (including cancel+resubmit loops) to save LLM calls.
+        if stakes_used >= MAX_STAKES_RECALCS_PER_WINDOW {
             return Ok(SubmitOutcome::QuestionAnswered {
                 answer: "Лимит правок действия в этом ходу исчерпан. Подтвердите текущие ставки кнопкой выше или дождитесь следующего хода."
                     .to_owned(),
@@ -1900,6 +2093,65 @@ impl TurnCoordinator {
         Ok(catchup)
     }
 
+    /// Cancels a player's unconfirmed, unrolled action inside an open window (#41).
+    /// Returns `Ok(true)` if the slot transitioned back to `Pending`, or `Ok(false)`
+    /// if the click was an idempotent repeat, stale revision, or already confirmed/ready/rolled.
+    pub async fn cancel_unconfirmed_action(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        user: UserId,
+        expected_action_rev: Option<u32>,
+        expected_source_message_id: Option<i64>,
+        now_ms: u64,
+    ) -> Result<bool, EngineError> {
+        for attempt in 0..3 {
+            let Some(mut window) = self.storage.get_open_window(campaign_id).await? else {
+                return Ok(false);
+            };
+            if &window.id != window_id
+                || window.status != WindowStatus::Open
+                || now_ms >= window.deadline_ms
+            {
+                return Ok(false);
+            }
+            let Some(slot) = window.slots.get_mut(&user) else {
+                return Ok(false);
+            };
+            match slot {
+                PlayerSlotState::ActionRecorded {
+                    confirmed: false,
+                    locked_roll: None,
+                    ready: false,
+                    action_rev,
+                    source_message_id,
+                    ..
+                } => {
+                    if let Some(exp_rev) = expected_action_rev
+                        && *action_rev != exp_rev
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(exp_msg) = expected_source_message_id
+                        && *source_message_id != exp_msg
+                    {
+                        return Ok(false);
+                    }
+                    *slot = PlayerSlotState::Pending;
+                    match self.storage.upsert_window(&window).await {
+                        Ok(_) => return Ok(true),
+                        Err(StorageError::VersionConflict { .. }) if attempt < 2 => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                PlayerSlotState::Pending
+                | PlayerSlotState::Paused { .. }
+                | PlayerSlotState::ActionRecorded { .. } => return Ok(false),
+            }
+        }
+        Err(EngineError::OneshotResolving)
+    }
+
     pub async fn extend_window_deadline(
         &self,
         campaign_id: &CampaignId,
@@ -2617,6 +2869,8 @@ impl TurnCoordinator {
         let mut final_narration = narration.clone();
         let mut committed_delivery_id: Option<String> = None;
         let mut committed_turn_record_id: Option<String> = None;
+        let mut committed_post_decision: Option<crate::post_decision::PostDecision> = None;
+        let mut committed_card_version: u32 = 0;
         let next_scene_kind = active_scenario
             .scenes
             .get(&SceneId(next_scene_id.clone()))
@@ -2789,6 +3043,26 @@ impl TurnCoordinator {
             } else {
                 compute_turn_metadata(active_scenario, &projection, next_scene_kind)
             };
+            let pre_transition_act = advanced_to_act
+                .map_or(projection.current_act, |next| next.saturating_sub(1))
+                .max(1);
+            let (post_decision, deferred_events) = build_turn_post_decision(
+                &fresh_campaign,
+                &window,
+                is_campaign_finished,
+                urgent_combat,
+                next_window
+                    .as_ref()
+                    .is_some_and(|w| matches!(w.kind, WindowKind::Vote)),
+                next_scene_id != window.scene_id,
+                next_scene_intro.as_deref(),
+                nearest_counter.as_deref(),
+                &state_changes,
+                pre_transition_act,
+                &post_turn_unconscious,
+                now_ms,
+            );
+            let card_version = u32::try_from(window.version.saturating_add(1)).unwrap_or(u32::MAX);
             let turn_record = (!used_vote_extension).then(|| dnd_storage::PublicTurnRecord {
                 id: dnd_storage::turn_record_id(&window.id),
                 campaign_id: campaign_id.clone(),
@@ -2830,6 +3104,8 @@ impl TurnCoordinator {
                 next_scene_kind,
                 urgent_combat,
                 nearest_counter: nearest_counter.clone(),
+                post_decision: Some(post_decision.clone()),
+                card_version,
             };
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
@@ -2862,6 +3138,8 @@ impl TurnCoordinator {
                 updated_projection: Some(projection.clone()),
                 turn_record,
                 outbox_delivery,
+                deferred_events,
+                prune_stale_rest_before_chapter: advanced_to_act.map(u32::from),
                 advance_turn: !used_vote_extension,
             };
             match self.storage.commit_turn_resolution(&commit).await {
@@ -2870,6 +3148,8 @@ impl TurnCoordinator {
                     final_narration = attempt_narration;
                     committed_delivery_id = Some(delivery_id);
                     committed_turn_record_id = turn_record_id;
+                    committed_post_decision = Some(post_decision);
+                    committed_card_version = card_version;
                     committed = Some(res);
                     break;
                 }
@@ -2913,6 +3193,8 @@ impl TurnCoordinator {
             next_scene_kind,
             urgent_combat,
             nearest_counter,
+            post_decision: committed_post_decision,
+            card_version: committed_card_version,
         })
     }
 
@@ -2944,6 +3226,8 @@ impl TurnCoordinator {
             next_scene_kind: None,
             urgent_combat: false,
             nearest_counter: None,
+            post_decision: None,
+            card_version: 0,
         };
         let mut expected_version = campaign.version;
         for attempt in 0..3 {
@@ -2972,6 +3256,8 @@ impl TurnCoordinator {
                 updated_projection: None,
                 turn_record: None,
                 outbox_delivery,
+                deferred_events: Vec::new(),
+                prune_stale_rest_before_chapter: None,
                 advance_turn: false,
             };
             match self.storage.commit_turn_resolution(&commit).await {

@@ -97,8 +97,32 @@ pub(crate) async fn send_started_oneshot(
             Some(&campaign.id.0),
             &detail,
         );
-        let sent =
-            send_text_html(bot, &ctx.metrics, target, &post.main_html, Some(keyboard)).await?;
+        let mut combined_keyboard = keyboard;
+        if window.status == dnd_domain::window::WindowStatus::Open
+            && window.kind == dnd_domain::window::WindowKind::Action
+        {
+            let w_hash = crate::scene_controls::window_short_hash(&window.id.0);
+            if combined_keyboard.inline_keyboard.len() < 3 {
+                combined_keyboard.inline_keyboard.push(vec![
+                    InlineKeyboardButton::callback(
+                        "Свой ход ↩",
+                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_FREE),
+                    ),
+                    InlineKeyboardButton::callback(
+                        "Еще",
+                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_MORE),
+                    ),
+                ]);
+            }
+        }
+        let sent = send_text_html(
+            bot,
+            &ctx.metrics,
+            target,
+            &post.main_html,
+            Some(combined_keyboard),
+        )
+        .await?;
         record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
             .await;
         return Ok(());
@@ -432,6 +456,27 @@ pub(crate) async fn send_short_resolution_parts(
                 return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
                     "failed to persist vote ui_callbacks",
                 ))));
+            }
+        }
+        let allows_scene_kb = res
+            .post_decision
+            .as_ref()
+            .is_none_or(|d| d.allows_action_keyboard);
+        if !res.is_campaign_finished
+            && allows_scene_kb
+            && let Some(next) = &res.next_window
+            && next.kind == dnd_domain::window::WindowKind::Action
+        {
+            let chars = storage
+                .list_characters(&next.campaign_id)
+                .await
+                .unwrap_or_default();
+            if let Some(scene_kb) =
+                crate::scene_controls::build_shared_scene_keyboard_from_state(next, &chars, false)
+            {
+                let reserve_details = usize::from(res.turn_record_id.is_some());
+                let max_scene_rows = 3usize.saturating_sub(rows.len() + reserve_details);
+                rows.extend(scene_kb.inline_keyboard.into_iter().take(max_scene_rows));
             }
         }
         if let Some(rec_id) = res.turn_record_id.as_deref() {

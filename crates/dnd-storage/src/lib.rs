@@ -248,6 +248,68 @@ pub fn turn_record_id(window_id: &WindowId) -> String {
     out
 }
 
+/// Deterministic 8-hex-char SHA-256 prefix for compact Telegram `callback_data` (`<= 64` bytes).
+#[must_use]
+pub fn short_window_hash(window_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::digest(window_id.as_bytes());
+    let mut out = String::with_capacity(8);
+    for byte in &digest[..4] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Durable deferred event queued for subsequent turns or crash recovery (#39).
+///
+/// Dedupe key combines campaign, source, effect, and recipient so retries and
+/// duplicate deliveries can never grant the same reward or trigger the same event twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredEventRecord {
+    pub dedupe_key: String,
+    pub campaign_id: CampaignId,
+    pub source_id: String,
+    pub event_kind: String,
+    pub effect_key: String,
+    pub recipient: String,
+    pub reason: String,
+    pub created_chapter: u32,
+    pub expire_on_chapter_change: bool,
+    pub status: String,
+    pub payload_json: serde_json::Value,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Deterministic SHA-256 hex dedupe key built from `(campaign_id, source_id, effect_key, recipient)`.
+#[must_use]
+pub fn deferred_event_dedupe_key(
+    campaign_id: &CampaignId,
+    source_id: &str,
+    effect_key: &str,
+    recipient: &str,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(campaign_id.0.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(source_id.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(effect_key.as_bytes());
+    hasher.update(b"\x1f");
+    hasher.update(recipient.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 /// Atomic commit bundle for closing a resolved window and opening the next one.
 #[derive(Debug, Clone)]
 pub struct TurnCommit {
@@ -265,6 +327,10 @@ pub struct TurnCommit {
     pub updated_projection: Option<CampaignProjection>,
     pub turn_record: Option<PublicTurnRecord>,
     pub outbox_delivery: Option<PendingDelivery>,
+    /// Deferred events persisted idempotently inside the same commit transaction (#39).
+    pub deferred_events: Vec<DeferredEventRecord>,
+    /// When advancing to a new chapter, expires pending chapter-scoped events (such as stale rest).
+    pub prune_stale_rest_before_chapter: Option<u32>,
     pub advance_turn: bool,
 }
 
@@ -522,6 +588,16 @@ pub trait Storage: Send + Sync {
     async fn set_chat_short_delivery(&self, chat_id: i64, enabled: bool) -> Result<()>;
     async fn put_turn_record(&self, record: &PublicTurnRecord) -> Result<()>;
     async fn get_turn_record(&self, id: &str) -> Result<Option<PublicTurnRecord>>;
+    async fn list_pending_deferred_events(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Vec<DeferredEventRecord>>;
+    async fn mark_deferred_event_delivered(
+        &self,
+        campaign_id: &CampaignId,
+        dedupe_key: &str,
+        now_ms: u64,
+    ) -> Result<bool>;
     /// Gracefully checkpoint (SQLite WAL truncate) and close database pools on shutdown.
     async fn close(&self) -> Result<()>;
 }
@@ -629,6 +705,24 @@ pub(crate) fn validate_turn_commit(commit: &TurnCommit) -> Result<()> {
         return Err(StorageError::TenantMismatch {
             entity_id: delivery.id.clone(),
         });
+    }
+    for deferred in &commit.deferred_events {
+        if &deferred.campaign_id != cid {
+            return Err(StorageError::TenantMismatch {
+                entity_id: deferred.dedupe_key.clone(),
+            });
+        }
+        let expected_key = deferred_event_dedupe_key(
+            &deferred.campaign_id,
+            &deferred.source_id,
+            &deferred.effect_key,
+            &deferred.recipient,
+        );
+        if deferred.dedupe_key != expected_key {
+            return Err(StorageError::TenantMismatch {
+                entity_id: deferred.dedupe_key.clone(),
+            });
+        }
     }
     Ok(())
 }

@@ -7,6 +7,7 @@ pub(crate) mod delivery;
 pub mod private_delivery;
 pub mod releases;
 pub(crate) mod render;
+pub mod scene_controls;
 pub mod short_post;
 pub mod target;
 pub mod v012;
@@ -46,6 +47,13 @@ pub const CB_PREFIX_INSPIRATION: &str = "ins:";
 pub const CB_PREFIX_PAY: &str = "pay:";
 pub const CB_PREFIX_DETAILS: &str = "dt:";
 pub const CB_PREFIX_DETAILS_PAGE: &str = "dp:";
+pub const CB_PREFIX_SCENE_ACT: &str = "sa:";
+pub const CB_PREFIX_SCENE_FREE: &str = "sfm:";
+pub const CB_PREFIX_SCENE_MORE: &str = "sm:";
+pub const CB_PREFIX_SCENE_PLAN: &str = "sp:";
+pub const CB_PREFIX_SCENE_BACK: &str = "sb:";
+pub const CB_PREFIX_SLOT_EDIT: &str = "se:";
+pub const CB_PREFIX_SLOT_CANCEL: &str = "sx:";
 pub const CB_NOOP_DISABLED: &str = "noop";
 
 /// Maps Ironscribe inline button `callback_data` prefixes to Bot API 10.5 styles/disabled state.
@@ -72,6 +80,7 @@ impl ButtonPolicy for IronscribeButtonPolicy {
             || data.starts_with(CB_PREFIX_FORMAT)
             || data.starts_with(CB_PREFIX_INSPIRATION)
             || data.starts_with(CB_PREFIX_PAY)
+            || data.starts_with(CB_PREFIX_SCENE_ACT)
         {
             Some(ButtonStyle::Primary)
         } else if data.starts_with(CB_PREFIX_SAFE)
@@ -80,9 +89,11 @@ impl ButtonPolicy for IronscribeButtonPolicy {
             || data.starts_with(CB_PREFIX_REVIVE)
             || data.starts_with(CB_PREFIX_PERK)
             || data.starts_with(CB_PREFIX_SHARE_HERO)
+            || data.starts_with(CB_PREFIX_SCENE_FREE)
         {
             Some(ButtonStyle::Success)
-        } else if data.starts_with(CB_PREFIX_RESTART_OK) {
+        } else if data.starts_with(CB_PREFIX_RESTART_OK) || data.starts_with(CB_PREFIX_SLOT_CANCEL)
+        {
             Some(ButtonStyle::Danger)
         } else {
             None

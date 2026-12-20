@@ -3,8 +3,10 @@
 
 pub mod coordinator;
 pub(crate) mod dm_prompt;
+pub mod post_decision;
 pub(crate) mod scenario_builder;
 pub mod scenario_gen;
+pub mod scene_actions;
 pub(crate) mod stakes;
 pub mod v012;
 

@@ -1219,6 +1219,8 @@ mod tests {
             next_scene_kind: None,
             urgent_combat: false,
             nearest_counter: Some("Часы «Обвал» 2/3".into()),
+            post_decision: None,
+            card_version: 0,
         }
     }
 

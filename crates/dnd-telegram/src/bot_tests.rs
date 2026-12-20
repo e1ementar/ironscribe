@@ -161,6 +161,8 @@ fn transition_has_one_action_invitation_and_uses_rendered_player_intro() {
         next_scene_kind: None,
         urgent_combat: false,
         nearest_counter: None,
+        post_decision: None,
+        card_version: 0,
     };
     let text = format_resolution(&result);
     assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди <b>ниша</b> &amp; лестница."));

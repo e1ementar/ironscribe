@@ -1119,6 +1119,32 @@ impl Storage for InstrumentedStorage {
         let t0 = Instant::now();
         self.observe("get_turn_record", t0, self.inner.get_turn_record(id).await)
     }
+    async fn list_pending_deferred_events(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> dnd_storage::Result<Vec<dnd_storage::DeferredEventRecord>> {
+        let t0 = Instant::now();
+        self.observe(
+            "list_pending_deferred_events",
+            t0,
+            self.inner.list_pending_deferred_events(campaign_id).await,
+        )
+    }
+    async fn mark_deferred_event_delivered(
+        &self,
+        campaign_id: &CampaignId,
+        dedupe_key: &str,
+        now_ms: u64,
+    ) -> dnd_storage::Result<bool> {
+        let t0 = Instant::now();
+        self.observe(
+            "mark_deferred_event_delivered",
+            t0,
+            self.inner
+                .mark_deferred_event_delivered(campaign_id, dedupe_key, now_ms)
+                .await,
+        )
+    }
 }
 
 /// Optional per-chat BYOK LLM router: strictly disabled unless `BYOK_ENABLED=true` AND

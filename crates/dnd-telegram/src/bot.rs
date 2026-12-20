@@ -21,8 +21,8 @@ use crate::{
     CB_NOOP_DISABLED, CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_DETAILS, CB_PREFIX_DETAILS_PAGE,
     CB_PREFIX_FORMAT, CB_PREFIX_INSPIRATION, CB_PREFIX_JOIN, CB_PREFIX_PAY, CB_PREFIX_PERK,
     CB_PREFIX_REST, CB_PREFIX_RESTART_CANCEL, CB_PREFIX_RESTART_OK, CB_PREFIX_REVIVE,
-    CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, CB_PREFIX_VOTE, TgBot,
-    observe_tg,
+    CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, CB_PREFIX_SLOT_CANCEL,
+    CB_PREFIX_SLOT_EDIT, CB_PREFIX_VOTE, TgBot, observe_tg,
 };
 
 use dnd_domain::CampaignId;
@@ -2666,6 +2666,54 @@ async fn handle_action_inner(
             )]);
         }
     }
+    let edit_token = short_token();
+    let cancel_token = short_token();
+    let mut slot_row = Vec::new();
+    if storage
+        .put_ui_callback(&UiCallback {
+            token: edit_token.clone(),
+            campaign_id: campaign.id.clone(),
+            user_id: user,
+            action_kind: "slot_edit".to_string(),
+            payload: json!({
+                "window_id": window_id.0,
+                "action_rev": action_rev,
+                "source_message_id": msg.id.0,
+            }),
+            expires_at_ms: expires_at,
+        })
+        .await
+        .is_ok()
+    {
+        slot_row.push(InlineKeyboardButton::callback(
+            "Изменить",
+            format!("{CB_PREFIX_SLOT_EDIT}{edit_token}"),
+        ));
+    }
+    if storage
+        .put_ui_callback(&UiCallback {
+            token: cancel_token.clone(),
+            campaign_id: campaign.id.clone(),
+            user_id: user,
+            action_kind: "slot_cancel".to_string(),
+            payload: json!({
+                "window_id": window_id.0,
+                "action_rev": action_rev,
+                "source_message_id": msg.id.0,
+            }),
+            expires_at_ms: expires_at,
+        })
+        .await
+        .is_ok()
+    {
+        slot_row.push(InlineKeyboardButton::callback(
+            "Отменить",
+            format!("{CB_PREFIX_SLOT_CANCEL}{cancel_token}"),
+        ));
+    }
+    if !slot_row.is_empty() {
+        rows.push(slot_row);
+    }
     let keyboard = InlineKeyboardMarkup::new(rows);
     let names: HashMap<UserId, String> = chars.into_iter().map(|c| (c.owner, c.name)).collect();
     let hero_name = names.get(&user).map(String::as_str);
@@ -3014,6 +3062,13 @@ async fn handle_callback_inner(
             "answerCallbackQuery",
             bot.answer_callback_query(q.id).send(),
         )
+        .await;
+        return Ok(());
+    }
+    if crate::scene_controls::is_scene_control_callback(data) {
+        Box::pin(crate::scene_controls::handle_scene_callback(
+            &bot, &q, &ctx, data, user,
+        ))
         .await;
         return Ok(());
     }

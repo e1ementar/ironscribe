@@ -862,6 +862,53 @@ impl Storage for PostgresStorage {
             }
         }
 
+        if let Some(new_chapter) = commit.prune_stale_rest_before_chapter {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            sqlx::query(
+                "UPDATE deferred_events
+                    SET status = 'expired',
+                        updated_at_ms = $3
+                  WHERE campaign_id = $1
+                    AND status = 'pending'
+                    AND expire_on_chapter_change = TRUE
+                    AND created_chapter < $2",
+            )
+            .bind(&commit.campaign_id.0)
+            .bind(to_i32(new_chapter)?)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for deferred in &commit.deferred_events {
+            let status = match deferred.status.as_str() {
+                "pending" | "delivered" | "expired" => deferred.status.as_str(),
+                _ => "pending",
+            };
+            sqlx::query(
+                "INSERT INTO deferred_events
+                    (dedupe_key, campaign_id, source_id, event_kind, effect_key, recipient, reason,
+                     created_chapter, expire_on_chapter_change, status, payload_json, created_at_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 ON CONFLICT (dedupe_key) DO NOTHING",
+            )
+            .bind(&deferred.dedupe_key)
+            .bind(&deferred.campaign_id.0)
+            .bind(&deferred.source_id)
+            .bind(&deferred.event_kind)
+            .bind(&deferred.effect_key)
+            .bind(&deferred.recipient)
+            .bind(&deferred.reason)
+            .bind(to_i32(deferred.created_chapter)?)
+            .bind(deferred.expire_on_chapter_change)
+            .bind(status)
+            .bind(serde_json::to_string(&deferred.payload_json)?)
+            .bind(to_i64(deferred.created_at_ms)?)
+            .bind(to_i64(deferred.updated_at_ms)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         if commit.advance_turn {
             campaign.next_turn();
         }
@@ -2740,6 +2787,93 @@ impl Storage for PostgresStorage {
             }
             None => Ok(None),
         }
+    }
+
+    async fn list_pending_deferred_events(
+        &self,
+        campaign_id: &CampaignId,
+    ) -> Result<Vec<crate::DeferredEventRecord>> {
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i32,
+            bool,
+            String,
+            String,
+            i64,
+            i64,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT dedupe_key, campaign_id, source_id, event_kind, effect_key, recipient, reason,
+                    created_chapter, expire_on_chapter_change, status, payload_json, created_at_ms, updated_at_ms
+               FROM deferred_events
+              WHERE campaign_id = $1 AND status = 'pending'
+              ORDER BY created_at_ms ASC, dedupe_key ASC",
+        )
+        .bind(&campaign_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            dedupe_key,
+            cid,
+            source_id,
+            event_kind,
+            effect_key,
+            recipient,
+            reason,
+            created_chapter,
+            expire_on_chapter_change,
+            status,
+            payload_str,
+            created_at_ms,
+            updated_at_ms,
+        ) in rows
+        {
+            let payload_json: serde_json::Value =
+                serde_json::from_str(&payload_str).map_err(StorageError::Decode)?;
+            out.push(crate::DeferredEventRecord {
+                dedupe_key,
+                campaign_id: CampaignId(cid),
+                source_id,
+                event_kind,
+                effect_key,
+                recipient,
+                reason,
+                created_chapter: u32::try_from(created_chapter)
+                    .map_err(|_| StorageError::OutOfRange(i128::from(created_chapter)))?,
+                expire_on_chapter_change,
+                status,
+                payload_json,
+                created_at_ms: to_u64(created_at_ms)?,
+                updated_at_ms: to_u64(updated_at_ms)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn mark_deferred_event_delivered(
+        &self,
+        campaign_id: &CampaignId,
+        dedupe_key: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE deferred_events
+                SET status = 'delivered', updated_at_ms = $3
+              WHERE campaign_id = $1 AND dedupe_key = $2 AND status = 'pending'",
+        )
+        .bind(&campaign_id.0)
+        .bind(dedupe_key)
+        .bind(to_i64(now_ms)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn close(&self) -> Result<()> {

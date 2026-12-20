@@ -4,6 +4,28 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-21
+
+### Для пользователей
+
+- Под постами активной сцены появились компактные общие кнопки (до трех рядов по две кнопки) с «Свой ход ↩» и личным меню «Еще», где собраны план отряда, предметы и поддержка союзников без раскрытия чужих заявок. В финале и на паузе кнопки действий автоматически скрываются.
+- На личной карточке неутвержденной заявки теперь есть кнопки «Изменить» и «Отменить», которыми может управлять только автор до фиксации или броска.
+- Защита от сбоев и повторов: отложенные события и выбор главного поста теперь сохраняются в базе данных с дедупликацией по ключу кампании, источника, эффекта и адресата, а устаревшие привалы очищаются при смене главы.
+- Повышена надежность HTTP-запросов к моделям и интеграции с Telegram Bot API 10.5 (`tg-raw v0.3.0`), добавлена проверка настройки Group Privacy при запуске и опциональный вывод `/status` таблицей Rich Messages (`RICH_MESSAGES_ENABLED=false` по умолчанию).
+
+### Added
+
+- Pure event-driven primary post selector `crates/dnd-engine/src/post_decision.rs` (`PrimaryPostKind`, `PostAudience`, `DeadlineMode`, `CandidateEvent`, `DisplayHistory`, `PostDecisionInput`, `DeferredReason`, `PostDecision`, `decide_primary_post`) with priority matrix, clue-before-choice ordering, optional-stop pacing gap, one-twist-per-chapter cap, spotlight fairness, joke continuation guard, pause/missing-rules halt, and terminal finale suppression (`#34`, closes `#38`, `@e1ementar`).
+- Migration `0013_v014_deferred_events.sql` for SQLite and PostgreSQL adding `deferred_events` with deterministic SHA-256 `dedupe_key` (`ON CONFLICT DO NOTHING`), `TurnCommit.{deferred_events, prune_stale_rest_before_chapter}`, tenant-scoped `list_pending_deferred_events` and `mark_deferred_event_delivered`, `WindowResolution.{post_decision, card_version}`, and transactional `build_turn_post_decision` integration in `TurnCoordinator` (closes `#39`, `@e1ementar`).
+- Grounded contextual scene actions engine `crates/dnd-engine/src/scene_actions.rs` (`SceneActionCategory`, `SceneAction`, `SceneActionInput`, `PartitionedSceneActions`, `SceneActionValidation`, `build_scene_actions`, `partition_scene_actions`, `validate_scene_action_click`) prioritizing rescue, ally plans, fresh leads, items, and primary paths while restricting shared top-2 buttons to distinct `effect_tag` public actions, plus CAS-retried `TurnCoordinator::cancel_unconfirmed_action` (closes `#40`, `@e1ementar`).
+- Shared scene keyboard and personal slot controls `crates/dnd-telegram/src/scene_controls.rs` (`cb_data <= 64` bytes, `dnd_storage::short_window_hash`, Bot API 10.5 button styles in `IronscribeButtonPolicy`, `«Свой ход ↩»`, `«Еще»`, `«План отряда»`, `«Изменить»`/`«Отменить»` author-only slot buttons, Forum General topic normalization via `thread_id_i32()`, ephemeral drawer routing with DM support and fallback cleanup, and `post_decision.allows_action_keyboard` gating in `delivery.rs`) (closes `#41`, `@e1ementar`).
+- Upgraded `tg-raw` to `v0.3.0` (`throttle`, `rich`), added startup `get_me_full_info()` Group Privacy warning with `get_me()` fallback, `BotCommandExt::send_with_ephemeral_fallback()`, and opt-in `RICH_MESSAGES_ENABLED=false` `TableSpec` rendering for `/status` with a 15-minute atomic circuit breaker.
+
+### Fixed
+
+- Hardened OpenAI-compatible HTTP client body reading (`HttpFailureKind`, `.without_url()`, userinfo ban in `validate_base_url`, `content_length()` preflight, mid-body drop retry, UTF-8-safe `O(n)` `redact_secrets_in_text`, and scoped `effective_max_tokens` scaling for thinking models).
+- Mode 2 cross-review (`Opus 5.5` + `Gemini Carbon (High)`) fixes: enforced `confirmed: false` and `action_rev`/`source_message_id` validation plus CAS retry in `cancel_unconfirmed_action`, closed cancel+resubmit LLM quota bypass, fixed Forum General topic & ephemeral message thread checks, eliminated per-character `item_id` collisions and owner-only items leaking into shared top-2, stripped unconfirmed draft text from ally support popups, blocked self-help, enforced `<= 3x2` keyboard budget on `send_started_oneshot` and `send_short_resolution_parts`, scoped `mark_deferred_event_delivered` to `campaign_id` with dedupe-key verification in `validate_turn_commit`, fixed `pre_transition_act` chapter tracking, and unified `post_decision` reuse between outbox and returned `WindowResolution`.
+
 ## [0.13.0] - 2026-12-20
 
 ### Для пользователей
