@@ -894,6 +894,19 @@ pub fn starter_oneshot_ashen_dawn() -> ScenarioGraph {
     }
 }
 
+/// Formats a front clock name without duplicating a leading `«Часы»` word.
+#[must_use]
+pub fn format_clock_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("часы")
+        && rest.chars().next().is_none_or(|c| !c.is_alphanumeric())
+    {
+        return trimmed.to_owned();
+    }
+    format!("Часы «{trimmed}»")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1011,13 @@ mod tests {
                     to: "ghost".into(),
                 })
         );
+    }
+
+    #[test]
+    fn format_clock_label_avoids_duplicate_prefix() {
+        assert_eq!(format_clock_label("Часы ритуала"), "Часы ритуала");
+        assert_eq!(format_clock_label("часы тревоги"), "часы тревоги");
+        assert_eq!(format_clock_label("Часы"), "Часы");
+        assert_eq!(format_clock_label("  Обвал  "), "Часы «Обвал»");
     }
 }

@@ -1293,12 +1293,12 @@ async fn ritual_clock_advances_once_per_turn_and_persists_across_turns() {
         .unwrap()
         .2
         .unwrap();
-    assert!(
-        resolution
-            .state_changes
-            .iter()
-            .any(|change| change.starts_with(&format!("Часы «{name}»: 0 -> 1/{max}")))
-    );
+    assert!(resolution.state_changes.iter().any(|change| {
+        change.starts_with(&format!(
+            "{}: 0 -> 1/{max}",
+            dnd_domain::scenario::format_clock_label(&name)
+        ))
+    }));
     assert_eq!(clock_events(&storage, &campaign.id).await, vec![(1, max)]);
 
     coordinator

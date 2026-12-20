@@ -1168,8 +1168,10 @@ impl TurnCoordinator {
                 projection.front_clock_current += 1;
                 clock_ticked = true;
                 clock_note = format!(
-                    "\nЧасы «{}»: {}/{}.",
-                    scenario.front.name, projection.front_clock_current, scenario.front.max
+                    "\n{}: {}/{}.",
+                    dnd_domain::scenario::format_clock_label(&scenario.front.name),
+                    projection.front_clock_current,
+                    scenario.front.max
                 );
                 let _ = self
                     .storage

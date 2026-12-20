@@ -266,8 +266,10 @@ fn compute_turn_metadata(
         .or_else(|| {
             (scenario.front.max > 0).then(|| {
                 format!(
-                    "Часы «{}» {}/{}",
-                    scenario.front.name, projection.front_clock_current, scenario.front.max
+                    "{} {}/{}",
+                    dnd_domain::scenario::format_clock_label(&scenario.front.name),
+                    projection.front_clock_current,
+                    scenario.front.max
                 )
             })
         });
@@ -2656,8 +2658,9 @@ impl TurnCoordinator {
                     .get(usize::from(next_val.saturating_sub(1)))
                     .map(String::as_str);
                 let mut change = format!(
-                    "Часы «{}»: {current} -> {next_val}/{} (осторожный темп отнял время)",
-                    clock.name, clock.max
+                    "{}: {current} -> {next_val}/{} (осторожный темп отнял время)",
+                    dnd_domain::scenario::format_clock_label(&clock.name),
+                    clock.max
                 );
                 if let Some(s) = step {
                     use std::fmt::Write;
@@ -4544,8 +4547,8 @@ impl TurnCoordinator {
                             .escalation_steps
                             .get(usize::from(next.saturating_sub(1)))
                             .map(String::as_str);
-                        let mut change =
-                            format!("Часы «{}»: {prev} -> {next}/{}", clock.name, clock.max);
+                        let clock_label = dnd_domain::scenario::format_clock_label(&clock.name);
+                        let mut change = format!("{clock_label}: {prev} -> {next}/{}", clock.max);
                         if let Some(step) = step {
                             let _ = write!(change, " ({step})");
                         }
@@ -4559,8 +4562,8 @@ impl TurnCoordinator {
                             reason: reason.clone(),
                         });
                         let mut fact = format!(
-                            "Часы «{}»: {prev} -> {next}/{}. Причина: {reason}",
-                            clock.name, clock.max
+                            "{clock_label}: {prev} -> {next}/{}. Причина: {reason}",
+                            clock.max
                         );
                         if let Some(step) = step {
                             let _ = write!(fact, " Эскалация: {step}.");

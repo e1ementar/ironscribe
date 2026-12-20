@@ -2075,7 +2075,8 @@ async fn cmd_campaign_views(
                         reason,
                         ..
                     } => Some(format!(
-                        "- Часы «{clock_name}»: {new_value}/{max_value} ({reason})\n"
+                        "- {}: {new_value}/{max_value} ({reason})\n",
+                        dnd_domain::scenario::format_clock_label(clock_name)
                     )),
                     _ => None,
                 })
