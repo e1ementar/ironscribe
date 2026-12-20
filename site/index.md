@@ -2,7 +2,7 @@
 
 Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.
 
-Version 0.14.1, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
+Version 0.14.2, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
 ## Built for real group chats, not fragile chat demos
 

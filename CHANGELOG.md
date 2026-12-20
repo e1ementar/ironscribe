@@ -4,6 +4,16 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - 2026-12-21
+
+### Для пользователей
+
+- Убран дубль слова «Часы» в названиях счетчиков угроз (например, теперь выводится «Часы ритуала» вместо «Часы «Часы ритуала»»).
+
+### Fixed
+
+- Added `dnd_domain::scenario::format_clock_label` and applied it across coordinator notifications, rest notes, and `/export` chronicles to avoid repeating a leading `Часы` prefix (`e6863d3`).
+
 ## [0.14.1] - 2026-12-21
 
 ### Для пользователей
