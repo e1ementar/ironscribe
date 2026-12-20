@@ -577,6 +577,103 @@ pub(crate) fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, S
     out
 }
 
+fn plain_slot_label(names: &HashMap<UserId, String>, user: UserId) -> String {
+    names
+        .get(&user)
+        .cloned()
+        .unwrap_or_else(|| format!("Игрок {}", user.0))
+}
+
+fn plain_vote_option_label(window: &ActionWindow, user: UserId) -> Option<String> {
+    let vote = window.vote.as_ref()?;
+    let option_id = vote.votes.get(&user)?;
+    let label = vote
+        .options
+        .iter()
+        .find(|opt| opt.id == *option_id)
+        .map_or(option_id.as_str(), |opt| opt.label.as_str());
+    Some(label.to_owned())
+}
+
+/// Build a dual-target [`tg_raw::TableSpec`] for `/status` using plain unescaped strings
+/// (`TableSpec::to_html_fallback` escapes HTML internally and `to_rich_message` uses `RichText`).
+pub(crate) fn build_scoreboard_table_spec(
+    window: &ActionWindow,
+    names: &HashMap<UserId, String>,
+) -> tg_raw::TableSpec {
+    let title = if window.kind == WindowKind::Vote {
+        "Кто проголосовал"
+    } else {
+        "Кто сходил"
+    };
+    let mut rows = Vec::with_capacity(window.slots.len());
+    for (user, state) in &window.slots {
+        let status = if window.kind == WindowKind::Vote {
+            if let PlayerSlotState::Paused { missed_streak } = state {
+                format!("на паузе (пропущено {missed_streak})")
+            } else if let Some(choice) = plain_vote_option_label(window, *user) {
+                format!("выбрал {choice}")
+            } else {
+                "ждем голос".to_owned()
+            }
+        } else {
+            match state {
+                PlayerSlotState::Pending => "ждем ход".to_owned(),
+                PlayerSlotState::Paused { missed_streak } => {
+                    if *missed_streak > 0 {
+                        format!("на паузе (пропущено {missed_streak})")
+                    } else {
+                        "на паузе".to_owned()
+                    }
+                }
+                PlayerSlotState::ActionRecorded {
+                    text,
+                    locked_roll,
+                    ready,
+                    ..
+                } => {
+                    let preview = truncate_preview(text, MAX_STATUS_PREVIEW_CHARS);
+                    if let Some(roll) = locked_roll {
+                        format!("готово, бросок {}", roll.total)
+                    } else if *ready {
+                        format!("готово, {preview}")
+                    } else {
+                        format!("ждет броска, {preview}")
+                    }
+                }
+            }
+        };
+        rows.push(vec![plain_slot_label(names, *user), status]);
+    }
+    let (details_summary, details_body) = window.vote.as_ref().map_or((None, None), |vote| {
+        let summary = format!("Голосование, {}", vote.prompt);
+        let body = vote
+            .options
+            .iter()
+            .map(|opt| format!("• {}", opt.label))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (Some(summary), Some(body))
+    });
+    tg_raw::TableSpec {
+        title: Some(title.to_owned()),
+        subtitle: Some(format!("Срок до {}", fmt_msk(window.deadline_ms))),
+        columns: vec![
+            tg_raw::TableColumn::left("Герой", 18),
+            tg_raw::TableColumn::left("Статус", 36),
+        ],
+        rows,
+        details_summary,
+        details_body,
+        footer: Some(format!(
+            "Осталось {}",
+            fmt_remaining(window.deadline_ms, now_ms())
+        )),
+        is_striped: true,
+        is_compact: true,
+    }
+}
+
 pub(crate) fn format_waiting_summary(
     window: &ActionWindow,
     names: &HashMap<UserId, String>,

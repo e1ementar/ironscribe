@@ -223,6 +223,8 @@ pub struct BotContext {
     pub monetization: crate::v012::MonetizationConfig,
     /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
     pub short_delivery_enabled: bool,
+    /// Opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` (`RICH_MESSAGES_ENABLED`).
+    pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
     last_dead_outbox_alert_ms: AtomicU64,
 }
@@ -245,6 +247,7 @@ impl BotContext {
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
+            rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
         }
@@ -253,6 +256,12 @@ impl BotContext {
     #[must_use]
     pub fn with_short_delivery_enabled(mut self, enabled: bool) -> Self {
         self.short_delivery_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_rich_messages_enabled(mut self, enabled: bool) -> Self {
+        self.rich_messages_enabled = enabled;
         self
     }
 
@@ -1832,6 +1841,31 @@ async fn cmd_campaign_views(
                 ctx
             ) {
                 let names = load_player_names(ctx, &campaign.id).await;
+                if ctx.rich_messages_enabled {
+                    let spec = crate::render::build_scoreboard_table_spec(&window, &names);
+                    let ephemeral_for = (!env.is_private).then_some(env.from_id.0);
+                    match crate::private_delivery::try_send_rich_table(
+                        bot,
+                        &ctx.metrics,
+                        target,
+                        ephemeral_for,
+                        &spec,
+                    )
+                    .await
+                    {
+                        Ok(crate::private_delivery::RichSendOutcome::SentEphemeral) => {
+                            cmd_guard.mark_ok();
+                            return Ok(());
+                        }
+                        Ok(crate::private_delivery::RichSendOutcome::SentRegular(msg_id)) => {
+                            schedule_service_cleanup(bot, ctx, chat, msg_id).await;
+                            cmd_guard.mark_ok();
+                            return Ok(());
+                        }
+                        Ok(crate::private_delivery::RichSendOutcome::FallbackToHtml) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
                 for msg_id in send_html_chunked(
                     bot,
                     &ctx.metrics,

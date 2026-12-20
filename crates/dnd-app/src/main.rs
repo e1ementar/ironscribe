@@ -120,6 +120,16 @@ struct Cli {
     )]
     short_delivery_enabled: bool,
 
+    /// Enable opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` with automatic HTML fallback
+    #[arg(
+        long,
+        env = "RICH_MESSAGES_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    rich_messages_enabled: bool,
+
     /// Allow private/localhost LLM URLs (e.g. local Ollama/vLLM)
     #[arg(long, env = "LLM_ALLOW_PRIVATE_URLS", default_value_t = false)]
     llm_allow_private_urls: bool,
@@ -1593,7 +1603,8 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
             .with_donate_url(cli.donate_url)
             .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
             .with_monetization(monetization)
-            .with_short_delivery_enabled(cli.short_delivery_enabled),
+            .with_short_delivery_enabled(cli.short_delivery_enabled)
+            .with_rich_messages_enabled(cli.rich_messages_enabled),
     );
 
     info!("Starting Telegram long polling + deadline sweeper");

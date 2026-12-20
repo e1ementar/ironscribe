@@ -303,6 +303,51 @@ fn format_waiting_summary_for_multiplayer_action_window() {
 
     let waiting = format_waiting_summary(&window, &names, false);
     assert_eq!(waiting, "Готовы: Торин · Ждем: Лира, Бран");
+
+    // TableSpec uses plain unescaped strings and escapes HTML once in fallback.
+    let html_names = HashMap::from([
+        (UserId(1), "A&B <Воин>".to_string()),
+        (UserId(2), "Лира".to_string()),
+        (UserId(3), "Бран".to_string()),
+    ]);
+    let spec = build_scoreboard_table_spec(&window, &html_names);
+    assert!(spec.to_rich_message().blocks.is_some());
+    let fallback = spec.to_html_fallback();
+    assert!(fallback.contains("<pre>"));
+    assert!(fallback.contains("A&amp;B &lt;Воин&gt;"));
+    assert!(!fallback.contains("&amp;amp;"));
+    assert!(!fallback.contains('ё'));
+    assert!(!fallback.contains('—'));
+    assert!(!fallback.contains('\u{202f}'));
+
+    let vote_window = ActionWindow {
+        kind: WindowKind::Vote,
+        vote: Some(dnd_domain::window::VoteWindowState {
+            prompt: "Куда дальше?".into(),
+            options: vec![
+                dnd_domain::window::VoteOption {
+                    id: "dock".into(),
+                    label: "Пристань".into(),
+                },
+                dnd_domain::window::VoteOption {
+                    id: "crypt".into(),
+                    label: "Склеп".into(),
+                },
+            ],
+            votes: std::collections::BTreeMap::from([(UserId(1), "dock".into())]),
+            tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
+            extended_once: false,
+            resolved_winner: None,
+        }),
+        ..window
+    };
+    let vote_spec = build_scoreboard_table_spec(&vote_window, &names);
+    assert!(vote_spec.details_summary.is_some());
+    let vote_fallback = vote_spec.to_html_fallback();
+    assert!(vote_fallback.contains("Пристань"));
+    assert!(vote_fallback.contains("Склеп"));
+    assert!(!vote_fallback.contains('ё'));
+    assert!(!vote_fallback.contains('—'));
 }
 
 #[test]

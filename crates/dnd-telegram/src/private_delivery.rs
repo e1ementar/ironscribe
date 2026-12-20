@@ -4,14 +4,18 @@
 //! so private payloads cannot be accidentally passed to `send_text_html`. Group fallback
 //! delivery requires an explicitly constructed [`PublicFallbackHtml`].
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dnd_domain::model::CharacterSheet;
 use dnd_telemetry::Metrics;
 use teloxide::RequestError;
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardMarkup, MessageId, ParseMode, UserId};
-use tg_raw::{BotApi10Ext as _, EphemeralMessageParameters, SendEphemeralMessageSetters as _};
+use tg_raw::{
+    BotApi10Ext as _, EphemeralMessageParameters, SendEphemeralMessageSetters as _,
+    SendRichMessageSetters as _, TableSpec,
+};
 
 use crate::TgBot;
 use crate::target::{ChatTarget, send_text_html};
@@ -131,6 +135,105 @@ pub async fn send_ephemeral_with_public_fallback(
     .map(|m| m.id)
 }
 
+const RICH_ERROR_THRESHOLD: u32 = 3;
+const RICH_CIRCUIT_OPEN_SECS: u64 = 15 * 60;
+const RICH_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+static RICH_CONSECUTIVE_ERRORS: AtomicU32 = AtomicU32::new(0);
+static RICH_DISABLED_UNTIL_UNIX: AtomicU64 = AtomicU64::new(0);
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn rich_circuit_open_at(now_secs: u64) -> bool {
+    let until = RICH_DISABLED_UNTIL_UNIX.load(Ordering::Relaxed);
+    until != 0 && now_secs < until
+}
+
+fn note_rich_success() {
+    RICH_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+}
+
+fn note_rich_api_failure_at(now_secs: u64) {
+    let prev = RICH_CONSECUTIVE_ERRORS.fetch_add(1, Ordering::Relaxed);
+    if prev + 1 >= RICH_ERROR_THRESHOLD {
+        RICH_DISABLED_UNTIL_UNIX.store(
+            now_secs.saturating_add(RICH_CIRCUIT_OPEN_SECS),
+            Ordering::Relaxed,
+        );
+        RICH_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Outcome of attempting to send a Bot API 10.5 Rich Message (`TableSpec`).
+#[derive(Debug)]
+pub enum RichSendOutcome {
+    /// Delivered as an ephemeral message (no group message to clean up).
+    SentEphemeral,
+    /// Delivered as a regular message that may need auto-cleanup.
+    SentRegular(MessageId),
+    /// Definite Bot API rejection (`RequestError::Api`): caller should fall back to HTML.
+    FallbackToHtml,
+}
+
+/// Send a [`TableSpec`] as a Bot API 10.5 Rich Message (ephemeral in groups when `ephemeral_for`
+/// is set), guarded by a 15-minute circuit breaker that opens after 3 consecutive API rejections.
+///
+/// Only definite `RequestError::Api` errors trigger HTML fallback; network/timeout/`429` errors
+/// are returned directly so callers do not post duplicate status messages.
+pub async fn try_send_rich_table(
+    bot: &TgBot,
+    metrics: &Metrics,
+    target: ChatTarget,
+    ephemeral_for: Option<u64>,
+    spec: &TableSpec,
+) -> Result<RichSendOutcome, RequestError> {
+    if rich_circuit_open_at(unix_now_secs()) {
+        return Ok(RichSendOutcome::FallbackToHtml);
+    }
+    let mut req = bot
+        .send_rich_message(spec.to_rich_message())
+        .chat_id(target.chat_id)
+        .timeout(RICH_REQUEST_TIMEOUT);
+    if let Some(tid) = target.thread_id {
+        req = req.message_thread_id(tid);
+    }
+    if let Some(uid) = ephemeral_for {
+        req = req.ephemeral_message_parameters(EphemeralMessageParameters::for_user(UserId(uid)));
+    }
+    let started = Instant::now();
+    let res = req.unobserved().await;
+    let elapsed = started.elapsed().as_secs_f64();
+    match res {
+        Ok(sent) => {
+            note_rich_success();
+            metrics.record_tg_api("sendRichMessage", true, elapsed, false);
+            if sent.is_ephemeral() || sent.message_id.0 <= 0 {
+                Ok(RichSendOutcome::SentEphemeral)
+            } else {
+                Ok(RichSendOutcome::SentRegular(sent.message_id))
+            }
+        }
+        Err(err) if matches!(err.request_error, RequestError::Api(_)) => {
+            note_rich_api_failure_at(unix_now_secs());
+            metrics.record_tg_api("sendRichMessage", false, elapsed, false);
+            tracing::warn!(
+                error = %err.request_error,
+                "sendRichMessage rejected by API, falling back to HTML"
+            );
+            Ok(RichSendOutcome::FallbackToHtml)
+        }
+        Err(err) => {
+            let is_429 = matches!(err.request_error, RequestError::RetryAfter(_));
+            metrics.record_tg_api("sendRichMessage", false, elapsed, is_429);
+            Err(err.request_error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +263,26 @@ mod tests {
         let notice = PublicFallbackHtml::static_notice("Откройте карточку в личке.");
         assert_eq!(notice.as_str(), "Откройте карточку в личке.");
         assert_eq!(format!("{private_payload:?}"), "PrivateHtml([REDACTED])");
+    }
+
+    #[test]
+    fn rich_circuit_breaker_opens_after_three_failures_and_expires() {
+        RICH_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+        RICH_DISABLED_UNTIL_UNIX.store(0, Ordering::Relaxed);
+        let t0 = 1_700_000_000;
+        assert!(!rich_circuit_open_at(t0));
+        note_rich_api_failure_at(t0);
+        note_rich_api_failure_at(t0);
+        assert!(!rich_circuit_open_at(t0));
+        note_rich_success();
+        note_rich_api_failure_at(t0);
+        note_rich_api_failure_at(t0);
+        assert!(!rich_circuit_open_at(t0));
+        note_rich_api_failure_at(t0);
+        assert!(rich_circuit_open_at(t0));
+        assert!(rich_circuit_open_at(t0 + RICH_CIRCUIT_OPEN_SECS - 1));
+        assert!(!rich_circuit_open_at(t0 + RICH_CIRCUIT_OPEN_SECS));
+        RICH_CONSECUTIVE_ERRORS.store(0, Ordering::Relaxed);
+        RICH_DISABLED_UNTIL_UNIX.store(0, Ordering::Relaxed);
     }
 }
