@@ -8,40 +8,40 @@ Version 0.12.0, released 2026-12-20. Source repository at https://github.com/web
 
 Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.
 
-### Deterministic Rust dice
+### Deterministic Rust dice and combat
 
-Formulas like 2d20kh1+5 roll through a local CSPRNG with strict anti-DoS caps. The LLM never invents numbers.
+Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.
 
 ### Stakes before you roll
 
-Reply to a scene (or write directly in DMs) and the bot shows understood intent, modifier breakdown, DC, failure cost, and an optional safe no-roll branch before you click roll.
+Reply to a scene (or write directly in DMs) to see intent, modifier breakdown, DC, failure cost, and an optional safe no-roll path. Natural 20 grants Inspiration.
 
-### Windows that never stall
+### Class kits, rest, and 3-act arcs
 
-Pick 2h, 12h, or 24h windows with 1-hour reminders, /pause catch-ups, AFK auto-pause, and group votes where silence never blocks the party.
+Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●○) in /hero, plus /rest trade-offs and level 1-3 perks across Oneshot, Evening, and Saga formats.
+
+### Bot API 10.5 UX and calm windows
+
+Ephemeral group /hero cards, non-leaking personal DM secrets, opt-in /tags, 2h/12h/24h windows, /pause catch-ups, and votes where silence never stalls play.
 
 ### Pure-Rust PNG battlemaps
 
 The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.
 
-### Epistemic campaign memory
+### Epistemic memory and sheet import
 
-Episode summaries separate observed facts, hypotheses, and open questions, backed by SQLite FTS5 or Postgres 19 GIN.
+Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.
 
-### Foundry and D&D Beyond import
+## What ships in v0.12 and what stays out
 
-Import native sheets, Foundry VTT dnd5e actors, or D&D Beyond JSON with 256 KiB caps and tenant isolation.
-
-## What ships in v0.11 and what stays out
-
-Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred.
+Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred.
 
 - Storage backends (Atomic turn commits + CI tests). SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
-- Rules & scenarios (CC-BY-4.0 SRD only). Rules-Lite, SRD 2014/2024, /hero sheet, procedural oneshot builder, Chekhov hooks.
-- Telegram UX (Group Privacy stays ON). Bot API 10.5 styled/disabled buttons (tg-raw), Throttle, Forum Topics, DM play, /cleanup.
-- LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
-- Security controls (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, XChaCha20-Poly1305 BYOK encryption, forbid(unsafe_code).
-- Not in v0.11 (Intentionally deferred). Telegram Mini App UI, voice-to-text, private GM whispers.
+- Combat, classes & formats (CC-BY-4.0 SRD only). 10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3.
+- Telegram Bot API 10.5 (Group Privacy ON; /tags needs tag right). Styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup.
+- LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
+- Security & optional billing (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code).
+- Not in v0.12 (Intentionally deferred). Telegram Mini App UI, voice-to-text, live chat image generation.
 
 ## Run your own instance in two minutes
 

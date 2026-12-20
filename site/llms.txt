@@ -10,15 +10,20 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
-- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, including concentration checks, reactions, a 6-monster SRD bestiary, and JSON character import from Foundry VTT and D&D Beyond.
+- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond.
+- Hero sheets (`/hero`) include Fighter, Rogue, Cleric, and Wizard signature abilities, spell slots (`●●○`), party Aid and Revive for `0 HP` allies, Inspiration on natural 20 (`2d20kh1`), complications on natural 1, and level 1-3 perks.
+- `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
-- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes, receive stakes before rolling, and never stall waiting on paused members.
+- Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
+- Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
+- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 
 ### Non-goals in v0.12.0
 
-- No Telegram Mini App UI yet (planned for Phase 3).
+- No Telegram Mini App UI yet.
 - No voice-to-text transcription or live chat image generation.
-- No private GM whisper channels or non-SRD proprietary D&D content.
+- No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
+- No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
 ## Documentation
 

@@ -14,18 +14,21 @@ Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely 
 
 - Deterministic dice parser and CSPRNG roller (`1d20 [15] + 3 = 18`) with anti-DoS caps on dice count, sides, and expression length.
 - Stakes-before-roll protocol with four outcomes (critical success, full success, success with a cost, failure), engine-computed modifiers from hero stats and conditions, edit-in-place stakes cards, and a `Safe` button when a no-roll path exists.
-- Async turn windows (2h, 12h, or 24h) with early close, 1-hour deadline reminders, `/extend` for owners, safe `/pause` and `/resume` catch-ups, AFK auto-pause, and group voting where silence never counts as a vote.
-- Two-stage procedural oneshot generator (`/new_oneshot [theme | starter]`) with scenario memory, Chekhov's gun story hooks, themed pregen heroes, and a bundled 5-scene starter adventure.
+- Combat against a 10-monster CC-BY-4.0 SRD bestiary (`goblin`, `skeleton`, `wolf`, `bandit`, `orc`, `cultist`, `bugbear`, `ogre`, `cult_fanatic`, `wight`) with deterministic enemy attacks against hero AC and two-phase bosses with telegraphed save attacks.
+- Class signature abilities and spell slots (`●●○`) in `/hero` for Fighter, Rogue, Cleric, and Wizard, party Aid and Revive for unconscious (`0 HP`) allies, Inspiration on a natural 20 (spendable for Advantage, `2d20kh1`), and complications on a natural 1.
+- Async turn windows (2h, 12h, or 24h) with early close, 1-hour deadline reminders, `/extend` for owners, safe `/pause` and `/resume` catch-ups, AFK auto-pause, group voting where silence never counts as a vote, and `/rest` (short rest vs long rest advancing the threat clock, blocked during combat).
+- Two-stage procedural adventure generator (`/new_oneshot [theme | starter]`) with three lengths (Oneshot 1 act, Evening 2 acts up to level 2, Saga 3 acts up to level 3 with perk cards), scenario memory, Chekhov's gun story hooks, themed pregen heroes, scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and a bundled 5-scene starter adventure.
 - Epistemic episode summaries (`/summary`) separating pinned clues/leads from facts, hypotheses, and open questions, plus `/export` to Markdown.
 - Pure-Rust 2D battlemap renderer (`dnd-map` on `tiny-skia`) with 5e distances, line of sight, cover, AoE templates, Latin/Cyrillic 3x5 glyphs, and `/map` PNG delivery.
-- Telegram Bot API 10.5 styled and disabled inline buttons (`tg-raw`), rate-limited `Throttle` delivery, Forum Topics (`/topic`), group-to-supergroup migration, and automatic service-message cleanup (`/cleanup`).
+- Telegram Bot API 10.5 styled and disabled inline buttons, ephemeral group `/hero` cards (with a button to share with the party), non-leaking personal DM secrets with a private DM deep-link fallback, opt-in `/tags on|off` (restores prior tags after the finale, requires the tag-management permission for the bot), Forum Topics (`/topic`), group-to-supergroup migration, and `/cleanup` for the bot's own service messages.
+- Optional disabled-by-default Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption with SSRF protection).
 - Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, JSON logs for Loki, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.11
+## Non-goals in v0.12
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription or live image generation inside chats.
-- No private GM whisper channels or hidden rolls in group chats.
+- No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
 - No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
 ## Quick start
@@ -58,9 +61,10 @@ set -a && source .env && set +a
 
 - `/start` shows the quick guide (tailored for groups vs direct messages) and supports deep-link payloads.
 - `/rules` or `/help` prints the plain-language gameplay guide.
-- `/new_oneshot [theme | starter]` generates a new adventure or launches the bundled starter oneshot.
+- `/new_oneshot [theme | starter]` opens the 1/2/3-act format picker (or generates from a theme / launches the bundled starter oneshot).
 - `/join [class]` opens the class picker keyboard or joins directly (`fighter`, `rogue`, `cleric`, `wizard`).
-- `/hero` shows your hero sheet (class, HP, AC, conditions, modifiers, and inventory) and `/rename <name>` renames your hero.
+- `/hero` shows your hero sheet (class abilities, spell slots, HP, AC, conditions, modifiers, and inventory) as an ephemeral message in groups with a button to share with the party, and `/rename <name>` renames your hero.
+- `/rest` opens a short or long party rest when no living enemies remain in the scene (long rest restores spell slots and advances the threat clock).
 - `/status` prints who already acted and how much time remains.
 - `/summary` shows pinned clues, active leads, and episode facts.
 - `/map` renders and sends the current tactical battlemap as PNG.
@@ -69,6 +73,9 @@ set -a && source .env && set +a
 - `/export` sends heroes, episode summary, and narrative chronicle as a Markdown file.
 - `/cleanup [seconds | off]` configures automatic deletion of service messages (group admins).
 - `/topic` binds the active party to the current Forum Topic.
+- `/tags on|off` enables or disables opt-in role tags for group members and restores prior tags after the finale (group admins; requires the tag-management permission for the bot).
+- `/donate`, `/paysupport`, and `/terms` cover optional Telegram Stars (`XTR`) support, payment help, and terms; `/refund` handles admin refunds (all disabled by default).
+- `/byok` stores an encrypted per-chat LLM key (`XChaCha20-Poly1305`) in private DMs only with SSRF protection (disabled by default).
 - `/changelog`, `/changelog_post`, and `/changelog_status` show recent release notes and toggle release announcements.
 
 ## Workspace layout

@@ -57,8 +57,8 @@ CONTENT = {
         "title": "Ironscribe, Open-Source Rust AI Dungeon Master for Telegram",
         "title_clean": "Ironscribe, open-source Rust AI Dungeon Master for Telegram",
         "description": (
-            "Self-hosted D&D 5e AI Dungeon Master bot in Rust for async Telegram groups. "
-            "Deterministic CSPRNG dice, clear turn windows, SQLite or Postgres 19, and PNG battlemaps."
+            "Self-hosted D&D 5e AI Dungeon Master bot in Rust for Telegram groups. "
+            "Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps."
         ),
         "skip": "Skip to content",
         "nav_features": "Features",
@@ -85,28 +85,28 @@ CONTENT = {
         ),
         "cards": [
             (
-                "Deterministic Rust dice",
-                "Formulas like 2d20kh1+5 roll through a local CSPRNG with strict anti-DoS caps. The LLM never invents numbers.",
+                "Deterministic Rust dice and combat",
+                "Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.",
             ),
             (
                 "Stakes before you roll",
-                "Reply to a scene (or write directly in DMs) and the bot shows understood intent, modifier breakdown, DC, failure cost, and an optional safe no-roll branch before you click roll.",
+                "Reply to a scene (or write directly in DMs) to see intent, modifier breakdown, DC, failure cost, and an optional safe no-roll path. Natural 20 grants Inspiration.",
             ),
             (
-                "Windows that never stall",
-                "Pick 2h, 12h, or 24h windows with 1-hour reminders, /pause catch-ups, AFK auto-pause, and group votes where silence never blocks the party.",
+                "Class kits, rest, and 3-act arcs",
+                "Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●○) in /hero, plus /rest trade-offs and level 1-3 perks across Oneshot, Evening, and Saga formats.",
+            ),
+            (
+                "Bot API 10.5 UX and calm windows",
+                "Ephemeral group /hero cards, non-leaking personal DM secrets, opt-in /tags, 2h/12h/24h windows, /pause catch-ups, and votes where silence never stalls play.",
             ),
             (
                 "Pure-Rust PNG battlemaps",
                 "The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.",
             ),
             (
-                "Epistemic campaign memory",
-                "Episode summaries separate observed facts, hypotheses, and open questions, backed by SQLite FTS5 or Postgres 19 GIN.",
-            ),
-            (
-                "Foundry and D&D Beyond import",
-                "Import native sheets, Foundry VTT dnd5e actors, or D&D Beyond JSON with 256 KiB caps and tenant isolation.",
+                "Epistemic memory and sheet import",
+                "Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.",
             ),
         ],
         "turn_h2": "How one async turn plays out",
@@ -133,17 +133,17 @@ CONTENT = {
             "Real output from dnd-map (tiny-skia 0.12, 3.8 KB PNG). Built-in 3x5 bitmap labels (A-L, 1-10) "
             "need zero external font files."
         ),
-        "compare_h2": "What ships in v0.11 and what stays out",
+        "compare_h2": "What ships in v0.12 and what stays out",
         "compare_intro": (
-            "Clear scope beats vague roadmaps. Here is what is tested and running today, and what is intentionally deferred."
+            "Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred."
         ),
         "compare_rows": [
             ("Storage backends", "SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)", "Atomic turn commits + CI tests"),
-            ("Rules & scenarios", "Rules-Lite, SRD 2014/2024, /hero sheet, procedural oneshot builder, Chekhov hooks", "CC-BY-4.0 SRD only"),
-            ("Telegram UX", "Bot API 10.5 styled/disabled buttons (tg-raw), Throttle, Forum Topics, DM play, /cleanup", "Group Privacy stays ON"),
-            ("LLM & observability", "OpenAI-compatible APIs (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces", "Fail-closed /admin/stats"),
-            ("Security controls", "DNS/host SSRF guard, XChaCha20-Poly1305 BYOK encryption, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Not in v0.11", "Telegram Mini App UI, voice-to-text, private GM whispers", "Intentionally deferred"),
+            ("Combat, classes & formats", "10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3", "CC-BY-4.0 SRD only"),
+            ("Telegram Bot API 10.5", "Styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup", "Group Privacy ON; /tags needs tag right"),
+            ("LLM & observability", "OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces", "Fail-closed /admin/stats"),
+            ("Security & optional billing", "DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
+            ("Not in v0.12", "Telegram Mini App UI, voice-to-text, live chat image generation", "Intentionally deferred"),
         ],
         "install_h2": "Run your own instance in two minutes",
         "install_intro": (
@@ -243,28 +243,28 @@ CONTENT = {
         ),
         "cards": [
             (
-                "Детерминированные кубы на Rust",
-                "Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Модель не может подкрутить результат.",
+                "Детерминированные кубы и бой",
+                "Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Враги из 10 монстров SRD бьют по AC героя, а двухфазные боссы заранее объявляют удар на спасбросок.",
             ),
             (
                 "Ставки до броска",
-                "Ответьте реплаем на сцену (или напишите прямо в ЛС), и бот покажет понятое намерение, модификаторы героя, DC, цену провала и опциональный безопасный вариант без броска.",
+                "Ответьте реплаем на сцену (или напишите прямо в ЛС), чтобы увидеть намерение, модификаторы героя, DC, цену провала и безопасный вариант без броска. Натуральная 20 дает вдохновение.",
             ),
             (
-                "Ходы без зависаний",
-                "Пресеты 2ч, 12ч и 24ч, напоминание за час до срока, досрочное закрытие, голосования без учета молчунов и безопасная команда /pause.",
+                "Классы, привалы и 3 акта",
+                "У воина, плута, жреца и мага есть кнопки способностей и ячейки заклинаний (●●○) в /hero, привалы /rest со шкалой угрозы и прокачка 1-3 уровня в «Вылазке», «Вечере» и «Саге».",
+            ),
+            (
+                "Bot API 10.5 и ритм ходов",
+                "Скрытый групповой /hero, личные тайны без утечки в чат, опциональные /tags, окна 2ч, 12ч и 24ч, /pause со сводкой и голосования без учета молчунов.",
             ),
             (
                 "2D-карты боя в PNG на Rust",
                 "Крейт dnd-map считает дистанции 5e, линию видимости, укрытия и шаблоны AoE, а /map отправляет четкий PNG прямо в чат.",
             ),
             (
-                "Эпистемическая память партии",
-                "Сводки эпизодов разделяют факты, предположения и открытые вопросы и индексируются в SQLite FTS5 или Postgres 19 GIN.",
-            ),
-            (
-                "Импорт из Foundry и D&D Beyond",
-                "Авто-импорт листов из формата Ironscribe, Foundry VTT dnd5e и D&D Beyond JSON с лимитом 256 KiB и изоляцией тенанта.",
+                "Память партии и импорт листов",
+                "Сводки отделяют закрепленные улики, факты и гипотезы, рядом со шкалами сцен, отношениями с фракциями и импортом Foundry и D&D Beyond.",
             ),
         ],
         "turn_h2": "Как проходит один асинхронный ход",
@@ -291,17 +291,17 @@ CONTENT = {
             "Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). "
             "Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов."
         ),
-        "compare_h2": "Что уже работает в v0.11 и что отложено",
+        "compare_h2": "Что уже работает в v0.12 и что отложено",
         "compare_intro": (
             "Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет."
         ),
         "compare_rows": [
             ("Хранилище", "SQLite (два пула WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)", "Атомарные коммиты и тесты в CI"),
-            ("Правила и сюжет", "Rules-Lite, SRD 2014/2024, карточка /hero, генератор ваншотов и сюжетные связки", "Только CC-BY-4.0 SRD"),
-            ("Telegram UX", "Цветные и неактивные кнопки Bot API 10.5 (tg-raw), Throttle, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен"),
-            ("LLM и мониторинг", "OpenAI-совместимые API (Gemini, OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы", "Защищенный /admin/stats"),
-            ("Безопасность", "Защита от SSRF и DNS rebinding, шифрование BYOK XChaCha20-Poly1305, forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Нет в v0.11", "Telegram Mini App, распознавание голоса, личные шепоты мастера", "Отложено на следующие этапы"),
+            ("Бой, классы и форматы", "10 монстров SRD, двухфазные боссы, способности классов, ячейки заклинаний, /rest, режимы на 1-3 акта, 1-3 уровень", "Только CC-BY-4.0 SRD"),
+            ("Telegram Bot API 10.5", "Цветные и неактивные кнопки, скрытый /hero и тайны ЛС, /tags, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен; /tags требует права на теги"),
+            ("LLM и мониторинг", "OpenAI-совместимые API (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы", "Защищенный /admin/stats"),
+            ("Безопасность и опции", "Защита от SSRF, /byok в ЛС (XChaCha20-Poly1305, выкл по умолчанию), Stars XTR (выкл по умолчанию), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
+            ("Нет в v0.12", "Telegram Mini App, распознавание голоса, генерация картинок в чате", "Отложено на следующие этапы"),
         ],
         "install_h2": "Свой экземпляр за две минуты",
         "install_intro": (
@@ -726,15 +726,20 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
-- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, including concentration checks, reactions, a 6-monster SRD bestiary, and JSON character import from Foundry VTT and D&D Beyond.
+- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond.
+- Hero sheets (`/hero`) include Fighter, Rogue, Cleric, and Wizard signature abilities, spell slots (`●●○`), party Aid and Revive for `0 HP` allies, Inspiration on natural 20 (`2d20kh1`), complications on natural 1, and level 1-3 perks.
+- `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
-- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes, receive stakes before rolling, and never stall waiting on paused members.
+- Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
+- Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
+- Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 
 ### Non-goals in v{VERSION}
 
-- No Telegram Mini App UI yet (planned for Phase 3).
+- No Telegram Mini App UI yet.
 - No voice-to-text transcription or live chat image generation.
-- No private GM whisper channels or non-SRD proprietary D&D content.
+- No hidden GM dice rolls behind a screen (every roll is shown with its breakdown in the chat where the action is declared).
+- No non-SRD proprietary D&D content (bundled mechanics follow CC-BY-4.0 SRD 5.1 and 5.2).
 
 ## Documentation
 
@@ -756,12 +761,17 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 def render_md_mirror(lang: str) -> str:
     c = CONTENT[lang]
+    version_line = (
+        f"Версия {VERSION} от {RELEASE_DATE}. Исходный код в {REPO_URL}."
+        if lang == "ru"
+        else f"Version {VERSION}, released {RELEASE_DATE}. Source repository at {REPO_URL}."
+    )
     lines = [
         f"# {c['title_clean']}",
         "",
         c["lead"],
         "",
-        f"Version {VERSION}, released {RELEASE_DATE}. Source repository at {REPO_URL}.",
+        version_line,
         "",
         f"## {c['features_h2']}",
         "",
