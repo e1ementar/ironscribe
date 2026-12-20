@@ -655,6 +655,24 @@ fn friendly_error_message(err: &str) -> &'static str {
     }
 }
 
+fn v012_callback_alert(err: &EngineError) -> String {
+    match err {
+        EngineError::InvalidToolArgs(msg) => {
+            let trimmed = msg.trim();
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out: String = first.to_uppercase().collect();
+                    out.push_str(chars.as_str());
+                    out.chars().take(190).collect()
+                }
+                None => "Не удалось выполнить действие.".to_owned(),
+            }
+        }
+        other => friendly_error_message(&other.to_string()).to_owned(),
+    }
+}
+
 fn is_billing_exhausted_str(err: &str) -> bool {
     err.contains("billing or quota exhausted")
 }
@@ -4089,7 +4107,7 @@ async fn handle_v012_callback(
             ctx.coordinator
                 .use_class_ability(&camp.id, user, ability_id, None, now_ms())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| v012_callback_alert(&e))
         } else if let Some(target_uid) = data
             .strip_prefix(CB_PREFIX_AID)
             .and_then(|s| s.parse::<i64>().ok())
@@ -4097,7 +4115,7 @@ async fn handle_v012_callback(
             ctx.coordinator
                 .aid_ally(&camp.id, user, UserId(target_uid), now_ms())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| v012_callback_alert(&e))
         } else if let Some(downed_uid) = data
             .strip_prefix(CB_PREFIX_REVIVE)
             .and_then(|s| s.parse::<i64>().ok())
@@ -4105,13 +4123,13 @@ async fn handle_v012_callback(
             ctx.coordinator
                 .revive_ally(&camp.id, user, UserId(downed_uid), now_ms())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| v012_callback_alert(&e))
         } else if let Some(rest_kind) = data.strip_prefix(CB_PREFIX_REST) {
             let is_long = rest_kind == "long";
             ctx.coordinator
                 .take_party_rest(&camp.id, user, is_long, now_ms())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| v012_callback_alert(&e))
         } else if let Some(perk_arg) = data.strip_prefix(CB_PREFIX_PERK) {
             if let Some((uid_s, perk_id)) = perk_arg.split_once(':')
                 && uid_s.parse::<i64>().ok() == Some(user.0)
@@ -4119,7 +4137,7 @@ async fn handle_v012_callback(
                 ctx.coordinator
                     .apply_level_perk(&camp.id, user, perk_id, now_ms())
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| v012_callback_alert(&e))
             } else {
                 Err("Эта кнопка предназначена другому игроку.".to_owned())
             }
@@ -4142,7 +4160,7 @@ async fn handle_v012_callback(
             ctx.coordinator
                 .spend_inspiration_now(&camp.id, user, now_ms())
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| v012_callback_alert(&e))
         };
         match reply_text {
             Ok(text) => {
@@ -4152,7 +4170,7 @@ async fn handle_v012_callback(
             Err(err) => {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
-                    .text(friendly_error_message(&err))
+                    .text(err)
                     .show_alert(true)
                     .send()
                     .await;
@@ -5978,5 +5996,32 @@ mod tests {
                 "unboxed async fn `{name}` future too large: {bytes} bytes (limit {MAX_INNER_FUTURE_BYTES})"
             );
         }
+    }
+
+    #[test]
+    fn v012_callback_alert_preserves_user_reason_and_sanitizes_internal_errors() {
+        assert_eq!(
+            v012_callback_alert(&EngineError::InvalidToolArgs(
+                "на следующий бросок уже действует преимущество".into(),
+            )),
+            "На следующий бросок уже действует преимущество"
+        );
+        assert_eq!(
+            v012_callback_alert(&EngineError::NotMember),
+            "Вы еще не в партии. Нажмите кнопку героя или введите /join."
+        );
+        let llm_msg = v012_callback_alert(&EngineError::Llm(
+            dnd_ai::provider::LlmError::InvalidResponse("secret stack trace".into()),
+        ));
+        assert!(!llm_msg.contains("secret stack trace"));
+        assert!(llm_msg.contains("ИИ-мастер"));
+        let storage_msg = v012_callback_alert(&EngineError::Storage(
+            dnd_storage::StorageError::VersionConflict {
+                campaign_id: "internal-row-id".into(),
+                stored: 2,
+                attempted: 1,
+            },
+        ));
+        assert!(!storage_msg.contains("internal-row-id"));
     }
 }
