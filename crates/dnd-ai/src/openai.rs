@@ -434,6 +434,8 @@ impl OpenAiCompatibleProvider {
                 )));
             }
 
+            // Deliberate trade-off: allow at most 1 retry on mid-body timeout/transport drop (shared
+            // `timeout_retries` budget) so transient proxy resets recover without looping billed calls.
             let bytes = match read_capped_bytes(resp, MAX_SUCCESS_BODY_BYTES).await {
                 Ok(b) => b,
                 Err(ReadBodyError::TooLarge) => {
@@ -544,57 +546,104 @@ async fn read_error_body(mut resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Mask likely API keys and Bearer tokens before writing provider text to logs or admin alerts.
+/// Mask likely API keys, Bearer/Basic credentials, and Telegram bot tokens before writing
+/// provider or error text to logs or admin alerts. Single `O(n)` UTF-8-safe pass.
 #[must_use]
 pub fn redact_secrets_in_text(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
-    while i < chars.len() {
-        let rem = &input[char_byte_idx(input, i)..];
-        if rem.starts_with("sk-") || rem.starts_with("AIza") {
+    let mut prev_word = false;
+
+    while i < bytes.len() {
+        let rem = &input[i..];
+
+        // Word-start-anchored API key prefixes (`sk-`, `AIza`, `gsk_`, `xai-`).
+        if !prev_word
+            && (rem.starts_with("sk-")
+                || rem.starts_with("AIza")
+                || rem.starts_with("gsk_")
+                || rem.starts_with("xai-"))
+        {
             let mut end = i;
-            while end < chars.len()
-                && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | '_'))
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
             {
                 end += 1;
             }
             if end - i >= 10 {
                 out.push_str("[REDACTED]");
                 i = end;
+                prev_word = true;
                 continue;
             }
         }
-        if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case("bearer ") {
-            out.push_str(&rem[..7]);
-            let mut end = i + 7;
-            while end < chars.len() && chars[end].is_ascii_whitespace() {
-                out.push(chars[end]);
+
+        // `Bearer <token>` / `Basic <token>` (safe byte-slice prefix check for UTF-8).
+        if !prev_word
+            && let Some(scheme_len) = [b"bearer ".as_slice(), b"basic ".as_slice()]
+                .into_iter()
+                .find(|p| {
+                    bytes
+                        .get(i..i + p.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                })
+                .map(<[u8]>::len)
+        {
+            out.push_str(&input[i..i + scheme_len]);
+            let mut end = i + scheme_len;
+            while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                out.push(bytes[end] as char);
                 end += 1;
             }
             let tok_start = end;
-            while end < chars.len()
-                && !chars[end].is_whitespace()
-                && !matches!(chars[end], '"' | '\'' | ',' | ';' | ')' | '}')
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')' | b'}')
             {
                 end += 1;
             }
             if end > tok_start {
                 out.push_str("[REDACTED]");
                 i = end;
+                prev_word = true;
                 continue;
             }
         }
-        out.push(chars[i]);
-        i += 1;
+
+        // Telegram bot token pattern: `<6+ digits>:<30+ URL-safe token chars>`,
+        // including inside `/bot<token>/method` URLs where `bot` precedes the digits.
+        let after_bot_prefix = i >= 3
+            && bytes[i - 3..i].eq_ignore_ascii_case(b"bot")
+            && (i == 3 || !bytes[i - 4].is_ascii_alphanumeric());
+        if (!prev_word || after_bot_prefix) && bytes[i].is_ascii_digit() {
+            let mut d = i;
+            while d < bytes.len() && bytes[d].is_ascii_digit() {
+                d += 1;
+            }
+            if d - i >= 6 && bytes.get(d) == Some(&b':') {
+                let mut t = d + 1;
+                while t < bytes.len()
+                    && (bytes[t].is_ascii_alphanumeric() || matches!(bytes[t], b'-' | b'_'))
+                {
+                    t += 1;
+                }
+                if t - (d + 1) >= 30 {
+                    out.push_str("[REDACTED_BOT_TOKEN]");
+                    i = t;
+                    prev_word = true;
+                    continue;
+                }
+            }
+        }
+
+        // Advance by one full UTF-8 scalar value.
+        let ch = rem.chars().next().expect("i < bytes.len()");
+        out.push(ch);
+        prev_word = ch.is_alphanumeric() || ch == '_';
+        i += ch.len_utf8();
     }
     out
-}
-
-fn char_byte_idx(s: &str, char_idx: usize) -> usize {
-    s.char_indices()
-        .nth(char_idx)
-        .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }
 
 fn truncate_error_body(raw: &str) -> String {
@@ -731,7 +780,15 @@ impl LlmProvider for OpenAiCompatibleProvider {
 
         let tool_choice = encode_tool_choice(request.tool_choice.as_ref(), !tools.is_empty());
         let reasoning_effort = normalize_reasoning_effort(request.reasoning_effort.as_deref());
-        let scaled_max_tokens = effective_max_tokens(request.max_tokens, reasoning_effort);
+        // Scale thinking-token headroom only on long generation stages; keep router/question budgets tight.
+        let scaled_max_tokens = match request.stage {
+            crate::provider::LlmStage::DmResolve
+            | crate::provider::LlmStage::ScenarioPitch
+            | crate::provider::LlmStage::ScenarioGraph => {
+                effective_max_tokens(request.max_tokens, reasoning_effort)
+            }
+            _ => request.max_tokens,
+        };
         let (max_tokens, max_completion_tokens) = if uses_max_completion_tokens(&request.model) {
             (None, Some(scaled_max_tokens))
         } else {
@@ -1140,12 +1197,20 @@ mod tests {
         assert!(!err.to_string().contains("secret"));
 
         let masked = redact_secrets_in_text(
-            "bad key sk-proj-1234567890abcdef and AIzaSy1234567890abcdef with Bearer tok_secret_12345",
+            "Ошибка ответа: task-manager-12345, sk-proj-1234567890abcdef, AIzaSy1234567890abcdef, \
+             gsk_1234567890abcdef, xai-1234567890abcdef, Bearer tok_secret_12345, \
+             https://api.telegram.org/bot123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123/getMe",
         );
+        assert!(masked.contains("Ошибка ответа:"));
+        assert!(masked.contains("task-manager-12345"));
         assert!(!masked.contains("sk-proj-1234567890abcdef"));
         assert!(!masked.contains("AIzaSy1234567890abcdef"));
+        assert!(!masked.contains("gsk_1234567890abcdef"));
+        assert!(!masked.contains("xai-1234567890abcdef"));
         assert!(!masked.contains("tok_secret_12345"));
+        assert!(!masked.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123"));
         assert!(masked.contains("[REDACTED]"));
+        assert!(masked.contains("[REDACTED_BOT_TOKEN]"));
 
         assert_eq!(normalize_reasoning_effort(Some("none")), None);
         assert_eq!(normalize_reasoning_effort(Some(" None ")), None);

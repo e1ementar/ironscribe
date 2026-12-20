@@ -3870,6 +3870,7 @@ fn handle_successful_payment(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
     {
         use tg_raw::BotApi10Ext as _;
@@ -3904,7 +3905,24 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
             Err(err) => {
                 let is_429 = matches!(err.request_error, teloxide::RequestError::RetryAfter(_));
                 ctx.metrics.record_tg_api("getMe", false, elapsed, is_429);
-                tracing::warn!(error = %err.request_error, "get_me_full_info failed on startup");
+                tracing::warn!(
+                    error = %err.request_error,
+                    "get_me_full_info failed on startup; falling back to teloxide getMe"
+                );
+                match observe_tg(&ctx.metrics, "getMe", bot.get_me().send()).await {
+                    Ok(me) => {
+                        ctx.set_bot_id(me.id);
+                        ctx.set_bot_username(me.username().to_owned());
+                        tracing::info!(
+                            bot_id = me.id.0,
+                            username = ?me.username(),
+                            "authenticated Telegram bot (fallback getMe)"
+                        );
+                    }
+                    Err(fb_err) => {
+                        tracing::warn!("fallback get_me failed on startup: {fb_err}");
+                    }
+                }
             }
         }
     }

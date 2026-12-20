@@ -168,6 +168,19 @@ fn note_rich_api_failure_at(now_secs: u64) {
     }
 }
 
+fn is_chat_specific_api_error(err: &RequestError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("chat not found")
+        || lower.contains("bot was blocked")
+        || lower.contains("bot was kicked")
+        || lower.contains("user is deactivated")
+        || lower.contains("message thread not found")
+        || lower.contains("topic_closed")
+        || lower.contains("topic closed")
+        || lower.contains("not enough rights")
+        || lower.contains("have no rights")
+}
+
 /// Outcome of attempting to send a Bot API 10.5 Rich Message (`TableSpec`).
 #[derive(Debug)]
 pub enum RichSendOutcome {
@@ -218,7 +231,9 @@ pub async fn try_send_rich_table(
             }
         }
         Err(err) if matches!(err.request_error, RequestError::Api(_)) => {
-            note_rich_api_failure_at(unix_now_secs());
+            if !is_chat_specific_api_error(&err.request_error) {
+                note_rich_api_failure_at(unix_now_secs());
+            }
             metrics.record_tg_api("sendRichMessage", false, elapsed, false);
             tracing::warn!(
                 error = %err.request_error,
