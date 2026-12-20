@@ -6,7 +6,7 @@
 
 Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels.
 
-### Verified facts (v0.12.0, 2026-12-20)
+### Verified facts (v0.13.0, 2026-12-20)
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
@@ -15,10 +15,11 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
 - Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
+- Compact single-card turn delivery (`/brief [on|off]`, `SHORT_DELIVERY_ENABLED=true` by default) caps prose length and visible character count, moves oversized roll math into one overflow reply, and stores public turn records in `turn_records` for paginated ephemeral or DM viewing with zero extra LLM calls.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 
-### Non-goals in v0.12.0
+### Non-goals in v0.13.0
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription or live chat image generation.

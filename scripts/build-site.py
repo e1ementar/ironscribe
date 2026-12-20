@@ -26,7 +26,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 RELEASE_DATE = "2026-12-20"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
@@ -98,7 +98,7 @@ CONTENT = {
             ),
             (
                 "Bot API 10.5 UX and calm windows",
-                "Ephemeral group /hero cards, non-leaking personal DM secrets, opt-in /tags, 2h/12h/24h windows, /pause catch-ups, and votes where silence never stalls play.",
+                "Compact single-card turns (/brief) with paginated turn details, ephemeral group /hero cards, non-leaking DM secrets, opt-in /tags, 2h/12h/24h windows, and /pause catch-ups.",
             ),
             (
                 "Pure-Rust PNG battlemaps",
@@ -133,17 +133,17 @@ CONTENT = {
             "Real output from dnd-map (tiny-skia 0.12, 3.8 KB PNG). Built-in 3x5 bitmap labels (A-L, 1-10) "
             "need zero external font files."
         ),
-        "compare_h2": "What ships in v0.12 and what stays out",
+        "compare_h2": "What ships in v0.13 and what stays out",
         "compare_intro": (
             "Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred."
         ),
         "compare_rows": [
             ("Storage backends", "SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)", "Atomic turn commits + CI tests"),
             ("Combat, classes & formats", "10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3", "CC-BY-4.0 SRD only"),
-            ("Telegram Bot API 10.5", "Styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup", "Group Privacy ON; /tags needs tag right"),
+            ("Telegram Bot API 10.5", "Compact turns (/brief) & details viewer, styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup", "Group Privacy ON; /tags needs tag right"),
             ("LLM & observability", "OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces", "Fail-closed /admin/stats"),
             ("Security & optional billing", "DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Not in v0.12", "Telegram Mini App UI, voice-to-text, live chat image generation", "Intentionally deferred"),
+            ("Not in v0.13", "Telegram Mini App UI, voice-to-text, live chat image generation", "Intentionally deferred"),
         ],
         "install_h2": "Run your own instance in two minutes",
         "install_intro": (
@@ -256,7 +256,7 @@ CONTENT = {
             ),
             (
                 "Bot API 10.5 и ритм ходов",
-                "Скрытый групповой /hero, личные тайны без утечки в чат, опциональные /tags, окна 2ч, 12ч и 24ч, /pause со сводкой и голосования без учета молчунов.",
+                "Компактная подача хода (/brief) с постраничными подробностями, скрытый групповой /hero, личные тайны без утечки в чат, опциональные /tags, окна 2ч, 12ч и 24ч и /pause со сводкой.",
             ),
             (
                 "2D-карты боя в PNG на Rust",
@@ -291,17 +291,17 @@ CONTENT = {
             "Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). "
             "Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов."
         ),
-        "compare_h2": "Что уже работает в v0.12 и что отложено",
+        "compare_h2": "Что уже работает в v0.13 и что отложено",
         "compare_intro": (
             "Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет."
         ),
         "compare_rows": [
             ("Хранилище", "SQLite (два пула WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)", "Атомарные коммиты и тесты в CI"),
             ("Бой, классы и форматы", "10 монстров SRD, двухфазные боссы, способности классов, ячейки заклинаний, /rest, режимы на 1-3 акта, 1-3 уровень", "Только CC-BY-4.0 SRD"),
-            ("Telegram Bot API 10.5", "Цветные и неактивные кнопки, скрытый /hero и тайны ЛС, /tags, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен; /tags требует права на теги"),
+            ("Telegram Bot API 10.5", "Компактные ходы (/brief) и кнопка подробностей, цветные и неактивные кнопки, скрытый /hero и тайны ЛС, /tags, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен; /tags требует права на теги"),
             ("LLM и мониторинг", "OpenAI-совместимые API (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы", "Защищенный /admin/stats"),
             ("Безопасность и опции", "Защита от SSRF, /byok в ЛС (XChaCha20-Poly1305, выкл по умолчанию), Stars XTR (выкл по умолчанию), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Нет в v0.12", "Telegram Mini App, распознавание голоса, генерация картинок в чате", "Отложено на следующие этапы"),
+            ("Нет в v0.13", "Telegram Mini App, распознавание голоса, генерация картинок в чате", "Отложено на следующие этапы"),
         ],
         "install_h2": "Свой экземпляр за две минуты",
         "install_intro": (
@@ -731,6 +731,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
 - Bot API 10.5 powers styled/disabled buttons, ephemeral group `/hero` cards with a share button, non-leaking personal DM secrets with a private DM deep-link fallback, and opt-in `/tags on|off` restoring prior tags after the finale (requires the tag-management permission for the bot).
+- Compact single-card turn delivery (`/brief [on|off]`, `SHORT_DELIVERY_ENABLED=true` by default) caps prose length and visible character count, moves oversized roll math into one overflow reply, and stores public turn records in `turn_records` for paginated ephemeral or DM viewing with zero extra LLM calls.
 - Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
 - Telegram Group Privacy stays enabled; players declare actions via direct reply to scenes in groups (or directly in DMs), receive stakes before rolling, and never stall waiting on paused members.
 

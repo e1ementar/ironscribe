@@ -72,6 +72,7 @@ set -a && source .env && set +a
 - `/extend` adds 6 hours to the active turn deadline (campaign owner or Co-DM).
 - `/export` sends heroes, episode summary, and narrative chronicle as a Markdown file.
 - `/cleanup [seconds | off]` configures automatic deletion of service messages (group admins).
+- `/brief [on|off]` switches between compact single-card turn posts (with an inline button for paginated ephemeral or DM turn details) and full multi-chunk narrative posts.
 - `/topic` binds the active party to the current Forum Topic.
 - `/tags on|off` enables or disables opt-in role tags for group members and restores prior tags after the finale (group admins; requires the tag-management permission for the bot).
 - `/donate`, `/paysupport`, and `/terms` cover optional Telegram Stars (`XTR`) support, payment help, and terms; `/refund` handles admin refunds (all disabled by default).

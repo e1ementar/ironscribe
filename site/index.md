@@ -2,7 +2,7 @@
 
 Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.
 
-Version 0.12.0, released 2026-12-20. Source repository at https://github.com/websanya/ironscribe.
+Version 0.13.0, released 2026-12-20. Source repository at https://github.com/websanya/ironscribe.
 
 ## Built for real group chats, not fragile chat demos
 
@@ -22,7 +22,7 @@ Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●�
 
 ### Bot API 10.5 UX and calm windows
 
-Ephemeral group /hero cards, non-leaking personal DM secrets, opt-in /tags, 2h/12h/24h windows, /pause catch-ups, and votes where silence never stalls play.
+Compact single-card turns (/brief) with paginated turn details, ephemeral group /hero cards, non-leaking DM secrets, opt-in /tags, 2h/12h/24h windows, and /pause catch-ups.
 
 ### Pure-Rust PNG battlemaps
 
@@ -32,16 +32,16 @@ The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates
 
 Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.
 
-## What ships in v0.12 and what stays out
+## What ships in v0.13 and what stays out
 
 Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred.
 
 - Storage backends (Atomic turn commits + CI tests). SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
 - Combat, classes & formats (CC-BY-4.0 SRD only). 10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3.
-- Telegram Bot API 10.5 (Group Privacy ON; /tags needs tag right). Styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup.
+- Telegram Bot API 10.5 (Group Privacy ON; /tags needs tag right). Compact turns (/brief) & details viewer, styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup.
 - LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
 - Security & optional billing (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code).
-- Not in v0.12 (Intentionally deferred). Telegram Mini App UI, voice-to-text, live chat image generation.
+- Not in v0.13 (Intentionally deferred). Telegram Mini App UI, voice-to-text, live chat image generation.
 
 ## Run your own instance in two minutes
 
