@@ -4,6 +4,17 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-21
+
+### Для пользователей
+
+- Автоматические анонсы обновлений теперь выключены по умолчанию во всех существующих и новых чатах. Администратор любого чата может вручную включить или выключить рассылку командой `/changelog_post`.
+
+### Changed
+
+- Migration `0014_opt_in_changelog.sql` for SQLite and PostgreSQL disables `bot_chats.changelog_enabled` for existing chats and switches PostgreSQL's column default to `FALSE`.
+- `ChatSettings::default().changelog_enabled` is now `false`, and all `INSERT INTO bot_chats` statements that omit `changelog_enabled` explicitly initialize new rows to `0` / `FALSE` without overwriting existing opt-in preferences on conflict.
+
 ## [0.14.0] - 2026-12-21
 
 ### Для пользователей

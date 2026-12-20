@@ -1768,8 +1768,8 @@ impl Storage for SqliteStorage {
         let now = to_i64(now_ms)?;
         let left_at = (status != "active").then_some(now);
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms, changelog_enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, 0)
              ON CONFLICT(chat_id) DO UPDATE SET
                chat_type = CASE WHEN excluded.chat_type = 'unknown' THEN bot_chats.chat_type ELSE excluded.chat_type END,
                title = COALESCE(excluded.title, bot_chats.title),
@@ -2006,8 +2006,8 @@ impl Storage for SqliteStorage {
         let secs_i64 = to_i64(secs)?;
         let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
-             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs, changelog_enabled)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3, 0)
              ON CONFLICT(chat_id) DO UPDATE SET auto_cleanup_secs = excluded.auto_cleanup_secs",
         )
         .bind(chat_id)
@@ -2544,8 +2544,8 @@ impl Storage for SqliteStorage {
         let flag = i64::from(enabled);
         let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, tags_enabled)
-             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, tags_enabled, changelog_enabled)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3, 0)
              ON CONFLICT(chat_id) DO UPDATE SET tags_enabled = excluded.tags_enabled",
         )
         .bind(chat_id)
@@ -2817,8 +2817,8 @@ impl Storage for SqliteStorage {
         let flag = i64::from(enabled);
         let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled)
-             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled, changelog_enabled)
+             VALUES (?1, 'unknown', 'active', ?2, ?2, ?3, 0)
              ON CONFLICT(chat_id) DO UPDATE SET short_delivery_enabled = excluded.short_delivery_enabled",
         )
         .bind(chat_id)
@@ -3544,9 +3544,19 @@ mod tests {
 
         let def_settings = storage.get_chat_settings(-1001).await.unwrap();
         assert_eq!(def_settings.auto_cleanup_secs, 300);
-        assert!(def_settings.changelog_enabled);
+        assert!(!def_settings.changelog_enabled);
         assert_eq!(def_settings.last_announced_version, None);
 
+        // Opt-in only: chats do not receive changelogs until explicitly enabled.
+        assert_eq!(
+            storage.list_chats_needing_changelog("0.3.0").await.unwrap(),
+            Vec::<(i64, Option<i32>)>::new()
+        );
+
+        storage
+            .set_chat_changelog_enabled(-1001, true)
+            .await
+            .unwrap();
         let needing = storage.list_chats_needing_changelog("0.3.0").await.unwrap();
         assert_eq!(needing, vec![(-1001, Some(42))]);
 
@@ -3568,6 +3578,10 @@ mod tests {
         assert_eq!(updated.auto_cleanup_secs, 120);
         assert!(!updated.changelog_enabled);
         assert_eq!(updated.last_announced_version.as_deref(), Some("0.3.0"));
+        assert_eq!(
+            storage.list_chats_needing_changelog("0.4.0").await.unwrap(),
+            Vec::<(i64, Option<i32>)>::new()
+        );
     }
 
     #[tokio::test]

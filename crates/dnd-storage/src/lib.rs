@@ -135,7 +135,7 @@ impl Default for ChatSettings {
     fn default() -> Self {
         Self {
             auto_cleanup_secs: 300,
-            changelog_enabled: true,
+            changelog_enabled: false,
             last_announced_version: None,
             tags_enabled: false,
             short_delivery_enabled: true,

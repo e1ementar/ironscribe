@@ -1684,8 +1684,8 @@ impl Storage for PostgresStorage {
         let now = to_i64(now_ms)?;
         let left_at = (status != "active").then_some(now);
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $5, $6)
+            "INSERT INTO bot_chats (chat_id, chat_type, title, status, added_at_ms, last_activity_ms, left_at_ms, changelog_enabled)
+             VALUES ($1, $2, $3, $4, $5, $5, $6, FALSE)
              ON CONFLICT(chat_id) DO UPDATE SET
                chat_type = CASE WHEN EXCLUDED.chat_type = 'unknown' THEN bot_chats.chat_type ELSE EXCLUDED.chat_type END,
                title = COALESCE(EXCLUDED.title, bot_chats.title),
@@ -1925,8 +1925,8 @@ impl Storage for PostgresStorage {
             i32::try_from(secs).map_err(|_| StorageError::OutOfRange(i128::from(secs)))?;
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs)
-             VALUES ($1, 'unknown', 'active', $2, $2, $3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, auto_cleanup_secs, changelog_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3, FALSE)
              ON CONFLICT (chat_id) DO UPDATE SET auto_cleanup_secs = EXCLUDED.auto_cleanup_secs",
         )
         .bind(chat_id)
@@ -2460,8 +2460,8 @@ impl Storage for PostgresStorage {
     async fn set_chat_tags_enabled(&self, chat_id: i64, enabled: bool) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, tags_enabled)
-             VALUES ($1, 'unknown', 'active', $2, $2, $3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, tags_enabled, changelog_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3, FALSE)
              ON CONFLICT (chat_id) DO UPDATE SET tags_enabled = EXCLUDED.tags_enabled",
         )
         .bind(chat_id)
@@ -2733,8 +2733,8 @@ impl Storage for PostgresStorage {
     async fn set_chat_short_delivery(&self, chat_id: i64, enabled: bool) -> Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
-            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled)
-             VALUES ($1, 'unknown', 'active', $2, $2, $3)
+            "INSERT INTO bot_chats (chat_id, chat_type, status, added_at_ms, last_activity_ms, short_delivery_enabled, changelog_enabled)
+             VALUES ($1, 'unknown', 'active', $2, $2, $3, FALSE)
              ON CONFLICT (chat_id) DO UPDATE SET short_delivery_enabled = EXCLUDED.short_delivery_enabled",
         )
         .bind(chat_id)
@@ -3010,7 +3010,11 @@ mod tests {
             .await
             .expect("chat settings");
         assert_eq!(s.auto_cleanup_secs, 300);
-        assert!(s.changelog_enabled);
+        assert!(!s.changelog_enabled);
+        storage
+            .set_chat_changelog_enabled(campaign.telegram_chat_id, true)
+            .await
+            .expect("enable changelog");
         storage
             .set_chat_cleanup_secs(campaign.telegram_chat_id, 180)
             .await
@@ -3024,7 +3028,17 @@ mod tests {
             .await
             .expect("chat settings 2");
         assert_eq!(s2.auto_cleanup_secs, 180);
+        assert!(s2.changelog_enabled);
         assert_eq!(s2.last_announced_version.as_deref(), Some("0.3.0"));
+        storage
+            .set_chat_changelog_enabled(campaign.telegram_chat_id, false)
+            .await
+            .expect("disable changelog");
+        let s3 = storage
+            .get_chat_settings(campaign.telegram_chat_id)
+            .await
+            .expect("chat settings 3");
+        assert!(!s3.changelog_enabled);
 
         let mut next = campaign.clone();
         next.id = CampaignId(format!("pg-camp-{}", uuid::Uuid::new_v4()));
