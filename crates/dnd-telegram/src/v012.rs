@@ -29,6 +29,9 @@ use tg_raw::{
     SetChatMemberTagSetters as _,
 };
 
+use crate::private_delivery::{
+    PrivateHtml, PublicFallbackHtml, send_ephemeral_with_public_fallback,
+};
 use crate::target::{ChatTarget, send_plain, send_text_html};
 use crate::{
     CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_FORMAT, CB_PREFIX_PAY, CB_PREFIX_PERK,
@@ -309,32 +312,27 @@ pub fn stars_donate_keyboard() -> InlineKeyboardMarkup {
     ])
 }
 
-/// Send an ephemeral Bot API 10.5 `/hero` card in a group; falls back to auto-cleaned group message.
+/// Send an ephemeral Bot API 10.5 `/hero` card in a group; falls back to an approved public sheet card.
 pub async fn send_ephemeral_hero(
     bot: &TgBot,
     metrics: &Metrics,
     target: ChatTarget,
     receiver_uid: u64,
-    html: &str,
+    private_html: &PrivateHtml,
+    public_fallback: &PublicFallbackHtml,
     kb: InlineKeyboardMarkup,
 ) -> Option<MessageId> {
-    let params = EphemeralMessageParameters::for_user(teloxide::types::UserId(receiver_uid));
-    let res = bot
-        .send_ephemeral_message(params, html.to_owned())
-        .chat_id(target.chat_id)
-        .parse_mode(ParseMode::Html)
-        .reply_markup(kb.clone())
-        .send()
-        .await;
-    if res.is_ok() {
-        metrics.record_tg_api("sendEphemeralMessage", true, 0.0, false);
-        return None;
-    }
-    metrics.record_tg_api("sendEphemeralMessage", false, 0.0, false);
-    send_text_html(bot, metrics, target, html, Some(kb))
-        .await
-        .ok()
-        .map(|m| m.id)
+    send_ephemeral_with_public_fallback(
+        bot,
+        metrics,
+        target,
+        receiver_uid,
+        private_html,
+        public_fallback,
+        kb.clone(),
+        kb,
+    )
+    .await
 }
 
 /// Register Bot API 10.5 commands with `is_ephemeral: true` on `/hero`, `/status`, `/rules`,
@@ -447,25 +445,38 @@ pub async fn deliver_secret_ephemeral_or_deeplink(
         crate::bot::escape_html(&secret.body),
     );
     let params = EphemeralMessageParameters::for_callback_query(q.id.clone());
-    match bot
+    let started = std::time::Instant::now();
+    let res = bot
         .send_ephemeral_message(params, html)
         .chat_id(chat_id)
         .parse_mode(ParseMode::Html)
+        .unobserved()
         .send()
-        .await
-    {
+        .await;
+    let elapsed = started.elapsed().as_secs_f64();
+    match res {
         Ok(sent) if sent.is_ephemeral() => {
-            metrics.record_tg_api("sendEphemeralMessage", true, 0.0, false);
+            metrics.record_tg_api("sendEphemeralMessage", true, elapsed, false);
             return;
         }
         Ok(non_eph) => {
             // Defense-in-depth: if a server/proxy ignored ephemeral_message_parameters and returned
             // a real group message, delete it immediately!
-            let _ = bot.delete_message(chat_id, non_eph.message_id).send().await;
-            metrics.record_tg_api("sendEphemeralMessage", false, 0.0, false);
+            if non_eph.message_id.0 > 0
+                && let Err(del_err) = observe_tg(
+                    metrics,
+                    "deleteMessage",
+                    bot.delete_message(chat_id, non_eph.message_id).send(),
+                )
+                .await
+            {
+                tracing::warn!(error = %del_err, "failed to delete unexpected non-ephemeral secret message");
+            }
+            metrics.record_tg_api("sendEphemeralMessage", false, elapsed, false);
         }
-        Err(_) => {
-            metrics.record_tg_api("sendEphemeralMessage", false, 0.0, false);
+        Err(err) => {
+            let is_429 = matches!(err.request_error, teloxide::RequestError::RetryAfter(_));
+            metrics.record_tg_api("sendEphemeralMessage", false, elapsed, is_429);
         }
     }
     // Strict non-leak fallback: DM deep link only, NEVER post body into group!

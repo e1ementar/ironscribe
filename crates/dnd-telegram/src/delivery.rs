@@ -1,0 +1,1017 @@
+//! Outbox turn delivery, short/full resolution senders, retry scheduling, and deadline sweeper.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dnd_domain::CampaignId;
+use dnd_domain::model::{Campaign, CampaignRole, CharacterSheet, UserId};
+use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowId, WindowKind, WindowStatus};
+use dnd_engine::coordinator::{EngineError, WindowResolution};
+use dnd_storage::{PendingDelivery, UiCallback};
+use dnd_telemetry::{WindowCloseLabel, log_biz_event, redact_chat_id_for_log};
+use serde_json::json;
+use teloxide::prelude::*;
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
+
+use crate::bot::{
+    BotContext, CALLBACK_GRACE_MS, CALLBACK_TTL_MS, DELIVERY_CLAIM_LEASE_MS,
+    DELIVERY_RETRY_BASE_MS, MAX_DELIVERY_ATTEMPTS, ONESHOT_CONFIRM_TTL_MS, OUTBOX_TOMBSTONE_TTL_MS,
+    REMINDER_HORIZON_MS, SHARED_BUTTON_USER, SWEEP_INTERVAL_MS, TELEGRAM_MAX_UTF16, TypingGuard,
+    build_join_keyboard, load_player_names, maybe_notify_admin_billing_exhausted,
+    maybe_notify_admin_dead_outbox, now_ms, record_window_prompt_message, report_error_with_ctx,
+    sanitize_oneshot_arg, schedule_service_cleanup, send_html_chunks, short_token,
+};
+use crate::cleanup::clear_inline_buttons;
+use crate::render::{
+    escape_html, fmt_msk, fmt_remaining, format_hero_card, format_resolution_chunks,
+    format_scoreboard, format_waiting_summary, kind_label, pack_html_blocks, render_dm_html_chunks,
+};
+use crate::target::{
+    ChatTarget, is_chat_gone, is_topic_closed, is_topic_deleted, send_plain, send_text_html,
+    send_text_html_reply,
+};
+use crate::{CB_PREFIX_RESTART_CANCEL, CB_PREFIX_RESTART_OK, CB_PREFIX_VOTE, TgBot};
+
+pub(crate) fn delivery_retry_delay_ms(attempts: u32) -> u64 {
+    DELIVERY_RETRY_BASE_MS.saturating_mul(1_u64 << attempts.min(5))
+}
+
+pub(crate) fn callback_expiry_for_window(window: &ActionWindow, now: u64) -> u64 {
+    window
+        .deadline_ms
+        .saturating_add(CALLBACK_GRACE_MS)
+        .max(now.saturating_add(CALLBACK_TTL_MS))
+}
+
+pub(crate) async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> bool {
+    ctx.short_delivery_enabled
+        && ctx
+            .coordinator
+            .storage
+            .get_chat_settings(chat_id)
+            .await
+            .map_or(true, |s| s.short_delivery_enabled)
+}
+
+pub(crate) async fn send_started_oneshot(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    is_private: bool,
+    now: u64,
+) -> ResponseResult<()> {
+    let expires_at = callback_expiry_for_window(window, now);
+    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
+        Ok(keyboard) => keyboard,
+        Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
+    };
+    if is_short_delivery_active(ctx, target.chat_id.0).await {
+        let player_intro = ctx
+            .coordinator
+            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+            .await
+            .map(|(_, intro)| intro)
+            .unwrap_or_default();
+        let post = crate::short_post::render_short_start(
+            &campaign.name,
+            &player_intro,
+            window.deadline_ms,
+            is_private,
+        );
+        let detail = format!(
+            "kind={} prose_words={} visible_chars={} has_journal={}",
+            post.kind.as_str(),
+            post.prose_words,
+            post.visible_chars,
+            post.journal_html.is_some()
+        );
+        dnd_telemetry::log_biz_event(
+            "short_post_rendered",
+            target.chat_id.0,
+            None,
+            Some(&campaign.id.0),
+            &detail,
+        );
+        let sent =
+            send_text_html(bot, &ctx.metrics, target, &post.main_html, Some(keyboard)).await?;
+        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
+            .await;
+        return Ok(());
+    }
+    let mut blocks = vec![format!(
+        "<b>Приключение «{}» началось.</b>",
+        escape_html(&campaign.name)
+    )];
+    if let Some((title, seed)) = ctx
+        .coordinator
+        .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+        .await
+    {
+        blocks.push(format!("\n<b>Сцена: {}</b>", escape_html(&title)));
+        blocks.extend(render_dm_html_chunks(&seed, TELEGRAM_MAX_UTF16 - 128));
+        blocks.push("\n<b>Что делаете?</b>".to_owned());
+    }
+    if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
+        && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
+    {
+        blocks.push(format!("\n{}", format_hero_card(owner_hero)));
+    }
+    let hint = if is_private {
+        "\nПросто напишите действие вашего героя в чат.\nСменить класс до первого хода можно кнопками ниже (или командой /join)."
+    } else {
+        "\nОтветьте реплаем на это сообщение, чтобы записать действие.\nСменить класс до первого хода или присоединиться можно кнопками ниже (или командой /join)."
+    };
+    blocks.push(hint.to_owned());
+    let names = load_player_names(ctx, &campaign.id).await;
+    blocks.push(format!("\n{}", format_scoreboard(window, &names)));
+
+    let chunks = pack_html_blocks(&blocks, TELEGRAM_MAX_UTF16);
+    let sent_ids =
+        send_html_chunks(bot, &ctx.metrics, target, &chunks, Some(keyboard), None).await?;
+    if let Some(&first_id) = sent_ids.first() {
+        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, first_id)
+            .await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_active_oneshot(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    user: UserId,
+    requested_arg: &str,
+    now: u64,
+) -> ResponseResult<()> {
+    let mut text = format!(
+        "<b>Уже идет партия «{}».</b>\n",
+        escape_html(&campaign.name)
+    );
+    if campaign.telegram_thread_id == target.thread_id_i32() {
+        let _ = writeln!(
+            text,
+            "Сейчас открыт текущий ход ({}).",
+            kind_label(window.kind)
+        );
+        text.push_str(
+            "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние хода: /status.\n",
+        );
+    } else {
+        text.push_str("Чтобы продолжить, вернитесь в топик, в котором идет игра.\n");
+    }
+    if window.status == WindowStatus::Closing {
+        text.push_str("Мастер подводит итог текущего хода.");
+    } else {
+        let _ = writeln!(
+            text,
+            "Срок текущего хода: до {}.",
+            fmt_msk(window.deadline_ms)
+        );
+    }
+
+    let keyboard = if window.status == WindowStatus::Open
+        && campaign.role_of(user).is_some_and(CampaignRole::is_dm)
+    {
+        let token = short_token();
+        let confirmation = UiCallback {
+            token: token.clone(),
+            campaign_id: campaign.id.clone(),
+            user_id: user,
+            action_kind: "replace_oneshot".into(),
+            payload: json!({
+                "window_id": window.id.0,
+                "thread_id": target.thread_id_i32(),
+                "arg": sanitize_oneshot_arg(requested_arg),
+            }),
+            expires_at_ms: now + ONESHOT_CONFIRM_TTL_MS,
+        };
+        if let Err(err) = ctx.coordinator.storage.put_ui_callback(&confirmation).await {
+            return report_error_with_ctx(bot, target, ctx, err).await;
+        }
+        text.push_str("\nНачать новую партию? Текущий ход закроется, история сохранится.");
+        Some(InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback(
+                "Начать новую партию",
+                format!("{CB_PREFIX_RESTART_OK}{token}"),
+            ),
+            InlineKeyboardButton::callback(
+                "Оставить текущую",
+                format!("{CB_PREFIX_RESTART_CANCEL}{token}"),
+            ),
+        ]]))
+    } else {
+        None
+    };
+    send_text_html(bot, &ctx.metrics, target, &text, keyboard).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn send_resolution_parts(
+    bot: &TgBot,
+    mut target: ChatTarget,
+    ctx: &BotContext,
+    delivery_id: Option<&str>,
+    res: &WindowResolution,
+    start_part: u32,
+) -> ResponseResult<()> {
+    let is_private = target.chat_id.0 > 0;
+    let storage = &ctx.coordinator.storage;
+    let is_legacy_inflight = start_part > 0
+        && res.turn_record_id.is_none()
+        && !res.is_campaign_finished
+        && res.next_window.is_some();
+    if !is_legacy_inflight && is_short_delivery_active(ctx, target.chat_id.0).await {
+        return Box::pin(send_short_resolution_parts(
+            bot,
+            target,
+            ctx,
+            delivery_id,
+            res,
+            start_part,
+            is_private,
+        ))
+        .await;
+    }
+    let chunks = format_resolution_chunks(res, is_private);
+    let mut recorded_prompt = false;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let part_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if part_idx < start_part {
+            continue;
+        }
+        if chunk.trim().is_empty() {
+            if let Some(id) = delivery_id {
+                let _ = storage.mark_delivery_progress(id, part_idx + 1).await;
+            }
+            continue;
+        }
+        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, None).await {
+            Ok(msg) => msg,
+            Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                target.chat_id = new_id;
+                send_text_html(bot, &ctx.metrics, target, chunk, None).await?
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(id) = delivery_id {
+            let _ = storage.mark_delivery_progress(id, part_idx + 1).await;
+        }
+        if !recorded_prompt && let Some(next) = res.next_window.as_ref() {
+            recorded_prompt = true;
+            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+    }
+
+    let vote_part_idx = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
+    if start_part <= vote_part_idx
+        && let Some(next) = &res.next_window
+        && let Some(vote) = &next.vote
+    {
+        let now = now_ms();
+        let expires_at = callback_expiry_for_window(next, now);
+        let mut rows = Vec::new();
+        for option in &vote.options {
+            let token = short_token();
+            if storage
+                .put_ui_callback(&UiCallback {
+                    token: token.clone(),
+                    campaign_id: next.campaign_id.clone(),
+                    user_id: SHARED_BUTTON_USER,
+                    action_kind: "vote".to_string(),
+                    payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
+                    expires_at_ms: expires_at,
+                })
+                .await
+                .is_ok()
+            {
+                rows.push(vec![InlineKeyboardButton::callback(
+                    option.label.clone(),
+                    format!("{CB_PREFIX_VOTE}{token}"),
+                )]);
+            }
+        }
+        if !vote.options.is_empty() && rows.is_empty() {
+            return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
+                "failed to persist vote ui_callbacks",
+            ))));
+        }
+        if !rows.is_empty() {
+            let prompt_html = format!(
+                "<b>Голосование:</b> {}\n<i>Можно уточнить детали у мастера реплаем, а проголосовать кнопкой ниже.</i>",
+                escape_html(&vote.prompt)
+            );
+            let kb = InlineKeyboardMarkup::new(rows);
+            let mut migrated = false;
+            let sent =
+                match send_text_html(bot, &ctx.metrics, target, &prompt_html, Some(kb.clone()))
+                    .await
+                {
+                    Ok(msg) => msg,
+                    Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                        let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                        target.chat_id = new_id;
+                        migrated = true;
+                        send_text_html(bot, &ctx.metrics, target, &prompt_html, Some(kb)).await?
+                    }
+                    Err(err) => return Err(err),
+                };
+            if migrated || !recorded_prompt {
+                record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+            }
+            if let Some(id) = delivery_id {
+                let _ = storage.mark_delivery_progress(id, vote_part_idx + 1).await;
+            }
+        }
+    }
+    if start_part <= vote_part_idx {
+        if !res.delivered_secrets.is_empty() {
+            crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets)
+                .await;
+        }
+        if !res.leveled_up_users.is_empty()
+            && let Ok(chars) = storage.list_characters(&res.campaign_id).await
+        {
+            for uid in &res.leveled_up_users {
+                if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
+                    let html = format!(
+                        "⬆️ <b>{}</b> может перейти на уровень {}! Выберите перк:",
+                        escape_html(&sheet.name),
+                        (sheet.level + 1).min(3)
+                    );
+                    let kb = crate::v012::level_perk_keyboard(sheet);
+                    let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
+                }
+            }
+        }
+        if res.is_campaign_finished {
+            crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
+        } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
+            && chars.iter().any(CharacterSheet::is_unconscious)
+            && let Some(kb) = crate::v012::party_support_keyboard(&chars)
+        {
+            let _ = send_text_html(
+                bot,
+                &ctx.metrics,
+                target,
+                "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
+                Some(kb),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn send_short_resolution_parts(
+    bot: &TgBot,
+    mut target: ChatTarget,
+    ctx: &BotContext,
+    delivery_id: Option<&str>,
+    res: &WindowResolution,
+    start_part: u32,
+    is_private: bool,
+) -> ResponseResult<()> {
+    let storage = &ctx.coordinator.storage;
+    let post = crate::short_post::render_short_resolution(res, is_private);
+    let detail = format!(
+        "kind={} prose_words={} visible_chars={} has_journal={}",
+        post.kind.as_str(),
+        post.prose_words,
+        post.visible_chars,
+        post.journal_html.is_some()
+    );
+    dnd_telemetry::log_biz_event(
+        "short_post_rendered",
+        target.chat_id.0,
+        None,
+        Some(&res.campaign_id.0),
+        &detail,
+    );
+
+    let mut main_sent_id: Option<MessageId> = None;
+    if start_part == 0 {
+        let mut rows = Vec::new();
+        if !res.is_campaign_finished
+            && let Some(next) = &res.next_window
+            && let Some(vote) = &next.vote
+        {
+            let expires_at = callback_expiry_for_window(next, now_ms());
+            for option in &vote.options {
+                let token = short_token();
+                if storage
+                    .put_ui_callback(&UiCallback {
+                        token: token.clone(),
+                        campaign_id: next.campaign_id.clone(),
+                        user_id: SHARED_BUTTON_USER,
+                        action_kind: "vote".to_string(),
+                        payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
+                        expires_at_ms: expires_at,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    rows.push(vec![InlineKeyboardButton::callback(
+                        option.label.clone(),
+                        format!("{CB_PREFIX_VOTE}{token}"),
+                    )]);
+                }
+            }
+            if !vote.options.is_empty() && rows.is_empty() {
+                return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
+                    "failed to persist vote ui_callbacks",
+                ))));
+            }
+        }
+        if let Some(rec_id) = res.turn_record_id.as_deref() {
+            rows.push(vec![crate::short_post::details_button(rec_id)]);
+        }
+        let kb = (!rows.is_empty()).then_some(InlineKeyboardMarkup::new(rows));
+        let sent =
+            match send_text_html(bot, &ctx.metrics, target, &post.main_html, kb.clone()).await {
+                Ok(msg) => msg,
+                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                    target.chat_id = new_id;
+                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb).await?
+                }
+                Err(err) => return Err(err),
+            };
+        main_sent_id = Some(sent.id);
+        if let Some(id) = delivery_id
+            && let Err(err) = storage.mark_delivery_progress(id, 1).await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(1) failed");
+        }
+        if let Some(next) = res.next_window.as_ref() {
+            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+    }
+
+    if let Some(journal_html) = post.journal_html.as_deref()
+        && start_part <= 1
+    {
+        let sent =
+            match send_text_html_reply(bot, &ctx.metrics, target, journal_html, None, main_sent_id)
+                .await
+            {
+                Ok(msg) => msg,
+                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
+                    target.chat_id = new_id;
+                    send_text_html(bot, &ctx.metrics, target, journal_html, None).await?
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some(id) = delivery_id
+            && let Err(err) = storage.mark_delivery_progress(id, 2).await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(2) failed");
+        }
+        if main_sent_id.is_none()
+            && let Some(next) = res.next_window.as_ref()
+        {
+            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+    }
+
+    let side_effect_boundary = if post.journal_html.is_some() { 2 } else { 1 };
+    if start_part <= side_effect_boundary {
+        send_resolution_followups(bot, target, ctx, res).await;
+        if let Some(id) = delivery_id
+            && let Err(err) = storage
+                .mark_delivery_progress(id, side_effect_boundary + 1)
+                .await
+        {
+            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(followups) failed");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn send_resolution_followups(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    res: &WindowResolution,
+) {
+    let storage = &ctx.coordinator.storage;
+    if !res.delivered_secrets.is_empty() {
+        crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets).await;
+    }
+    if !res.leveled_up_users.is_empty()
+        && let Ok(chars) = storage.list_characters(&res.campaign_id).await
+    {
+        for uid in &res.leveled_up_users {
+            if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
+                let html = format!(
+                    "⬆️ <b>{}</b> может перейти на уровень {}. Выберите перк кнопками ниже.",
+                    escape_html(&sheet.name),
+                    (sheet.level + 1).min(3)
+                );
+                let kb = crate::v012::level_perk_keyboard(sheet);
+                let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
+            }
+        }
+    }
+    if res.is_campaign_finished {
+        crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
+    } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
+        && chars.iter().any(CharacterSheet::is_unconscious)
+        && let Some(kb) = crate::v012::party_support_keyboard(&chars)
+    {
+        let _ = send_text_html(
+            bot,
+            &ctx.metrics,
+            target,
+            "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
+            Some(kb),
+        )
+        .await;
+    }
+}
+
+/// Spawn slow LLM window resolution off the per-chat `Dispatcher` queue so the chat stays responsive.
+pub(crate) fn spawn_window_resolution(
+    bot: TgBot,
+    target: ChatTarget,
+    ctx: Arc<BotContext>,
+    campaign_id: CampaignId,
+    window_id: WindowId,
+    vote_msg_to_clear: Option<MessageId>,
+    close_detail: &'static str,
+) {
+    let span = tracing::info_span!(
+        "turn.resolve",
+        chat_id = redact_chat_id_for_log(target.chat_id.0),
+        campaign_id = %campaign_id.0,
+        window_id = %window_id.0,
+    );
+    let tasks_ctx = ctx.clone();
+    tasks_ctx.tasks.spawn(
+        async move {
+            let lock = ctx.campaign_resolve_lock(&campaign_id).await;
+            let _guard = lock.lock().await;
+            let _typing = TypingGuard::start(&bot, target, ctx.metrics.clone());
+            let t_res = Instant::now();
+            match ctx
+                .coordinator
+                .close_and_resolve_window_for(&campaign_id, &window_id, now_ms())
+                .await
+            {
+                Ok(res) => {
+                    ctx.metrics
+                        .record_turn_resolution(t_res.elapsed().as_secs_f64());
+                    ctx.metrics.record_window_closed(WindowCloseLabel::Early);
+                    if let Some(msg_id) = vote_msg_to_clear {
+                        clear_inline_buttons(&bot, &ctx.metrics, target.chat_id, msg_id).await;
+                    }
+                    log_biz_event(
+                        "window_closed_early",
+                        target.chat_id.0,
+                        None,
+                        Some(&campaign_id.0),
+                        close_detail,
+                    );
+                    deliver_resolution_with_outbox(&bot, target, &ctx, &res).await;
+                }
+                Err(EngineError::OneshotResolving | EngineError::NoOpenWindow) => {}
+                Err(err) => {
+                    let _ = report_error_with_ctx(&bot, target, &ctx, err).await;
+                }
+            }
+        }
+        .instrument(span),
+    );
+}
+
+pub(crate) async fn handle_deleted_topic_fallback(
+    bot: &TgBot,
+    ctx: &Arc<BotContext>,
+    delivery_id: &str,
+    chat_id: i64,
+    res: &WindowResolution,
+    start_part: u32,
+) {
+    let storage = &ctx.coordinator.storage;
+    let general = ChatTarget::from_db(chat_id, None);
+    let _ = storage.set_campaign_thread_id(&res.campaign_id, None).await;
+    let _ = send_plain(
+        bot,
+        &ctx.metrics,
+        general,
+        "Топик, в котором шла игра, был удален. Партия перенесена в основной чат (перенести в другой топик можно командой /topic).",
+    )
+    .await;
+    match send_resolution_parts(bot, general, ctx, Some(delivery_id), res, start_part).await {
+        Ok(()) => {
+            let _ = storage.mark_delivery_succeeded(delivery_id, now_ms()).await;
+        }
+        Err(fallback_err) => {
+            tracing::warn!(
+                chat_id = redact_chat_id_for_log(chat_id),
+                campaign_id = %res.campaign_id.0,
+                delivery_id = %delivery_id,
+                error = %fallback_err,
+                "fallback delivery to General after deleted topic failed; freezing campaign"
+            );
+            let _ = storage
+                .close_open_windows_for_campaign(&res.campaign_id)
+                .await;
+            let _ = storage.mark_delivery_dead(delivery_id).await;
+        }
+    }
+}
+
+pub(crate) async fn deliver_resolution_with_outbox(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &Arc<BotContext>,
+    res: &WindowResolution,
+) {
+    let now = now_ms();
+    let storage = &ctx.coordinator.storage;
+    let delivery_id = if let Some(existing_id) = res.outbox_delivery_id.as_deref() {
+        existing_id.to_owned()
+    } else {
+        let payload_json = match serde_json::to_value(res) {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::warn!(window_id = %res.window_id.0, "serialize resolution for outbox: {err}");
+                let _ = send_resolution_parts(bot, target, ctx, None, res, 0).await;
+                return;
+            }
+        };
+        let delivery = PendingDelivery {
+            id: res.window_id.0.clone(),
+            campaign_id: res.campaign_id.clone(),
+            chat_id: target.chat_id.0,
+            thread_id: target.thread_id_i32(),
+            payload_json,
+            attempts: 0,
+            // Lease the row so deadline_sweeper cannot race with this in-flight delivery.
+            next_attempt_at_ms: now.saturating_add(DELIVERY_CLAIM_LEASE_MS),
+            sent_parts: 0,
+        };
+        if let Err(err) = storage.enqueue_pending_delivery(&delivery).await {
+            tracing::warn!(window_id = %res.window_id.0, "enqueue_pending_delivery: {err}");
+        }
+        delivery.id
+    };
+
+    match send_resolution_parts(bot, target, ctx, Some(&delivery_id), res, 0).await {
+        Ok(()) => {
+            if let Err(err) = storage
+                .mark_delivery_succeeded(&delivery_id, now_ms())
+                .await
+            {
+                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
+            }
+        }
+        Err(err) => {
+            if is_chat_gone(&err) {
+                tracing::warn!(
+                    chat_id = redact_chat_id_for_log(target.chat_id.0),
+                    window_id = %res.window_id.0,
+                    "chat gone during delivery, marking chat left: {err}"
+                );
+                let _ = storage.mark_chat_left(target.chat_id.0).await;
+                let _ = storage.mark_delivery_dead(&delivery_id).await;
+            } else if is_topic_deleted(&err) {
+                tracing::warn!(
+                    chat_id = redact_chat_id_for_log(target.chat_id.0),
+                    campaign_id = %res.campaign_id.0,
+                    window_id = %res.window_id.0,
+                    "topic deleted during delivery, falling back to General: {err}"
+                );
+                handle_deleted_topic_fallback(bot, ctx, &delivery_id, target.chat_id.0, res, 0)
+                    .await;
+            } else {
+                if is_topic_closed(&err) {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(target.chat_id.0),
+                        window_id = %res.window_id.0,
+                        "topic temporarily closed during delivery, queued for retry: {err}"
+                    );
+                } else {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(target.chat_id.0),
+                        window_id = %res.window_id.0,
+                        "resolution delivery failed, queued for retry: {err}"
+                    );
+                }
+                let next_at = now_ms().saturating_add(delivery_retry_delay_ms(0));
+                if let Err(mark_err) = storage.mark_delivery_failed(&delivery_id, next_at).await {
+                    tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>, now: u64) {
+    let storage = &ctx.coordinator.storage;
+    let due = match storage
+        .claim_due_deliveries(now, DELIVERY_CLAIM_LEASE_MS, MAX_DELIVERY_ATTEMPTS, 20)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("claim_due_deliveries: {err}");
+            return;
+        }
+    };
+    for delivery in due {
+        let Ok(res) = serde_json::from_value::<WindowResolution>(delivery.payload_json) else {
+            tracing::error!(
+                chat_id = redact_chat_id_for_log(delivery.chat_id),
+                delivery_id = %delivery.id,
+                "marking corrupt pending delivery dead"
+            );
+            let _ = storage.mark_delivery_dead(&delivery.id).await;
+            maybe_notify_admin_dead_outbox(
+                bot,
+                ctx,
+                &delivery.id,
+                delivery.chat_id,
+                "corrupt pending_deliveries payload_json",
+            )
+            .await;
+            continue;
+        };
+        let target = ChatTarget::from_db(delivery.chat_id, delivery.thread_id);
+        match send_resolution_parts(
+            bot,
+            target,
+            ctx,
+            Some(&delivery.id),
+            &res,
+            delivery.sent_parts,
+        )
+        .await
+        {
+            Ok(()) => {
+                if let Err(err) = storage
+                    .mark_delivery_succeeded(&delivery.id, now_ms())
+                    .await
+                {
+                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
+                }
+                tracing::info!(
+                    chat_id = redact_chat_id_for_log(delivery.chat_id),
+                    delivery_id = %delivery.id,
+                    attempts = delivery.attempts + 1,
+                    "delivered queued resolution from outbox"
+                );
+            }
+            Err(err) => {
+                if is_chat_gone(&err) {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(delivery.chat_id),
+                        delivery_id = %delivery.id,
+                        "chat gone during outbox retry, marking chat left: {err}"
+                    );
+                    let _ = storage.mark_chat_left(delivery.chat_id).await;
+                    let _ = storage.mark_delivery_dead(&delivery.id).await;
+                } else if is_topic_deleted(&err) {
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(delivery.chat_id),
+                        campaign_id = %delivery.campaign_id.0,
+                        delivery_id = %delivery.id,
+                        "topic deleted during outbox retry, falling back to General: {err}"
+                    );
+                    handle_deleted_topic_fallback(
+                        bot,
+                        ctx,
+                        &delivery.id,
+                        delivery.chat_id,
+                        &res,
+                        delivery.sent_parts,
+                    )
+                    .await;
+                } else if delivery.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
+                    let err_str = err.to_string();
+                    tracing::error!(
+                        chat_id = redact_chat_id_for_log(delivery.chat_id),
+                        delivery_id = %delivery.id,
+                        attempts = delivery.attempts + 1,
+                        "outbox retries exhausted; moving delivery to dead-letter: {err_str}"
+                    );
+                    let _ = storage.mark_delivery_dead(&delivery.id).await;
+                    maybe_notify_admin_dead_outbox(
+                        bot,
+                        ctx,
+                        &delivery.id,
+                        delivery.chat_id,
+                        &err_str,
+                    )
+                    .await;
+                } else {
+                    let next_at =
+                        now_ms().saturating_add(delivery_retry_delay_ms(delivery.attempts));
+                    if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await
+                    {
+                        tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
+                    }
+                    tracing::warn!(
+                        chat_id = redact_chat_id_for_log(delivery.chat_id),
+                        delivery_id = %delivery.id,
+                        attempts = delivery.attempts + 1,
+                        "outbox retry failed: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn has_waiting_players(window: &ActionWindow) -> bool {
+    match window.kind {
+        WindowKind::Action => window.slots.values().any(|s| {
+            matches!(
+                s,
+                PlayerSlotState::Pending | PlayerSlotState::ActionRecorded { ready: false, .. }
+            )
+        }),
+        WindowKind::Vote => window.slots.iter().any(|(u, s)| {
+            !matches!(s, PlayerSlotState::Paused { .. })
+                && window
+                    .vote
+                    .as_ref()
+                    .is_none_or(|v| !v.votes.contains_key(u))
+        }),
+    }
+}
+
+pub(crate) async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, now: u64) {
+    let storage = &ctx.coordinator.storage;
+    let windows = match storage
+        .list_windows_needing_reminder(now, REMINDER_HORIZON_MS)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!("list_windows_needing_reminder: {err}");
+            return;
+        }
+    };
+    for window in windows {
+        let Ok(Some(campaign)) = storage.get_campaign(&window.campaign_id).await else {
+            continue;
+        };
+        if !has_waiting_players(&window) {
+            let _ = storage
+                .mark_window_reminded(&window.campaign_id, &window.id)
+                .await;
+            continue;
+        }
+        let is_private = campaign.telegram_chat_id > 0;
+        let names = load_player_names(ctx, &campaign.id).await;
+        let waiting = format_waiting_summary(&window, &names, !is_private);
+        if waiting.is_empty() {
+            let _ = storage
+                .mark_window_reminded(&window.campaign_id, &window.id)
+                .await;
+            continue;
+        }
+        // Atomically flip `reminded_before_deadline` without overwriting concurrent slot updates.
+        match storage
+            .mark_window_reminded(&window.campaign_id, &window.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) | Err(_) => continue,
+        }
+        let target = ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id);
+        let text = format!(
+            "<b>Напоминание о ходе ({}):</b> осталось {}.\n{waiting}",
+            kind_label(window.kind),
+            fmt_remaining(window.deadline_ms, now),
+        );
+        match send_text_html(bot, &ctx.metrics, target, &text, None).await {
+            Ok(sent) => {
+                schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+            }
+            Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
+                let _ = storage
+                    .migrate_chat(campaign.telegram_chat_id, new_id.0)
+                    .await;
+                let migrated_target = ChatTarget::from_db(new_id.0, campaign.telegram_thread_id);
+                if let Ok(sent) =
+                    send_text_html(bot, &ctx.metrics, migrated_target, &text, None).await
+                {
+                    schedule_service_cleanup(bot, ctx, migrated_target.chat_id, sent.id).await;
+                }
+            }
+            Err(err) if is_chat_gone(&err) => {
+                let _ = storage.mark_chat_left(campaign.telegram_chat_id).await;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    chat_id = redact_chat_id_for_log(campaign.telegram_chat_id),
+                    error = %err,
+                    "failed to send deadline reminder"
+                );
+            }
+        }
+    }
+}
+
+pub(crate) async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
+    let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(SWEEP_INTERVAL_MS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => {
+                tracing::info!("deadline_sweeper received shutdown signal");
+                return;
+            }
+            _ = ticker.tick() => {}
+        }
+        let t0 = Instant::now();
+        let now = now_ms();
+        ctx.metrics.record_sweeper_heartbeat();
+        let storage = &ctx.coordinator.storage;
+        if let Ok(pruned) = storage.prune_expired_callbacks(now).await
+            && pruned > 0
+        {
+            tracing::debug!("pruned ui callbacks: {pruned}");
+        }
+        let _ = storage
+            .prune_delivered_outbox(now.saturating_sub(OUTBOX_TOMBSTONE_TTL_MS))
+            .await;
+        retry_pending_deliveries(&bot, &ctx, now).await;
+
+        // Resolve expired windows BEFORE sending reminders so expired turns don't get a "0m left" ping.
+        let t_sweep = Instant::now();
+        match ctx.coordinator.sweep_expired_windows(now).await {
+            Ok(resolutions) if !resolutions.is_empty() => {
+                let count = f64::from(u32::try_from(resolutions.len()).unwrap_or(1).max(1));
+                let per_window_secs = t_sweep.elapsed().as_secs_f64() / count;
+                for res in &resolutions {
+                    ctx.metrics.record_sweeper_heartbeat();
+                    ctx.metrics.record_turn_resolution(per_window_secs);
+                    let Ok(Some(campaign)) = storage.get_campaign(&res.campaign_id).await else {
+                        continue;
+                    };
+                    let span = tracing::info_span!(
+                        "sweeper.deliver",
+                        chat_id = redact_chat_id_for_log(campaign.telegram_chat_id),
+                        campaign_id = %campaign.id.0,
+                        window_id = %res.window_id.0,
+                    );
+                    async {
+                        ctx.metrics.record_window_closed(WindowCloseLabel::Timeout);
+                        log_biz_event(
+                            "window_closed_timeout",
+                            campaign.telegram_chat_id,
+                            None,
+                            Some(&campaign.id.0),
+                            "sweeper resolved",
+                        );
+                        deliver_resolution_with_outbox(
+                            &bot,
+                            ChatTarget::from_db(
+                                campaign.telegram_chat_id,
+                                campaign.telegram_thread_id,
+                            ),
+                            &ctx,
+                            res,
+                        )
+                        .await;
+                    }
+                    .instrument(span)
+                    .await;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if err.is_billing_exhausted() {
+                    maybe_notify_admin_billing_exhausted(
+                        &bot,
+                        &ctx,
+                        ChatTarget::from_db(0, None),
+                        &err.to_string(),
+                    )
+                    .await;
+                }
+                tracing::warn!("sweep_expired_windows: {err}");
+            }
+        }
+
+        send_deadline_reminders(&bot, &ctx, now_ms()).await;
+        ctx.metrics.record_sweeper_tick(t0.elapsed().as_secs_f64());
+    }
+}

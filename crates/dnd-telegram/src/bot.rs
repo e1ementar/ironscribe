@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cleanup::{
     CleanupTracker, EPHEMERAL_ERROR_SECS, clear_inline_buttons, format_cleanup_duration,
@@ -14,9 +14,8 @@ use crate::cleanup::{
 };
 use crate::releases::{CURRENT_VERSION, announce_current_release, format_recent_changelog};
 use crate::target::{
-    ChatTarget, is_chat_gone, is_real_reply_to_bot, is_topic_closed, is_topic_deleted,
-    send_document_plain, send_photo_html, send_plain, send_text_html, send_text_html_reply,
-    strip_html_tags,
+    ChatTarget, is_real_reply_to_bot, send_document_plain, send_photo_html, send_plain,
+    send_text_html, send_text_html_reply,
 };
 use crate::{
     CB_NOOP_DISABLED, CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_DETAILS, CB_PREFIX_DETAILS_PAGE,
@@ -28,23 +27,15 @@ use crate::{
 
 use dnd_domain::CampaignId;
 use dnd_domain::event::GameEvent;
-use dnd_domain::memory::{EntryKind, EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::{
-    Ability, Campaign, CampaignRole, CharacterSheet, Condition, ItemStatus, UserId,
-};
-use dnd_domain::scenario::{ScenarioGraph, SceneId};
-use dnd_domain::window::{
-    ActionWindow, PlayerSlotState, StakesProposal, WindowId, WindowKind, WindowPreset, WindowStatus,
-};
-use dnd_engine::coordinator::{
-    EngineError, OneshotMode, SubmitOutcome, TurnCoordinator, WindowResolution,
-};
-use dnd_map::GridMap;
+use dnd_domain::memory::EpistemicStatus;
+use dnd_domain::model::{Ability, Campaign, Condition, ItemStatus, UserId};
+use dnd_domain::window::{PlayerSlotState, WindowId, WindowPreset};
+use dnd_engine::coordinator::{EngineError, OneshotMode, SubmitOutcome, TurnCoordinator};
 use dnd_rules::pregens::PregenArchetype;
-use dnd_storage::{PendingDelivery, Storage, UiCallback};
+use dnd_storage::{Storage, UiCallback};
 use dnd_telemetry::{
     ChatTypeLabel, CommandLabel, MembershipEventLabel, Metrics, OutcomeLabel, UpdateKind,
-    WindowCloseLabel, log_biz_event, redact_chat_id_for_log,
+    log_biz_event, redact_chat_id_for_log,
 };
 use serde_json::{Value, json};
 use teloxide::dispatching::Dispatcher;
@@ -59,119 +50,37 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
-const CALLBACK_GRACE_MS: u64 = 15 * 60 * 1000;
-const ONESHOT_CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
+use crate::delivery::{
+    callback_expiry_for_window, deadline_sweeper, send_active_oneshot, send_started_oneshot,
+    spawn_window_resolution,
+};
+use crate::render::{
+    GENERATION_PROGRESS_QUIPS, GROUP_JOIN_WELCOME, INFO_RULES_CALLBACK, WELCOME_GROUP,
+    WELCOME_PRIVATE, archetype_label_ru, condition_label_ru, extract_natural_d20,
+    format_billing_exhausted_html, format_generation_progress, format_hero_card, format_scoreboard,
+    format_stakes_card, format_summary, format_waiting_summary, friendly_error_message,
+    is_billing_exhausted_str, kind_label, pack_html_blocks, parse_join_archetype, rules_guide_html,
+    sanitize_donate_url, scene_map, v012_callback_alert, welcome_keyboard,
+};
+pub use crate::render::{
+    chunk_message, escape_html, render_dm_html, render_dm_html_chunks, utf16_len,
+};
+pub(crate) use crate::render::{fmt_msk, without_turn_invitation};
+
+pub(crate) const CALLBACK_TTL_MS: u64 = 12 * 60 * 60 * 1000;
+pub(crate) const CALLBACK_GRACE_MS: u64 = 15 * 60 * 1000;
+pub(crate) const ONESHOT_CONFIRM_TTL_MS: u64 = 5 * 60 * 1000;
 const CANCEL_ONESHOT_PREFIX: &str = "cancel-oneshot:";
-const SWEEP_INTERVAL_MS: u64 = 30_000;
-const REMINDER_HORIZON_MS: u64 = 60 * 60 * 1000;
-const OUTBOX_TOMBSTONE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-const TELEGRAM_MAX_UTF16: usize = 3_900;
+pub(crate) const SWEEP_INTERVAL_MS: u64 = 30_000;
+pub(crate) const REMINDER_HORIZON_MS: u64 = 60 * 60 * 1000;
+pub(crate) const OUTBOX_TOMBSTONE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const TELEGRAM_MAX_UTF16: usize = 3_900;
 const MAX_ACTION_CHARS: usize = 1_500;
-const MAX_STATUS_PREVIEW_CHARS: usize = 80;
-const MAX_DELIVERY_ATTEMPTS: u32 = 10;
-const DELIVERY_RETRY_BASE_MS: u64 = 30_000;
-const DELIVERY_CLAIM_LEASE_MS: u64 = 60_000;
+pub(crate) const MAX_STATUS_PREVIEW_CHARS: usize = 80;
+pub(crate) const MAX_DELIVERY_ATTEMPTS: u32 = 10;
+pub(crate) const DELIVERY_RETRY_BASE_MS: u64 = 30_000;
+pub(crate) const DELIVERY_CLAIM_LEASE_MS: u64 = 60_000;
 const ANONYMOUS_ADMIN_BOT_ID: u64 = 1_087_968_824;
-
-fn delivery_retry_delay_ms(attempts: u32) -> u64 {
-    DELIVERY_RETRY_BASE_MS.saturating_mul(1_u64 << attempts.min(5))
-}
-
-const WELCOME_GROUP: &str = concat!(
-    "<b>Привет! Я Ironscribe, ведущий для вашей игры в D&amp;D прямо в Telegram.</b>\n\n",
-    "Я не читаю обычную переписку в чате и не влезаю в обсуждения. ",
-    "Отвечаю только на команды и на реплаи прямо к моим сообщениям.\n\n",
-    "<b>Как начать:</b>\n",
-    "1. Запустите короткое приключение командой /new_oneshot.\n",
-    "2. Выберите героя кнопкой под сценой или командой /join.\n",
-    "3. Чтобы походить, ответьте реплаем на сообщение мастера.\n\n",
-    "Полные правила игры и список всех команд: /rules",
-);
-
-const WELCOME_PRIVATE: &str = concat!(
-    "<b>Привет! Я Ironscribe, ИИ-ведущий для игры в D&amp;D прямо в Telegram.</b>\n\n",
-    "Здесь, в личных сообщениях, можно играть в одиночку: просто пишите, что делает ваш герой, ",
-    "отвечать реплаем не обязательно.\n\n",
-    "<b>Как начать:</b>\n",
-    "1. Запустите короткое приключение командой /new_oneshot (или /new_oneshot с вашей темой).\n",
-    "2. Выберите класс героя кнопкой под сценой или командой /join.\n",
-    "3. Напишите действие героя, подтвердите ставки и бросьте кубик кнопкой.\n\n",
-    "Чтобы играть с друзьями, добавьте меня в групповой чат. Полные правила: /rules",
-);
-
-const GROUP_JOIN_WELCOME: &str = concat!(
-    "<b>Привет! Я Ironscribe, ведущий для вашей партии в D&amp;D прямо в этом чате.</b>\n\n",
-    "Я не читаю вашу обычную переписку и не мешаю обсуждать планы (включен режим приватности). ",
-    "Включаюсь только по командам и когда вы отвечаете реплаем прямо на мое сообщение.\n\n",
-    "<b>Права администратора не нужны:</b> бот сам умеет убирать свои служебные сообщения (/cleanup). ",
-    "В группах с топиками просто запустите /new_oneshot в нужном топике (или перенесите игру командой /topic).\n\n",
-    "<b>С чего начать:</b>\n",
-    "1. Введите /new_oneshot, чтобы запустить приключение.\n",
-    "2. Каждый участник выбирает героя кнопкой под сценой (или командой /join).\n",
-    "3. Чтобы заявить действие, ответьте реплаем на сцену и напишите, что делает ваш герой.\n\n",
-    "Подробные правила и все команды всегда доступны по кнопке ниже или через /rules.",
-);
-
-const RULES_GUIDE: &str = concat!(
-    "<b>Как играть с Ironscribe</b>\n\n",
-    "<b>1. Как проходит ход</b>\n",
-    "Мастер описывает сцену и спрашивает: «Что делаете?». ",
-    "В группе обсуждайте план как обычно, бот не мешает; когда решили, ответьте <b>реплаем на сообщение мастера</b>. ",
-    "В личных сообщениях можно просто написать действие без реплая.\n\n",
-    "<b>2. Ставки, характеристики и честные кубики</b>\n",
-    "Сначала бот покажет, как понял ваше действие, формулу броска, сложность (DC) и чем грозит неудача. ",
-    "Характеристики героя (СИЛ, ЛОВ, ТЕЛ, ИНТ, МДР, ХАР), владения, предметы и состояния автоматически учитываются в броске; ",
-    "HP показывает здоровье героя (при 0 HP герой теряет сознание, пока союзники не помогут), AC показывает защиту от атак. ",
-    "Нажмите <b>«🎲 Рискнуть»</b> для броска (или <b>«🛡 Безопасно»</b>, чтобы пройти без броска, если предложен безопасный вариант). ",
-    "Кубик бросает сам бот, без подкруток. Если передумали до броска, просто отредактируйте свое сообщение.\n\n",
-    "<b>3. Если кто-то занят</b>\n",
-    "У каждого хода есть срок (обычно 12 часов). Если все активные игроки сходили, ход закрывается раньше. ",
-    "Если кто-то не успел, история идет дальше, а герой не получает штрафов и не погибает. ",
-    "Можно написать /pause, чтобы спокойно отойти, а потом /resume (бот кратко расскажет, что произошло без вас).\n\n",
-    "<b>4. Общие решения</b>\n",
-    "Когда группе нужно выбрать один путь, бот запускает голосование кнопками. ",
-    "Те, кто сейчас молчит, не тормозят выбор.\n\n",
-    "<b>Команды в чате:</b>\n",
-    "/new_oneshot (начать новое приключение или /new_oneshot старт для готового приключения без генерации)\n",
-    "/join (выбрать класс героя или /join маг)\n",
-    "/hero (карточка вашего героя: HP, AC, характеристики, снаряжение)\n",
-    "/rest (устроить короткий или долгий привал отряда)\n",
-    "/rename (переименовать вашего героя)\n",
-    "/rules (показать эти правила)\n",
-    "/status (кто уже сходил и сколько времени осталось)\n",
-    "/summary (короткая сводка прошлых событий и улик)\n",
-    "/map (показать карту текущей сцены)\n",
-    "/pause и /resume (поставить героя на паузу и вернуться)\n",
-    "/extend (продлить срок хода еще на 6 часов)\n",
-    "/export (скачать историю партии файлом)\n",
-    "/cleanup (настроить автоуборку служебных сообщений бота)\n",
-    "/topic (привязать игру к текущему топику форума)\n",
-    "/changelog (последние обновления бота)",
-);
-
-const INFO_RULES_CALLBACK: &str = "info:rules";
-
-fn welcome_keyboard(donate_url: Option<&str>) -> InlineKeyboardMarkup {
-    let mut rows = vec![vec![InlineKeyboardButton::callback(
-        "Правила и как играть",
-        INFO_RULES_CALLBACK,
-    )]];
-    if let Some(url) = donate_url.and_then(|u| reqwest::Url::parse(u).ok()) {
-        rows.push(vec![InlineKeyboardButton::url("Поддержать бота", url)]);
-    }
-    InlineKeyboardMarkup::new(rows)
-}
-
-fn rules_guide_html(donate_url: Option<&str>) -> String {
-    match donate_url {
-        Some(url) => format!(
-            "{RULES_GUIDE}\n\nПомочь оплатить работу ИИ: <a href=\"{0}\">{0}</a>",
-            escape_html(url)
-        ),
-        None => RULES_GUIDE.to_owned(),
-    }
-}
 
 #[allow(unreachable_code)]
 mod commands {
@@ -245,13 +154,7 @@ pub use commands::Command;
 const BILLING_ALERT_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
 const DEAD_OUTBOX_ALERT_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 
-fn sanitize_donate_url(raw: Option<String>) -> Option<String> {
-    let trimmed = raw?.trim().to_owned();
-    let parsed = reqwest::Url::parse(&trimmed).ok()?;
-    matches!(parsed.scheme(), "https" | "http").then(|| parsed.to_string())
-}
-
-struct TaskDrain {
+pub(crate) struct TaskDrain {
     tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
     rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
 }
@@ -265,7 +168,7 @@ impl TaskDrain {
         }
     }
 
-    fn spawn<F>(&self, fut: F)
+    pub(crate) fn spawn<F>(&self, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -309,7 +212,7 @@ pub struct BotContext {
     service_messages: Mutex<ServiceMessageRing>,
     resolving_campaigns: Mutex<HashMap<CampaignId, Arc<Mutex<()>>>>,
     generating_chats: Arc<std::sync::Mutex<HashSet<i64>>>,
-    tasks: TaskDrain,
+    pub(crate) tasks: TaskDrain,
     bot_id: OnceLock<teloxide::types::UserId>,
     bot_username: OnceLock<String>,
     /// Optional validated HTTP(S) donation URL shown on billing exhaustion and `/start` / `/rules`.
@@ -420,7 +323,7 @@ impl BotContext {
             .contains(&(chat.0, msg_id.0))
     }
 
-    async fn campaign_resolve_lock(&self, campaign_id: &CampaignId) -> Arc<Mutex<()>> {
+    pub(crate) async fn campaign_resolve_lock(&self, campaign_id: &CampaignId) -> Arc<Mutex<()>> {
         let mut map = self.resolving_campaigns.lock().await;
         if map.len() >= 512 {
             map.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -462,12 +365,12 @@ impl BotContext {
     }
 }
 
-struct TypingGuard {
+pub(crate) struct TypingGuard {
     handle: tokio::task::JoinHandle<()>,
 }
 
 impl TypingGuard {
-    fn start(bot: &TgBot, target: ChatTarget, metrics: Arc<Metrics>) -> Self {
+    pub(crate) fn start(bot: &TgBot, target: ChatTarget, metrics: Arc<Metrics>) -> Self {
         let bot = bot.clone();
         let handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(4));
@@ -490,7 +393,12 @@ impl Drop for TypingGuard {
     }
 }
 
-async fn schedule_service_cleanup(bot: &TgBot, ctx: &BotContext, chat: ChatId, msg_id: MessageId) {
+pub(crate) async fn schedule_service_cleanup(
+    bot: &TgBot,
+    ctx: &BotContext,
+    chat: ChatId,
+    msg_id: MessageId,
+) {
     ctx.track_service_message(chat, msg_id).await;
     let secs = match ctx.coordinator.storage.get_chat_settings(chat.0).await {
         Ok(s) => s.auto_cleanup_secs,
@@ -516,7 +424,12 @@ async fn schedule_service_cleanup(bot: &TgBot, ctx: &BotContext, chat: ChatId, m
     }
 }
 
-async fn schedule_error_cleanup(bot: &TgBot, ctx: &BotContext, chat: ChatId, msg_id: MessageId) {
+pub(crate) async fn schedule_error_cleanup(
+    bot: &TgBot,
+    ctx: &BotContext,
+    chat: ChatId,
+    msg_id: MessageId,
+) {
     ctx.track_service_message(chat, msg_id).await;
     let chat_secs = match ctx.coordinator.storage.get_chat_settings(chat.0).await {
         Ok(s) => s.auto_cleanup_secs,
@@ -600,10 +513,6 @@ fn chat_meta(chat: &teloxide::types::Chat) -> (ChatTypeLabel, &'static str, Opti
     }
 }
 
-fn extract_natural_d20(roll: &dnd_domain::dice::RollResult) -> Option<u8> {
-    roll.natural_d20().and_then(|v| u8::try_from(v).ok())
-}
-
 const fn cmd_label(cmd: &Command) -> CommandLabel {
     match cmd {
         Command::Start(_) => CommandLabel::Start,
@@ -636,79 +545,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
     }
 }
 
-fn friendly_error_message(err: &str) -> &'static str {
-    if err.contains("llm:") || err.contains("provider") || err.contains("truncated") {
-        "ИИ-мастер временно не смог ответить. Попробуйте еще раз чуть позже."
-    } else if err.contains("not a member") {
-        "Вы еще не в партии. Нажмите кнопку героя или введите /join."
-    } else if err.contains("window is not open") || err.contains("no open") {
-        "Этот ход уже закрыт или обновлен. Проверьте /status."
-    } else if err.contains("current oneshot changed") {
-        "Партия или ход уже изменились. Проверьте /status."
-    } else if err.contains("oneshot is still resolving") {
-        "Мастер еще подводит итог текущего хода. Дождитесь ответа."
-    } else if err.contains("only a campaign DM") {
-        "Это действие доступно только ведущему партии."
-    } else if err.contains("paused") {
-        "Ваш герой сейчас на паузе. Вернуться: /resume."
-    } else if err.contains("scenario generation is already in progress") {
-        "Приключение уже генерируется для этого чата, подождите несколько секунд."
-    } else if err.contains("scenario generation failed") {
-        "Не удалось собрать корректное приключение. Активная партия не затронута. Попробуйте еще раз или запустите /new_oneshot старт."
-    } else if err.contains("already locked") {
-        "Бросок по этому действию уже зафиксирован. Посмотрите /status, кого еще ждет партия, или дождитесь итога."
-    } else if err.contains("no action recorded") {
-        "Заявка обновилась или не найдена. Подтвердите свежую карточку ставок или отправьте действие заново."
-    } else if err.contains("roll required") {
-        "Для этого действия требуется бросок кубика или выбор безопасного варианта."
-    } else if err.contains("hero name must be") {
-        "Имя героя должно быть от 2 до 32 символов."
-    } else {
-        "Не удалось выполнить действие. Проверьте /status и попробуйте еще раз."
-    }
-}
-
-fn v012_callback_alert(err: &EngineError) -> String {
-    match err {
-        EngineError::InvalidToolArgs(msg) => {
-            let trimmed = msg.trim();
-            let mut chars = trimmed.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut out: String = first.to_uppercase().collect();
-                    out.push_str(chars.as_str());
-                    out.chars().take(190).collect()
-                }
-                None => "Не удалось выполнить действие.".to_owned(),
-            }
-        }
-        other => friendly_error_message(&other.to_string()).to_owned(),
-    }
-}
-
-fn is_billing_exhausted_str(err: &str) -> bool {
-    err.contains("billing or quota exhausted")
-}
-
-fn format_billing_exhausted_html(donate_url: Option<&str>, has_admin_alert: bool) -> String {
-    match donate_url {
-        Some(url) => format!(
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, попробуйте чуть позже.\n\n\
-             Помочь оплатить работу ИИ: <a href=\"{0}\">{0}</a>",
-            escape_html(url)
-        ),
-        None if has_admin_alert => {
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, администратор уже уведомлен."
-                .to_owned()
-        }
-        None => {
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, попробуйте чуть позже."
-                .to_owned()
-        }
-    }
-}
-
-async fn maybe_notify_admin_billing_exhausted(
+pub(crate) async fn maybe_notify_admin_billing_exhausted(
     bot: &TgBot,
     ctx: &BotContext,
     origin: ChatTarget,
@@ -744,7 +581,7 @@ async fn maybe_notify_admin_billing_exhausted(
     }
 }
 
-async fn maybe_notify_admin_dead_outbox(
+pub(crate) async fn maybe_notify_admin_dead_outbox(
     bot: &TgBot,
     ctx: &BotContext,
     delivery_id: &str,
@@ -773,7 +610,7 @@ async fn maybe_notify_admin_dead_outbox(
     }
 }
 
-async fn report_error_with_ctx<E: std::fmt::Display>(
+pub(crate) async fn report_error_with_ctx<E: std::fmt::Display>(
     bot: &TgBot,
     target: ChatTarget,
     ctx: &BotContext,
@@ -813,7 +650,7 @@ macro_rules! try_or_report {
     };
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
@@ -825,444 +662,15 @@ fn to_domain_user(tg_user_id: u64) -> UserId {
     UserId(i64::try_from(tg_user_id).unwrap_or(0))
 }
 
-fn short_token() -> String {
+pub(crate) fn short_token() -> String {
     let raw = Uuid::new_v4().simple().to_string();
     raw[..16].to_string()
 }
 
-fn truncate_preview(text: &str, max_chars: usize) -> String {
-    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if trimmed.chars().count() <= max_chars {
-        return trimmed;
-    }
-    let keep = max_chars.saturating_sub(3);
-    let mut out = String::with_capacity(keep + 3);
-    out.extend(trimmed.chars().take(keep));
-    out.push_str("...");
-    out
-}
-
-#[must_use]
-pub fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-#[must_use]
-pub fn utf16_len(input: &str) -> usize {
-    input.encode_utf16().count()
-}
-
-/// Split plain text / Markdown lines so every chunk fits within `max_utf16` UTF-16 code units
-/// (Telegram's 4096 UTF-16 limit). Never slices inside a UTF-8 codepoint.
-#[must_use]
-pub fn chunk_message(text: &str, max_utf16: usize) -> Vec<String> {
-    let max = max_utf16.max(2);
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut current_u16 = 0usize;
-
-    for line in text.split('\n') {
-        let line_u16 = utf16_len(line);
-        if line_u16 <= max {
-            let extra = usize::from(!current.is_empty());
-            if !current.is_empty() && current_u16 + extra + line_u16 > max {
-                chunks.push(std::mem::take(&mut current));
-                current_u16 = 0;
-            }
-            if !current.is_empty() {
-                current.push('\n');
-                current_u16 += 1;
-            }
-            current.push_str(line);
-            current_u16 += line_u16;
-            continue;
-        }
-        if !current.is_empty() {
-            chunks.push(std::mem::take(&mut current));
-            current_u16 = 0;
-        }
-        let mut rest = line;
-        while !rest.is_empty() {
-            let mut acc = 0usize;
-            let mut cut_byte = 0usize;
-            let mut last_ws_byte = None;
-            for (idx, ch) in rest.char_indices() {
-                let ch_u16 = ch.len_utf16();
-                if acc + ch_u16 > max {
-                    break;
-                }
-                acc += ch_u16;
-                cut_byte = idx + ch.len_utf8();
-                if ch.is_whitespace() {
-                    last_ws_byte = Some(cut_byte);
-                }
-            }
-            if cut_byte == 0 {
-                // Guarantee forward progress even if `max` were smaller than one surrogate pair.
-                cut_byte = rest.chars().next().map_or(rest.len(), char::len_utf8);
-            } else if cut_byte < rest.len()
-                && let Some(ws) = last_ws_byte
-                && ws * 2 >= cut_byte
-            {
-                cut_byte = ws;
-            }
-            let part = rest[..cut_byte].trim_end();
-            if !part.is_empty() {
-                chunks.push(part.to_owned());
-            }
-            rest = rest[cut_byte..].trim_start();
-        }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
-}
-
-/// Chunk raw DM Markdown BEFORE HTML rendering so `<b>`/`<i>`/`<code>` tags and HTML entities
-/// are never torn across message boundaries, while staying within `max_utf16` UTF-16 units.
-#[must_use]
-pub fn render_dm_html_chunks(markdown: &str, max_utf16: usize) -> Vec<String> {
-    fn render_bounded(raw: &str, max_utf16: usize, budget: usize, out: &mut Vec<String>) {
-        let html = render_dm_html(raw);
-        if utf16_len(&html) <= max_utf16 || budget <= 16 {
-            if !html.trim().is_empty() {
-                out.push(html);
-            }
-            return;
-        }
-        let next_budget = (budget / 2).max(16);
-        let sub = chunk_message(raw, next_budget);
-        if sub.len() <= 1 {
-            if !html.trim().is_empty() {
-                out.push(html);
-            }
-            return;
-        }
-        for piece in sub {
-            render_bounded(&piece, max_utf16, next_budget, out);
-        }
-    }
-
-    let raw_budget = (max_utf16.saturating_mul(3) / 4)
-        .max(64)
-        .min(max_utf16.max(16));
-    let mut rendered_blocks = Vec::new();
-    for raw_chunk in chunk_message(markdown, raw_budget) {
-        render_bounded(&raw_chunk, max_utf16, raw_budget, &mut rendered_blocks);
-    }
-    pack_html_blocks(&rendered_blocks, max_utf16)
-}
-
-/// Pack already-balanced HTML blocks separated by newlines without cutting inside any block's tags.
-#[must_use]
-fn pack_html_blocks(blocks: &[String], max_utf16: usize) -> Vec<String> {
-    let max = max_utf16.max(2);
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut current_u16 = 0usize;
-
-    for block in blocks {
-        if block.trim().is_empty() {
-            continue;
-        }
-        let block_u16 = utf16_len(block);
-        if block_u16 <= max {
-            let extra = usize::from(!current.is_empty());
-            if !current.is_empty() && current_u16 + extra + block_u16 > max {
-                if current.trim().is_empty() {
-                    current.clear();
-                } else {
-                    out.push(std::mem::take(&mut current));
-                }
-                current_u16 = 0;
-            }
-            if !current.is_empty() {
-                current.push('\n');
-                current_u16 += 1;
-            }
-            current.push_str(block);
-            current_u16 += block_u16;
-            continue;
-        }
-        // Oversized single block: pack line-by-line (each formatted line has balanced tags).
-        for line in block.split('\n') {
-            let line_u16 = utf16_len(line);
-            let extra = usize::from(!current.is_empty());
-            if !current.is_empty() && current_u16 + extra + line_u16 > max {
-                if current.trim().is_empty() {
-                    current.clear();
-                } else {
-                    out.push(std::mem::take(&mut current));
-                }
-                current_u16 = 0;
-            }
-            if line_u16 <= max {
-                if !current.is_empty() {
-                    current.push('\n');
-                    current_u16 += 1;
-                }
-                current.push_str(line);
-                current_u16 += line_u16;
-            } else {
-                // Extreme fallback for an unbreakable >max line: strip HTML tags and escape plain
-                // chunks so Telegram HTML parser never sees a torn tag or entity.
-                let plain = strip_html_tags(line);
-                let plain_budget = (max / 6).max(16);
-                for part in chunk_message(&plain, plain_budget) {
-                    let escaped = escape_html(&part);
-                    if !escaped.trim().is_empty() {
-                        out.push(escaped);
-                    }
-                }
-            }
-        }
-    }
-    if !current.trim().is_empty() {
-        out.push(current);
-    }
-    out
-}
-
-pub(crate) fn fmt_msk(ms: u64) -> String {
-    let secs = ms.div_euclid(1_000) + 3 * 3_600;
-    let days = secs.div_euclid(86_400);
-    let time_of_day = secs.rem_euclid(86_400);
-    let (h, m) = (time_of_day / 3_600, time_of_day % 3_600 / 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!("{day:02}.{month:02}.{year:04} {h:02}:{m:02} МСК")
-}
-
-fn fmt_remaining(deadline_ms: u64, now: u64) -> String {
-    let left_s = deadline_ms.saturating_sub(now) / 1_000;
-    if left_s == 0 {
-        return "время вышло".to_owned();
-    }
-    let (h, m, s) = (left_s / 3_600, left_s % 3_600 / 60, left_s % 60);
-    if h > 0 {
-        format!("{h}ч {m}м")
-    } else {
-        format!("{m}м {s}с")
-    }
-}
-
-const fn kind_label(kind: WindowKind) -> &'static str {
-    match kind {
-        WindowKind::Action => "действие",
-        WindowKind::Vote => "голосование",
-    }
-}
-
-fn format_stakes_card(hero_name: Option<&str>, stakes: &StakesProposal) -> String {
-    let heading = match hero_name {
-        Some(name) if !name.trim().is_empty() => {
-            format!("<b>Ставки · {}</b>", escape_html(name))
-        }
-        _ => "<b>Ставки за действие</b>".to_owned(),
-    };
-    let mut card = format!(
-        "{heading}\nПонял так: {}\n",
-        escape_html(&stakes.understood_intent),
-    );
-    if let Some(leverage) = stakes.leverage_label.as_deref() {
-        let _ = writeln!(card, "Бонус за находчивость: {}", escape_html(leverage));
-    }
-    if let Some(label) = stakes.check_label.as_deref() {
-        let _ = writeln!(card, "Проверка: {}", escape_html(label));
-    }
-    if stakes.requires_roll() {
-        if let Some(formula) = &stakes.formula {
-            let formula_html = escape_html(&formula.to_string());
-            if let Some(breakdown) = stakes.formula_breakdown.as_deref() {
-                let _ = writeln!(
-                    card,
-                    "Формула: <code>{formula_html}</code> ({})",
-                    escape_html(breakdown)
-                );
-            } else {
-                let _ = writeln!(card, "Формула: <code>{formula_html}</code>");
-            }
-        }
-        if let Some(dc) = stakes.dc {
-            if let Some(difficulty) = stakes.difficulty_label.as_deref() {
-                let _ = writeln!(card, "Цель: DC {dc} ({})", escape_html(difficulty));
-            } else {
-                let _ = writeln!(card, "Цель: DC {dc}");
-            }
-        }
-        if !stakes.failure_cost.is_empty() {
-            let _ = writeln!(card, "Цена провала: {}", escape_html(&stakes.failure_cost));
-        }
-        if stakes.safe_fallback.is_empty() {
-            card.push_str("<i>Обещание мастера: последствия провала не жестче названной цены.</i>");
-        } else {
-            let _ = writeln!(
-                card,
-                "Безопасный вариант: {}",
-                escape_html(&stakes.safe_fallback)
-            );
-            card.push_str(
-                "<i>Обещание мастера: последствия провала не жестче названной цены; осторожный вариант может стоить времени.</i>",
-            );
-        }
-    } else {
-        card.push_str("<i>Бросок не нужен: действие выполнится без риска.</i>");
-    }
-    card
-}
-
-fn slot_label(names: &HashMap<UserId, String>, user: UserId) -> String {
-    names
-        .get(&user)
-        .map_or_else(|| format!("Игрок {}", user.0), |n| escape_html(n))
-}
-
-fn slot_mention_label(names: &HashMap<UserId, String>, user: UserId, ping: bool) -> String {
-    let label = slot_label(names, user);
-    if ping && user.0 > 0 {
-        format!("<a href=\"tg://user?id={}\">{label}</a>", user.0)
-    } else {
-        label
-    }
-}
-
-fn vote_option_label(window: &ActionWindow, user: UserId) -> Option<String> {
-    let vote = window.vote.as_ref()?;
-    let option_id = vote.votes.get(&user)?;
-    let label = vote
-        .options
-        .iter()
-        .find(|opt| opt.id == *option_id)
-        .map_or(option_id.as_str(), |opt| opt.label.as_str());
-    Some(escape_html(label))
-}
-
-fn format_scoreboard(window: &ActionWindow, names: &HashMap<UserId, String>) -> String {
-    let title = if window.kind == WindowKind::Vote {
-        "Кто проголосовал"
-    } else {
-        "Кто сходил"
-    };
-    let mut out = format!("<b>{title}</b>, срок до {}\n", fmt_msk(window.deadline_ms));
-    for (user, state) in &window.slots {
-        let line = if window.kind == WindowKind::Vote {
-            if let PlayerSlotState::Paused { missed_streak } = state {
-                format!("на паузе (пропущено: {missed_streak})")
-            } else if let Some(choice) = vote_option_label(window, *user) {
-                format!("проголосовал: {choice}")
-            } else {
-                "ждем голос".to_string()
-            }
-        } else {
-            match state {
-                PlayerSlotState::Pending => "ждем ход".to_string(),
-                PlayerSlotState::Paused { missed_streak } => {
-                    if *missed_streak > 0 {
-                        format!("на паузе (пропущено: {missed_streak})")
-                    } else {
-                        "на паузе".to_string()
-                    }
-                }
-                PlayerSlotState::ActionRecorded {
-                    text,
-                    locked_roll,
-                    ready,
-                    ..
-                } => {
-                    let preview = escape_html(&truncate_preview(text, MAX_STATUS_PREVIEW_CHARS));
-                    if let Some(roll) = locked_roll {
-                        format!("готово, бросок {}", roll.total)
-                    } else if *ready {
-                        format!("готово: {preview}")
-                    } else {
-                        format!("ждет броска: {preview}")
-                    }
-                }
-            }
-        };
-        let label = slot_label(names, *user);
-        let _ = writeln!(out, "{label}: {line}");
-    }
-    if let Some(vote) = &window.vote {
-        let _ = writeln!(out, "Голосование: {}", escape_html(&vote.prompt));
-        for option in &vote.options {
-            let _ = writeln!(out, "- {}", escape_html(&option.label));
-        }
-    }
-    let _ = writeln!(
-        out,
-        "Осталось: {}",
-        fmt_remaining(window.deadline_ms, now_ms())
-    );
-    out
-}
-
-fn format_waiting_summary(
-    window: &ActionWindow,
-    names: &HashMap<UserId, String>,
-    ping_waiting: bool,
-) -> String {
-    let mut ready = Vec::new();
-    let mut waiting = Vec::new();
-    let mut paused = Vec::new();
-    let ready_label = match window.kind {
-        WindowKind::Action => {
-            for (user, state) in &window.slots {
-                match state {
-                    PlayerSlotState::ActionRecorded { ready: true, .. } => {
-                        ready.push(slot_label(names, *user));
-                    }
-                    PlayerSlotState::Paused { .. } => paused.push(slot_label(names, *user)),
-                    PlayerSlotState::Pending
-                    | PlayerSlotState::ActionRecorded { ready: false, .. } => {
-                        waiting.push(slot_mention_label(names, *user, ping_waiting));
-                    }
-                }
-            }
-            "Готовы"
-        }
-        WindowKind::Vote => {
-            for (user, state) in &window.slots {
-                if matches!(state, PlayerSlotState::Paused { .. }) {
-                    paused.push(slot_label(names, *user));
-                } else if window
-                    .vote
-                    .as_ref()
-                    .is_some_and(|vote| vote.votes.contains_key(user))
-                {
-                    ready.push(slot_label(names, *user));
-                } else {
-                    waiting.push(slot_mention_label(names, *user, ping_waiting));
-                }
-            }
-            "Проголосовали"
-        }
-    };
-    let mut parts = Vec::new();
-    if !ready.is_empty() {
-        parts.push(format!("{ready_label}: {}", ready.join(", ")));
-    }
-    if !waiting.is_empty() {
-        parts.push(format!("Ждем: {}", waiting.join(", ")));
-    }
-    if !paused.is_empty() {
-        parts.push(format!("На паузе: {}", paused.join(", ")));
-    }
-    parts.join(" · ")
-}
-
-async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMap<UserId, String> {
+pub(crate) async fn load_player_names(
+    ctx: &BotContext,
+    campaign_id: &CampaignId,
+) -> HashMap<UserId, String> {
     ctx.coordinator
         .storage
         .list_characters(campaign_id)
@@ -1273,261 +681,7 @@ async fn load_player_names(ctx: &BotContext, campaign_id: &CampaignId) -> HashMa
         .collect()
 }
 
-fn find_marker_close(chars: &[char], from: usize, len: usize) -> Option<usize> {
-    if chars.len() < len || from + len > chars.len() {
-        return None;
-    }
-    let last_start = chars.len() - len;
-    (from..=last_start).find(|&j| {
-        if len == 1 {
-            chars[j] == '*'
-                && j > 0
-                && chars[j - 1] != ' '
-                && chars[j - 1] != '*'
-                && chars.get(j + 1) != Some(&'*')
-        } else {
-            chars[j..j + len].iter().all(|&c| c == '*')
-        }
-    })
-}
-
-fn convert_markers(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let (open_len, open_tag, close_tag) = if chars[i] == '*'
-            && chars.get(i + 1) == Some(&'*')
-            && chars.get(i + 2) == Some(&'*')
-        {
-            (3, "<b><i>", "</i></b>")
-        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'*') {
-            (2, "<b>", "</b>")
-        } else if chars[i] == '*' && chars.get(i + 1).is_some_and(|c| *c != ' ' && *c != '*') {
-            (1, "<i>", "</i>")
-        } else {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        };
-        if let Some(close) = find_marker_close(&chars, i + open_len, open_len) {
-            let inner: String = chars[i + open_len..close].iter().collect();
-            out.push_str(open_tag);
-            out.push_str(&convert_markers(&inner));
-            out.push_str(close_tag);
-            i = close + open_len;
-        } else {
-            out.push_str(&"*".repeat(open_len));
-            i += open_len;
-        }
-    }
-    out
-}
-
-fn render_inline_dm(line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 16);
-    let mut rest = line;
-    while let Some(open) = rest.find('`') {
-        let (text, after_open) = rest.split_at(open);
-        let after_open = &after_open[1..];
-        out.push_str(&convert_markers(&escape_html(text)));
-        if let Some(close) = after_open.find('`') {
-            let (code, tail) = after_open.split_at(close);
-            out.push_str("<code>");
-            out.push_str(&escape_html(code));
-            out.push_str("</code>");
-            rest = &tail[1..];
-        } else {
-            out.push('`');
-            out.push_str(&convert_markers(&escape_html(after_open)));
-            return out;
-        }
-    }
-    out.push_str(&convert_markers(&escape_html(rest)));
-    out
-}
-
-/// Safely render LLM DM prose into Telegram HTML: escapes `&`/`<`/`>`, drops
-/// `***`/`---` rules, converts `**bold**`, `*italic*`, inline code, and
-/// `#`/`##`/`###` headings into bold lines.
-#[must_use]
-pub fn render_dm_html(input: &str) -> String {
-    input
-        .split('\n')
-        .map(|line| {
-            if matches!(line.trim(), "***" | "---") {
-                String::new()
-            } else if let Some(inner) = line
-                .trim_start()
-                .strip_prefix("### ")
-                .or_else(|| line.trim_start().strip_prefix("## "))
-                .or_else(|| line.trim_start().strip_prefix("# "))
-            {
-                let cleaned = inner.replace("**", "");
-                format!("<b>{}</b>", render_inline_dm(&cleaned))
-            } else {
-                render_inline_dm(line)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-pub(crate) fn without_turn_invitation(narration: &str) -> &str {
-    let narration = narration.trim_end();
-    ["Что делаете?", "Что делаешь?", "Что делаете дальше?"]
-        .into_iter()
-        .find_map(|prompt| {
-            let prefix = narration.strip_suffix(prompt).or_else(|| {
-                narration
-                    .strip_suffix("**")?
-                    .strip_suffix(prompt)?
-                    .strip_suffix("**")
-            })?;
-            let text = prefix.trim_end();
-            // Keep questions spoken by NPCs, such as a line ending in a quotation mark.
-            (text.is_empty() || prefix.ends_with('\n') || text.ends_with(['.', '!', '?']))
-                .then_some(text)
-        })
-        .unwrap_or(narration)
-}
-
-/// Build HTML-safe, UTF-16-bounded message chunks for a resolved turn.
-fn format_resolution_chunks(res: &WindowResolution, is_private: bool) -> Vec<String> {
-    let heading = if res.is_campaign_finished {
-        "<b>Приключение завершено</b>"
-    } else {
-        "<b>Итог хода</b>"
-    };
-    let mut blocks = Vec::new();
-    let narration_chunks = render_dm_html_chunks(
-        without_turn_invitation(&res.narration),
-        TELEGRAM_MAX_UTF16 - 128,
-    );
-    if narration_chunks.is_empty() {
-        blocks.push(heading.to_owned());
-    } else {
-        for (idx, chunk) in narration_chunks.into_iter().enumerate() {
-            if idx == 0 {
-                blocks.push(format!("{heading}\n{chunk}"));
-            } else {
-                blocks.push(chunk);
-            }
-        }
-    }
-
-    if let Some(intro) = res.next_scene_intro.as_deref() {
-        for chunk in render_dm_html_chunks(intro, TELEGRAM_MAX_UTF16 - 64) {
-            blocks.push(format!("\n{chunk}"));
-        }
-    }
-    if !res.roll_summaries.is_empty() {
-        let mut rolls = String::from("\n<b>Броски</b>");
-        for line in &res.roll_summaries {
-            let _ = write!(rolls, "\n- <code>{}</code>", escape_html(line));
-        }
-        blocks.push(rolls);
-    }
-    if !res.state_changes.is_empty() {
-        let mut changes = String::from("\n<b>Состояние отряда</b>");
-        for change in &res.state_changes {
-            let _ = write!(changes, "\n- {}", escape_html(change));
-        }
-        blocks.push(changes);
-    }
-    let mut footer = String::new();
-    if let Some(summary) = &res.summary {
-        let _ = writeln!(
-            footer,
-            "\nСводка эпизода #{} (/summary)",
-            summary.episode_number
-        );
-    }
-    if res.is_campaign_finished {
-        footer.push_str(
-            "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
-        );
-    } else if let Some(next) = &res.next_window {
-        let _ = writeln!(
-            footer,
-            "Следующий ход ({}): до {}",
-            kind_label(next.kind),
-            fmt_msk(next.deadline_ms)
-        );
-        if next.kind == WindowKind::Action {
-            if is_private {
-                footer.push_str("\n<b>Что делаете?</b> (просто напишите действие)");
-            } else {
-                footer.push_str("\n<b>Что делаете?</b> (ответьте реплаем на это сообщение)");
-            }
-        }
-    }
-    if !footer.is_empty() {
-        blocks.push(footer);
-    }
-    pack_html_blocks(&blocks, TELEGRAM_MAX_UTF16)
-}
-
-#[cfg(test)]
-fn format_resolution(res: &WindowResolution) -> String {
-    format_resolution_chunks(res, false).join("\n")
-}
-
-fn format_summary(summary: &EpisodeSummary) -> String {
-    let mut out = format!("<b>Сводка эпизода #{}</b>\n", summary.episode_number);
-    let active_leads: Vec<&dnd_domain::memory::EpistemicEntry> = summary
-        .entries
-        .iter()
-        .filter(|entry| {
-            !entry.resolved
-                && (entry.pinned
-                    || entry.hook_id.is_some()
-                    || matches!(
-                        entry.kind,
-                        EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
-                    ))
-        })
-        .collect();
-    if !active_leads.is_empty() {
-        out.push_str("\n<b>Активные улики, коды и планы</b>\n");
-        for entry in &active_leads {
-            let _ = writeln!(out, "- {}", escape_html(&entry.text));
-        }
-    }
-    let regular: Vec<&dnd_domain::memory::EpistemicEntry> = summary
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.resolved
-                || (!entry.pinned
-                    && entry.hook_id.is_none()
-                    && !matches!(
-                        entry.kind,
-                        EntryKind::Intel | EntryKind::Promise | EntryKind::Lead
-                    ))
-        })
-        .collect();
-    if !regular.is_empty() {
-        if !active_leads.is_empty() {
-            out.push_str("\n<b>События и история</b>\n");
-        }
-        for entry in regular {
-            let label = if entry.resolved {
-                "Закрыто"
-            } else {
-                match entry.status {
-                    EpistemicStatus::ObservedFact => "Факт",
-                    EpistemicStatus::Hypothesis => "Предположение",
-                    EpistemicStatus::OpenQuestion => "Открытый вопрос",
-                }
-            };
-            let _ = writeln!(out, "- [{label}] {}", escape_html(&entry.text));
-        }
-    }
-    out
-}
-
-async fn send_html_chunks(
+pub(crate) async fn send_html_chunks(
     bot: &TgBot,
     metrics: &Metrics,
     target: ChatTarget,
@@ -1550,7 +704,7 @@ async fn send_html_chunks(
     Ok(ids)
 }
 
-async fn send_html_chunked(
+pub(crate) async fn send_html_chunked(
     bot: &TgBot,
     metrics: &Metrics,
     target: ChatTarget,
@@ -1560,7 +714,7 @@ async fn send_html_chunked(
     send_html_chunks(bot, metrics, target, &chunks, None, None).await
 }
 
-async fn send_markdown_chunked(
+pub(crate) async fn send_markdown_chunked(
     bot: &TgBot,
     metrics: &Metrics,
     target: ChatTarget,
@@ -1571,7 +725,7 @@ async fn send_markdown_chunked(
     send_html_chunks(bot, metrics, target, &chunks, None, reply_to_first).await
 }
 
-async fn record_window_prompt_message(
+pub(crate) async fn record_window_prompt_message(
     storage: &Arc<dyn Storage>,
     campaign_id: &CampaignId,
     window_id: &WindowId,
@@ -1591,133 +745,9 @@ async fn record_window_prompt_message(
 }
 
 /// Shared group buttons use `UserId(0)` so any group member can click them.
-const SHARED_BUTTON_USER: UserId = UserId(0);
+pub(crate) const SHARED_BUTTON_USER: UserId = UserId(0);
 
-const fn condition_label_ru(cond: Condition) -> &'static str {
-    match cond {
-        Condition::Blinded => "ослеплен",
-        Condition::Charmed => "очарован",
-        Condition::Deafened => "не слышит",
-        Condition::Exhaustion => "истощение",
-        Condition::Frightened => "испуган",
-        Condition::Grappled => "схвачен",
-        Condition::Incapacitated => "выведен из строя",
-        Condition::Invisible => "невидим",
-        Condition::Paralyzed => "парализован",
-        Condition::Petrified => "окаменел",
-        Condition::Poisoned => "отравлен",
-        Condition::Prone => "сбит с ног",
-        Condition::Restrained => "опутан",
-        Condition::Stunned => "ошеломлен",
-        Condition::Unconscious => "без сознания",
-    }
-}
-
-fn archetype_label_ru(raw: Option<&str>) -> Option<&'static str> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "fighter" => Some("Воин"),
-        "rogue" => Some("Плут"),
-        "cleric" => Some("Жрец"),
-        "wizard" => Some("Маг"),
-        _ => None,
-    }
-}
-
-fn parse_join_archetype(raw: &str) -> Option<PregenArchetype> {
-    match raw.trim().to_lowercase().as_str() {
-        "воин" | "боец" | "fighter" => Some(PregenArchetype::Fighter),
-        "плут" | "вор" | "разбойник" | "rogue" => Some(PregenArchetype::Rogue),
-        "жрец" | "клирик" | "целитель" | "cleric" => {
-            Some(PregenArchetype::Cleric)
-        }
-        "маг" | "волшебник" | "wizard" => Some(PregenArchetype::Wizard),
-        _ => None,
-    }
-}
-
-fn format_hero_card(sheet: &CharacterSheet) -> String {
-    let inv = if sheet.inventory.is_empty() {
-        "пусто".to_owned()
-    } else {
-        sheet
-            .inventory
-            .iter()
-            .map(|item| {
-                let mut part = if item.quantity > 1 {
-                    format!("{} x{}", escape_html(&item.name), item.quantity)
-                } else {
-                    escape_html(&item.name)
-                };
-                if item.is_key {
-                    part.push_str(" [ключ]");
-                }
-                if item.status == ItemStatus::Used {
-                    part.push_str(" [использован]");
-                } else if item.status == ItemStatus::Lost {
-                    part.push_str(" [утерян]");
-                }
-                if let Some(notes) = item
-                    .notes
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    part.push_str(" (");
-                    part.push_str(&escape_html(notes));
-                    part.push(')');
-                }
-                part
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut status_tags: Vec<String> = Vec::new();
-    if sheet.is_unconscious() {
-        status_tags.push("без сознания".to_owned());
-    }
-    let exh = sheet.effective_exhaustion();
-    if exh > 0 {
-        status_tags.push(format!("истощение {exh}"));
-    }
-    for cond in &sheet.conditions {
-        if matches!(cond, Condition::Unconscious | Condition::Exhaustion) {
-            continue;
-        }
-        status_tags.push(condition_label_ru(*cond).to_owned());
-    }
-    let class_part = archetype_label_ru(sheet.archetype.as_deref())
-        .map(|cls| format!("{cls}, "))
-        .unwrap_or_default();
-    let status_line = if status_tags.is_empty() {
-        String::new()
-    } else {
-        format!("\nСостояния: {}", status_tags.join(", "))
-    };
-    let m = |ab: Ability| format!("{:+}", sheet.abilities.modifier(ab));
-    let extra = crate::v012::render_v012_hero_extra(sheet);
-    let extra_block = if extra.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", extra.trim_end())
-    };
-    format!(
-        "<b>Герой: {}</b> ({class_part}ур. {})\nHP {}/{} | AC {}{status_line}{extra_block}\nСИЛ {} · ЛОВ {} · ТЕЛ {} · ИНТ {} · МДР {} · ХАР {}\nСнаряжение: {}",
-        escape_html(&sheet.name),
-        sheet.level,
-        sheet.hp_current,
-        sheet.hp_max,
-        sheet.ac,
-        m(Ability::Str),
-        m(Ability::Dex),
-        m(Ability::Con),
-        m(Ability::Int),
-        m(Ability::Wis),
-        m(Ability::Cha),
-        inv,
-    )
-}
-
-async fn build_join_keyboard(
+pub(crate) async fn build_join_keyboard(
     ctx: &BotContext,
     campaign_id: &dnd_domain::CampaignId,
     expires_at_ms: u64,
@@ -1771,25 +801,6 @@ async fn build_join_keyboard(
         rows.push(row);
     }
     Ok(InlineKeyboardMarkup::new(rows))
-}
-
-const GENERATION_PROGRESS_QUIPS: &[&str] = &[
-    "Мастер тасует колоду случайных встреч и прячет ловушки...",
-    "Начищаю d20 до блеска и подкручиваю скрипящие двери в подземелье...",
-    "Договариваюсь с трактирщиком, чтобы не выдал весь сюжет на первом ходу...",
-    "Раскладываю улики так, чтобы вы точно нашли хотя бы половину...",
-    "Рисую тайные ходы и раздаю персонажам подозрительные приметы...",
-    "Завожу отсчет до беды и проверяю, чтобы до финала точно можно было дойти...",
-    "Подбираю погоду помрачнее и прячу засаду за поворотом...",
-    "Почти готово: сверяю карту локаций и протираю ширму мастера...",
-];
-
-fn format_generation_progress(step: usize, offset: usize) -> String {
-    let idx = (offset + step) % GENERATION_PROGRESS_QUIPS.len();
-    format!(
-        "<b>Генерирую новое приключение...</b>\n<i>{}</i>",
-        GENERATION_PROGRESS_QUIPS[idx]
-    )
 }
 
 struct GenerationProgress {
@@ -1866,7 +877,7 @@ impl Drop for GenerationProgress {
     }
 }
 
-fn sanitize_oneshot_arg(raw: &str) -> String {
+pub(crate) fn sanitize_oneshot_arg(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -1892,563 +903,6 @@ fn parse_oneshot_mode(raw: &str) -> OneshotMode<'_> {
             theme: Some(trimmed),
         }
     }
-}
-
-fn callback_expiry_for_window(window: &ActionWindow, now: u64) -> u64 {
-    window
-        .deadline_ms
-        .saturating_add(CALLBACK_GRACE_MS)
-        .max(now.saturating_add(CALLBACK_TTL_MS))
-}
-
-async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> bool {
-    ctx.short_delivery_enabled
-        && ctx
-            .coordinator
-            .storage
-            .get_chat_settings(chat_id)
-            .await
-            .map_or(true, |s| s.short_delivery_enabled)
-}
-
-async fn send_started_oneshot(
-    bot: &TgBot,
-    target: ChatTarget,
-    ctx: &BotContext,
-    campaign: &Campaign,
-    window: &ActionWindow,
-    is_private: bool,
-    now: u64,
-) -> ResponseResult<()> {
-    let expires_at = callback_expiry_for_window(window, now);
-    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
-        Ok(keyboard) => keyboard,
-        Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
-    };
-    if is_short_delivery_active(ctx, target.chat_id.0).await {
-        let player_intro = ctx
-            .coordinator
-            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
-            .await
-            .map(|(_, intro)| intro)
-            .unwrap_or_default();
-        let post = crate::short_post::render_short_start(
-            &campaign.name,
-            &player_intro,
-            window.deadline_ms,
-            is_private,
-        );
-        let detail = format!(
-            "kind={} prose_words={} visible_chars={} has_journal={}",
-            post.kind.as_str(),
-            post.prose_words,
-            post.visible_chars,
-            post.journal_html.is_some()
-        );
-        dnd_telemetry::log_biz_event(
-            "short_post_rendered",
-            target.chat_id.0,
-            None,
-            Some(&campaign.id.0),
-            &detail,
-        );
-        let sent =
-            send_text_html(bot, &ctx.metrics, target, &post.main_html, Some(keyboard)).await?;
-        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
-            .await;
-        return Ok(());
-    }
-    let mut blocks = vec![format!(
-        "<b>Приключение «{}» началось.</b>",
-        escape_html(&campaign.name)
-    )];
-    if let Some((title, seed)) = ctx
-        .coordinator
-        .scene_intro_for_campaign(&campaign.id, &window.scene_id)
-        .await
-    {
-        blocks.push(format!("\n<b>Сцена: {}</b>", escape_html(&title)));
-        blocks.extend(render_dm_html_chunks(&seed, TELEGRAM_MAX_UTF16 - 128));
-        blocks.push("\n<b>Что делаете?</b>".to_owned());
-    }
-    if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
-        && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
-    {
-        blocks.push(format!("\n{}", format_hero_card(owner_hero)));
-    }
-    let hint = if is_private {
-        "\nПросто напишите действие вашего героя в чат.\nСменить класс до первого хода можно кнопками ниже (или командой /join)."
-    } else {
-        "\nОтветьте реплаем на это сообщение, чтобы записать действие.\nСменить класс до первого хода или присоединиться можно кнопками ниже (или командой /join)."
-    };
-    blocks.push(hint.to_owned());
-    let names = load_player_names(ctx, &campaign.id).await;
-    blocks.push(format!("\n{}", format_scoreboard(window, &names)));
-
-    let chunks = pack_html_blocks(&blocks, TELEGRAM_MAX_UTF16);
-    let sent_ids =
-        send_html_chunks(bot, &ctx.metrics, target, &chunks, Some(keyboard), None).await?;
-    if let Some(&first_id) = sent_ids.first() {
-        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, first_id)
-            .await;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_active_oneshot(
-    bot: &TgBot,
-    target: ChatTarget,
-    ctx: &BotContext,
-    campaign: &Campaign,
-    window: &ActionWindow,
-    user: UserId,
-    requested_arg: &str,
-    now: u64,
-) -> ResponseResult<()> {
-    let mut text = format!(
-        "<b>Уже идет партия «{}».</b>\n",
-        escape_html(&campaign.name)
-    );
-    if campaign.telegram_thread_id == target.thread_id_i32() {
-        let _ = writeln!(
-            text,
-            "Сейчас открыт текущий ход ({}).",
-            kind_label(window.kind)
-        );
-        text.push_str(
-            "Чтобы продолжить, ответьте на последнее сообщение мастера. Состояние хода: /status.\n",
-        );
-    } else {
-        text.push_str("Чтобы продолжить, вернитесь в топик, в котором идет игра.\n");
-    }
-    if window.status == WindowStatus::Closing {
-        text.push_str("Мастер подводит итог текущего хода.");
-    } else {
-        let _ = writeln!(
-            text,
-            "Срок текущего хода: до {}.",
-            fmt_msk(window.deadline_ms)
-        );
-    }
-
-    let keyboard = if window.status == WindowStatus::Open
-        && campaign.role_of(user).is_some_and(CampaignRole::is_dm)
-    {
-        let token = short_token();
-        let confirmation = UiCallback {
-            token: token.clone(),
-            campaign_id: campaign.id.clone(),
-            user_id: user,
-            action_kind: "replace_oneshot".into(),
-            payload: json!({
-                "window_id": window.id.0,
-                "thread_id": target.thread_id_i32(),
-                "arg": sanitize_oneshot_arg(requested_arg),
-            }),
-            expires_at_ms: now + ONESHOT_CONFIRM_TTL_MS,
-        };
-        if let Err(err) = ctx.coordinator.storage.put_ui_callback(&confirmation).await {
-            return report_error_with_ctx(bot, target, ctx, err).await;
-        }
-        text.push_str("\nНачать новую партию? Текущий ход закроется, история сохранится.");
-        Some(InlineKeyboardMarkup::new(vec![vec![
-            InlineKeyboardButton::callback(
-                "Начать новую партию",
-                format!("{CB_PREFIX_RESTART_OK}{token}"),
-            ),
-            InlineKeyboardButton::callback(
-                "Оставить текущую",
-                format!("{CB_PREFIX_RESTART_CANCEL}{token}"),
-            ),
-        ]]))
-    } else {
-        None
-    };
-    send_text_html(bot, &ctx.metrics, target, &text, keyboard).await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_lines)]
-async fn send_resolution_parts(
-    bot: &TgBot,
-    mut target: ChatTarget,
-    ctx: &BotContext,
-    delivery_id: Option<&str>,
-    res: &WindowResolution,
-    start_part: u32,
-) -> ResponseResult<()> {
-    let is_private = target.chat_id.0 > 0;
-    let storage = &ctx.coordinator.storage;
-    let is_legacy_inflight = start_part > 0
-        && res.turn_record_id.is_none()
-        && !res.is_campaign_finished
-        && res.next_window.is_some();
-    if !is_legacy_inflight && is_short_delivery_active(ctx, target.chat_id.0).await {
-        return Box::pin(send_short_resolution_parts(
-            bot,
-            target,
-            ctx,
-            delivery_id,
-            res,
-            start_part,
-            is_private,
-        ))
-        .await;
-    }
-    let chunks = format_resolution_chunks(res, is_private);
-    let mut recorded_prompt = false;
-
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let part_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-        if part_idx < start_part {
-            continue;
-        }
-        if chunk.trim().is_empty() {
-            if let Some(id) = delivery_id {
-                let _ = storage.mark_delivery_progress(id, part_idx + 1).await;
-            }
-            continue;
-        }
-        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, None).await {
-            Ok(msg) => msg,
-            Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
-                let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
-                target.chat_id = new_id;
-                send_text_html(bot, &ctx.metrics, target, chunk, None).await?
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(id) = delivery_id {
-            let _ = storage.mark_delivery_progress(id, part_idx + 1).await;
-        }
-        if !recorded_prompt && let Some(next) = res.next_window.as_ref() {
-            recorded_prompt = true;
-            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
-        }
-    }
-
-    let vote_part_idx = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
-    if start_part <= vote_part_idx
-        && let Some(next) = &res.next_window
-        && let Some(vote) = &next.vote
-    {
-        let now = now_ms();
-        let expires_at = callback_expiry_for_window(next, now);
-        let mut rows = Vec::new();
-        for option in &vote.options {
-            let token = short_token();
-            if storage
-                .put_ui_callback(&UiCallback {
-                    token: token.clone(),
-                    campaign_id: next.campaign_id.clone(),
-                    user_id: SHARED_BUTTON_USER,
-                    action_kind: "vote".to_string(),
-                    payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
-                    expires_at_ms: expires_at,
-                })
-                .await
-                .is_ok()
-            {
-                rows.push(vec![InlineKeyboardButton::callback(
-                    option.label.clone(),
-                    format!("{CB_PREFIX_VOTE}{token}"),
-                )]);
-            }
-        }
-        if !vote.options.is_empty() && rows.is_empty() {
-            return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
-                "failed to persist vote ui_callbacks",
-            ))));
-        }
-        if !rows.is_empty() {
-            let prompt_html = format!(
-                "<b>Голосование:</b> {}\n<i>Можно уточнить детали у мастера реплаем, а проголосовать кнопкой ниже.</i>",
-                escape_html(&vote.prompt)
-            );
-            let kb = InlineKeyboardMarkup::new(rows);
-            let mut migrated = false;
-            let sent =
-                match send_text_html(bot, &ctx.metrics, target, &prompt_html, Some(kb.clone()))
-                    .await
-                {
-                    Ok(msg) => msg,
-                    Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
-                        let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
-                        target.chat_id = new_id;
-                        migrated = true;
-                        send_text_html(bot, &ctx.metrics, target, &prompt_html, Some(kb)).await?
-                    }
-                    Err(err) => return Err(err),
-                };
-            if migrated || !recorded_prompt {
-                record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
-            }
-            if let Some(id) = delivery_id {
-                let _ = storage.mark_delivery_progress(id, vote_part_idx + 1).await;
-            }
-        }
-    }
-    if start_part <= vote_part_idx {
-        if !res.delivered_secrets.is_empty() {
-            crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets)
-                .await;
-        }
-        if !res.leveled_up_users.is_empty()
-            && let Ok(chars) = storage.list_characters(&res.campaign_id).await
-        {
-            for uid in &res.leveled_up_users {
-                if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
-                    let html = format!(
-                        "⬆️ <b>{}</b> может перейти на уровень {}! Выберите перк:",
-                        escape_html(&sheet.name),
-                        (sheet.level + 1).min(3)
-                    );
-                    let kb = crate::v012::level_perk_keyboard(sheet);
-                    let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
-                }
-            }
-        }
-        if res.is_campaign_finished {
-            crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
-        } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
-            && chars.iter().any(CharacterSheet::is_unconscious)
-            && let Some(kb) = crate::v012::party_support_keyboard(&chars)
-        {
-            let _ = send_text_html(
-                bot,
-                &ctx.metrics,
-                target,
-                "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
-                Some(kb),
-            )
-            .await;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_lines)]
-async fn send_short_resolution_parts(
-    bot: &TgBot,
-    mut target: ChatTarget,
-    ctx: &BotContext,
-    delivery_id: Option<&str>,
-    res: &WindowResolution,
-    start_part: u32,
-    is_private: bool,
-) -> ResponseResult<()> {
-    let storage = &ctx.coordinator.storage;
-    let post = crate::short_post::render_short_resolution(res, is_private);
-    let detail = format!(
-        "kind={} prose_words={} visible_chars={} has_journal={}",
-        post.kind.as_str(),
-        post.prose_words,
-        post.visible_chars,
-        post.journal_html.is_some()
-    );
-    dnd_telemetry::log_biz_event(
-        "short_post_rendered",
-        target.chat_id.0,
-        None,
-        Some(&res.campaign_id.0),
-        &detail,
-    );
-
-    let mut main_sent_id: Option<MessageId> = None;
-    if start_part == 0 {
-        let mut rows = Vec::new();
-        if !res.is_campaign_finished
-            && let Some(next) = &res.next_window
-            && let Some(vote) = &next.vote
-        {
-            let expires_at = callback_expiry_for_window(next, now_ms());
-            for option in &vote.options {
-                let token = short_token();
-                if storage
-                    .put_ui_callback(&UiCallback {
-                        token: token.clone(),
-                        campaign_id: next.campaign_id.clone(),
-                        user_id: SHARED_BUTTON_USER,
-                        action_kind: "vote".to_string(),
-                        payload: json!({ "option_id": option.id, "window_id": next.id.0 }),
-                        expires_at_ms: expires_at,
-                    })
-                    .await
-                    .is_ok()
-                {
-                    rows.push(vec![InlineKeyboardButton::callback(
-                        option.label.clone(),
-                        format!("{CB_PREFIX_VOTE}{token}"),
-                    )]);
-                }
-            }
-            if !vote.options.is_empty() && rows.is_empty() {
-                return Err(teloxide::RequestError::Io(Arc::new(std::io::Error::other(
-                    "failed to persist vote ui_callbacks",
-                ))));
-            }
-        }
-        if let Some(rec_id) = res.turn_record_id.as_deref() {
-            rows.push(vec![crate::short_post::details_button(rec_id)]);
-        }
-        let kb = (!rows.is_empty()).then_some(InlineKeyboardMarkup::new(rows));
-        let sent =
-            match send_text_html(bot, &ctx.metrics, target, &post.main_html, kb.clone()).await {
-                Ok(msg) => msg,
-                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
-                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
-                    target.chat_id = new_id;
-                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb).await?
-                }
-                Err(err) => return Err(err),
-            };
-        main_sent_id = Some(sent.id);
-        if let Some(id) = delivery_id
-            && let Err(err) = storage.mark_delivery_progress(id, 1).await
-        {
-            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(1) failed");
-        }
-        if let Some(next) = res.next_window.as_ref() {
-            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
-        }
-    }
-
-    if let Some(journal_html) = post.journal_html.as_deref()
-        && start_part <= 1
-    {
-        let sent =
-            match send_text_html_reply(bot, &ctx.metrics, target, journal_html, None, main_sent_id)
-                .await
-            {
-                Ok(msg) => msg,
-                Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
-                    let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
-                    target.chat_id = new_id;
-                    send_text_html(bot, &ctx.metrics, target, journal_html, None).await?
-                }
-                Err(err) => return Err(err),
-            };
-        if let Some(id) = delivery_id
-            && let Err(err) = storage.mark_delivery_progress(id, 2).await
-        {
-            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(2) failed");
-        }
-        if main_sent_id.is_none()
-            && let Some(next) = res.next_window.as_ref()
-        {
-            record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
-        }
-    }
-
-    let side_effect_boundary = if post.journal_html.is_some() { 2 } else { 1 };
-    if start_part <= side_effect_boundary {
-        send_resolution_followups(bot, target, ctx, res).await;
-        if let Some(id) = delivery_id
-            && let Err(err) = storage
-                .mark_delivery_progress(id, side_effect_boundary + 1)
-                .await
-        {
-            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(followups) failed");
-        }
-    }
-    Ok(())
-}
-
-async fn send_resolution_followups(
-    bot: &TgBot,
-    target: ChatTarget,
-    ctx: &BotContext,
-    res: &WindowResolution,
-) {
-    let storage = &ctx.coordinator.storage;
-    if !res.delivered_secrets.is_empty() {
-        crate::v012::send_secret_teasers(bot, &ctx.metrics, target, &res.delivered_secrets).await;
-    }
-    if !res.leveled_up_users.is_empty()
-        && let Ok(chars) = storage.list_characters(&res.campaign_id).await
-    {
-        for uid in &res.leveled_up_users {
-            if let Some(sheet) = chars.iter().find(|c| c.owner == *uid) {
-                let html = format!(
-                    "⬆️ <b>{}</b> может перейти на уровень {}. Выберите перк кнопками ниже.",
-                    escape_html(&sheet.name),
-                    (sheet.level + 1).min(3)
-                );
-                let kb = crate::v012::level_perk_keyboard(sheet);
-                let _ = send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await;
-            }
-        }
-    }
-    if res.is_campaign_finished {
-        crate::v012::restore_all_member_tags(bot, storage, target.chat_id.0).await;
-    } else if let Ok(chars) = storage.list_characters(&res.campaign_id).await
-        && chars.iter().any(CharacterSheet::is_unconscious)
-        && let Some(kb) = crate::v012::party_support_keyboard(&chars)
-    {
-        let _ = send_text_html(
-            bot,
-            &ctx.metrics,
-            target,
-            "<i>Один из героев без сознания. Помогите союзнику кнопкой ниже.</i>",
-            Some(kb),
-        )
-        .await;
-    }
-}
-
-/// Spawn slow LLM window resolution off the per-chat `Dispatcher` queue so the chat stays responsive.
-fn spawn_window_resolution(
-    bot: TgBot,
-    target: ChatTarget,
-    ctx: Arc<BotContext>,
-    campaign_id: CampaignId,
-    window_id: WindowId,
-    vote_msg_to_clear: Option<MessageId>,
-    close_detail: &'static str,
-) {
-    let span = tracing::info_span!(
-        "turn.resolve",
-        chat_id = redact_chat_id_for_log(target.chat_id.0),
-        campaign_id = %campaign_id.0,
-        window_id = %window_id.0,
-    );
-    let tasks_ctx = ctx.clone();
-    tasks_ctx.tasks.spawn(
-        async move {
-            let lock = ctx.campaign_resolve_lock(&campaign_id).await;
-            let _guard = lock.lock().await;
-            let _typing = TypingGuard::start(&bot, target, ctx.metrics.clone());
-            let t_res = Instant::now();
-            match ctx
-                .coordinator
-                .close_and_resolve_window_for(&campaign_id, &window_id, now_ms())
-                .await
-            {
-                Ok(res) => {
-                    ctx.metrics
-                        .record_turn_resolution(t_res.elapsed().as_secs_f64());
-                    ctx.metrics.record_window_closed(WindowCloseLabel::Early);
-                    if let Some(msg_id) = vote_msg_to_clear {
-                        clear_inline_buttons(&bot, &ctx.metrics, target.chat_id, msg_id).await;
-                    }
-                    log_biz_event(
-                        "window_closed_early",
-                        target.chat_id.0,
-                        None,
-                        Some(&campaign_id.0),
-                        close_detail,
-                    );
-                    deliver_resolution_with_outbox(&bot, target, &ctx, &res).await;
-                }
-                Err(EngineError::OneshotResolving | EngineError::NoOpenWindow) => {}
-                Err(err) => {
-                    let _ = report_error_with_ctx(&bot, target, &ctx, err).await;
-                }
-            }
-        }
-        .instrument(span),
-    );
 }
 
 struct CommandOutcomeGuard {
@@ -3230,17 +1684,26 @@ async fn cmd_campaign_party(
                 let kb = crate::v012::hero_card_keyboard(&sheet, !is_private);
                 if is_private {
                     send_text_html(bot, &ctx.metrics, target, &html, Some(kb)).await?;
-                } else if let Some(msg_id) = crate::v012::send_ephemeral_hero(
-                    bot,
-                    &ctx.metrics,
-                    target,
-                    env.from_id.0,
-                    &html,
-                    kb,
-                )
-                .await
-                {
-                    schedule_service_cleanup(bot, ctx, chat, msg_id).await;
+                } else {
+                    let private_html = crate::private_delivery::PrivateHtml::new(html);
+                    let public_fallback =
+                        crate::private_delivery::PublicFallbackHtml::from_public_character_sheet(
+                            &sheet,
+                            format_hero_card,
+                        );
+                    if let Some(msg_id) = crate::v012::send_ephemeral_hero(
+                        bot,
+                        &ctx.metrics,
+                        target,
+                        env.from_id.0,
+                        &private_html,
+                        &public_fallback,
+                        kb,
+                    )
+                    .await
+                    {
+                        schedule_service_cleanup(bot, ctx, chat, msg_id).await;
+                    }
                 }
             } else {
                 let sent = send_plain(
@@ -5232,426 +3695,6 @@ async fn handle_ui_token_callback(
     Ok(())
 }
 
-async fn handle_deleted_topic_fallback(
-    bot: &TgBot,
-    ctx: &Arc<BotContext>,
-    delivery_id: &str,
-    chat_id: i64,
-    res: &WindowResolution,
-    start_part: u32,
-) {
-    let storage = &ctx.coordinator.storage;
-    let general = ChatTarget::from_db(chat_id, None);
-    let _ = storage.set_campaign_thread_id(&res.campaign_id, None).await;
-    let _ = send_plain(
-        bot,
-        &ctx.metrics,
-        general,
-        "Топик, в котором шла игра, был удален. Партия перенесена в основной чат (перенести в другой топик можно командой /topic).",
-    )
-    .await;
-    match send_resolution_parts(bot, general, ctx, Some(delivery_id), res, start_part).await {
-        Ok(()) => {
-            let _ = storage.mark_delivery_succeeded(delivery_id, now_ms()).await;
-        }
-        Err(fallback_err) => {
-            tracing::warn!(
-                chat_id = redact_chat_id_for_log(chat_id),
-                campaign_id = %res.campaign_id.0,
-                delivery_id = %delivery_id,
-                error = %fallback_err,
-                "fallback delivery to General after deleted topic failed; freezing campaign"
-            );
-            let _ = storage
-                .close_open_windows_for_campaign(&res.campaign_id)
-                .await;
-            let _ = storage.mark_delivery_dead(delivery_id).await;
-        }
-    }
-}
-
-async fn deliver_resolution_with_outbox(
-    bot: &TgBot,
-    target: ChatTarget,
-    ctx: &Arc<BotContext>,
-    res: &WindowResolution,
-) {
-    let now = now_ms();
-    let storage = &ctx.coordinator.storage;
-    let delivery_id = if let Some(existing_id) = res.outbox_delivery_id.as_deref() {
-        existing_id.to_owned()
-    } else {
-        let payload_json = match serde_json::to_value(res) {
-            Ok(val) => val,
-            Err(err) => {
-                tracing::warn!(window_id = %res.window_id.0, "serialize resolution for outbox: {err}");
-                let _ = send_resolution_parts(bot, target, ctx, None, res, 0).await;
-                return;
-            }
-        };
-        let delivery = PendingDelivery {
-            id: res.window_id.0.clone(),
-            campaign_id: res.campaign_id.clone(),
-            chat_id: target.chat_id.0,
-            thread_id: target.thread_id_i32(),
-            payload_json,
-            attempts: 0,
-            // Lease the row so deadline_sweeper cannot race with this in-flight delivery.
-            next_attempt_at_ms: now.saturating_add(DELIVERY_CLAIM_LEASE_MS),
-            sent_parts: 0,
-        };
-        if let Err(err) = storage.enqueue_pending_delivery(&delivery).await {
-            tracing::warn!(window_id = %res.window_id.0, "enqueue_pending_delivery: {err}");
-        }
-        delivery.id
-    };
-
-    match send_resolution_parts(bot, target, ctx, Some(&delivery_id), res, 0).await {
-        Ok(()) => {
-            if let Err(err) = storage
-                .mark_delivery_succeeded(&delivery_id, now_ms())
-                .await
-            {
-                tracing::warn!(window_id = %res.window_id.0, "mark_delivery_succeeded: {err}");
-            }
-        }
-        Err(err) => {
-            if is_chat_gone(&err) {
-                tracing::warn!(
-                    chat_id = redact_chat_id_for_log(target.chat_id.0),
-                    window_id = %res.window_id.0,
-                    "chat gone during delivery, marking chat left: {err}"
-                );
-                let _ = storage.mark_chat_left(target.chat_id.0).await;
-                let _ = storage.mark_delivery_dead(&delivery_id).await;
-            } else if is_topic_deleted(&err) {
-                tracing::warn!(
-                    chat_id = redact_chat_id_for_log(target.chat_id.0),
-                    campaign_id = %res.campaign_id.0,
-                    window_id = %res.window_id.0,
-                    "topic deleted during delivery, falling back to General: {err}"
-                );
-                handle_deleted_topic_fallback(bot, ctx, &delivery_id, target.chat_id.0, res, 0)
-                    .await;
-            } else {
-                if is_topic_closed(&err) {
-                    tracing::warn!(
-                        chat_id = redact_chat_id_for_log(target.chat_id.0),
-                        window_id = %res.window_id.0,
-                        "topic temporarily closed during delivery, queued for retry: {err}"
-                    );
-                } else {
-                    tracing::warn!(
-                        chat_id = redact_chat_id_for_log(target.chat_id.0),
-                        window_id = %res.window_id.0,
-                        "resolution delivery failed, queued for retry: {err}"
-                    );
-                }
-                let next_at = now_ms().saturating_add(delivery_retry_delay_ms(0));
-                if let Err(mark_err) = storage.mark_delivery_failed(&delivery_id, next_at).await {
-                    tracing::warn!(window_id = %res.window_id.0, "mark_delivery_failed: {mark_err}");
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-async fn retry_pending_deliveries(bot: &TgBot, ctx: &Arc<BotContext>, now: u64) {
-    let storage = &ctx.coordinator.storage;
-    let due = match storage
-        .claim_due_deliveries(now, DELIVERY_CLAIM_LEASE_MS, MAX_DELIVERY_ATTEMPTS, 20)
-        .await
-    {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::warn!("claim_due_deliveries: {err}");
-            return;
-        }
-    };
-    for delivery in due {
-        let Ok(res) = serde_json::from_value::<WindowResolution>(delivery.payload_json) else {
-            tracing::error!(
-                chat_id = redact_chat_id_for_log(delivery.chat_id),
-                delivery_id = %delivery.id,
-                "marking corrupt pending delivery dead"
-            );
-            let _ = storage.mark_delivery_dead(&delivery.id).await;
-            maybe_notify_admin_dead_outbox(
-                bot,
-                ctx,
-                &delivery.id,
-                delivery.chat_id,
-                "corrupt pending_deliveries payload_json",
-            )
-            .await;
-            continue;
-        };
-        let target = ChatTarget::from_db(delivery.chat_id, delivery.thread_id);
-        match send_resolution_parts(
-            bot,
-            target,
-            ctx,
-            Some(&delivery.id),
-            &res,
-            delivery.sent_parts,
-        )
-        .await
-        {
-            Ok(()) => {
-                if let Err(err) = storage
-                    .mark_delivery_succeeded(&delivery.id, now_ms())
-                    .await
-                {
-                    tracing::warn!(delivery_id = %delivery.id, "mark_delivery_succeeded: {err}");
-                }
-                tracing::info!(
-                    chat_id = redact_chat_id_for_log(delivery.chat_id),
-                    delivery_id = %delivery.id,
-                    attempts = delivery.attempts + 1,
-                    "delivered queued resolution from outbox"
-                );
-            }
-            Err(err) => {
-                if is_chat_gone(&err) {
-                    tracing::warn!(
-                        chat_id = redact_chat_id_for_log(delivery.chat_id),
-                        delivery_id = %delivery.id,
-                        "chat gone during outbox retry, marking chat left: {err}"
-                    );
-                    let _ = storage.mark_chat_left(delivery.chat_id).await;
-                    let _ = storage.mark_delivery_dead(&delivery.id).await;
-                } else if is_topic_deleted(&err) {
-                    tracing::warn!(
-                        chat_id = redact_chat_id_for_log(delivery.chat_id),
-                        campaign_id = %delivery.campaign_id.0,
-                        delivery_id = %delivery.id,
-                        "topic deleted during outbox retry, falling back to General: {err}"
-                    );
-                    handle_deleted_topic_fallback(
-                        bot,
-                        ctx,
-                        &delivery.id,
-                        delivery.chat_id,
-                        &res,
-                        delivery.sent_parts,
-                    )
-                    .await;
-                } else if delivery.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
-                    let err_str = err.to_string();
-                    tracing::error!(
-                        chat_id = redact_chat_id_for_log(delivery.chat_id),
-                        delivery_id = %delivery.id,
-                        attempts = delivery.attempts + 1,
-                        "outbox retries exhausted; moving delivery to dead-letter: {err_str}"
-                    );
-                    let _ = storage.mark_delivery_dead(&delivery.id).await;
-                    maybe_notify_admin_dead_outbox(
-                        bot,
-                        ctx,
-                        &delivery.id,
-                        delivery.chat_id,
-                        &err_str,
-                    )
-                    .await;
-                } else {
-                    let next_at =
-                        now_ms().saturating_add(delivery_retry_delay_ms(delivery.attempts));
-                    if let Err(mark_err) = storage.mark_delivery_failed(&delivery.id, next_at).await
-                    {
-                        tracing::warn!(delivery_id = %delivery.id, "mark_delivery_failed: {mark_err}");
-                    }
-                    tracing::warn!(
-                        chat_id = redact_chat_id_for_log(delivery.chat_id),
-                        delivery_id = %delivery.id,
-                        attempts = delivery.attempts + 1,
-                        "outbox retry failed: {err}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn has_waiting_players(window: &ActionWindow) -> bool {
-    match window.kind {
-        WindowKind::Action => window.slots.values().any(|s| {
-            matches!(
-                s,
-                PlayerSlotState::Pending | PlayerSlotState::ActionRecorded { ready: false, .. }
-            )
-        }),
-        WindowKind::Vote => window.slots.iter().any(|(u, s)| {
-            !matches!(s, PlayerSlotState::Paused { .. })
-                && window
-                    .vote
-                    .as_ref()
-                    .is_none_or(|v| !v.votes.contains_key(u))
-        }),
-    }
-}
-
-async fn send_deadline_reminders(bot: &TgBot, ctx: &Arc<BotContext>, now: u64) {
-    let storage = &ctx.coordinator.storage;
-    let windows = match storage
-        .list_windows_needing_reminder(now, REMINDER_HORIZON_MS)
-        .await
-    {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::warn!("list_windows_needing_reminder: {err}");
-            return;
-        }
-    };
-    for window in windows {
-        let Ok(Some(campaign)) = storage.get_campaign(&window.campaign_id).await else {
-            continue;
-        };
-        if !has_waiting_players(&window) {
-            let _ = storage
-                .mark_window_reminded(&window.campaign_id, &window.id)
-                .await;
-            continue;
-        }
-        let is_private = campaign.telegram_chat_id > 0;
-        let names = load_player_names(ctx, &campaign.id).await;
-        let waiting = format_waiting_summary(&window, &names, !is_private);
-        if waiting.is_empty() {
-            let _ = storage
-                .mark_window_reminded(&window.campaign_id, &window.id)
-                .await;
-            continue;
-        }
-        // Atomically flip `reminded_before_deadline` without overwriting concurrent slot updates.
-        match storage
-            .mark_window_reminded(&window.campaign_id, &window.id)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) | Err(_) => continue,
-        }
-        let target = ChatTarget::from_db(campaign.telegram_chat_id, campaign.telegram_thread_id);
-        let text = format!(
-            "<b>Напоминание о ходе ({}):</b> осталось {}.\n{waiting}",
-            kind_label(window.kind),
-            fmt_remaining(window.deadline_ms, now),
-        );
-        match send_text_html(bot, &ctx.metrics, target, &text, None).await {
-            Ok(sent) => {
-                schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
-            }
-            Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
-                let _ = storage
-                    .migrate_chat(campaign.telegram_chat_id, new_id.0)
-                    .await;
-                let migrated_target = ChatTarget::from_db(new_id.0, campaign.telegram_thread_id);
-                if let Ok(sent) =
-                    send_text_html(bot, &ctx.metrics, migrated_target, &text, None).await
-                {
-                    schedule_service_cleanup(bot, ctx, migrated_target.chat_id, sent.id).await;
-                }
-            }
-            Err(err) if is_chat_gone(&err) => {
-                let _ = storage.mark_chat_left(campaign.telegram_chat_id).await;
-            }
-            Err(err) => {
-                tracing::debug!(
-                    chat_id = redact_chat_id_for_log(campaign.telegram_chat_id),
-                    error = %err,
-                    "failed to send deadline reminder"
-                );
-            }
-        }
-    }
-}
-
-async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationToken) {
-    let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(SWEEP_INTERVAL_MS));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
-                tracing::info!("deadline_sweeper received shutdown signal");
-                return;
-            }
-            _ = ticker.tick() => {}
-        }
-        let t0 = Instant::now();
-        let now = now_ms();
-        ctx.metrics.record_sweeper_heartbeat();
-        let storage = &ctx.coordinator.storage;
-        if let Ok(pruned) = storage.prune_expired_callbacks(now).await
-            && pruned > 0
-        {
-            tracing::debug!("pruned ui callbacks: {pruned}");
-        }
-        let _ = storage
-            .prune_delivered_outbox(now.saturating_sub(OUTBOX_TOMBSTONE_TTL_MS))
-            .await;
-        retry_pending_deliveries(&bot, &ctx, now).await;
-
-        // Resolve expired windows BEFORE sending reminders so expired turns don't get a "0m left" ping.
-        let t_sweep = Instant::now();
-        match ctx.coordinator.sweep_expired_windows(now).await {
-            Ok(resolutions) if !resolutions.is_empty() => {
-                let count = f64::from(u32::try_from(resolutions.len()).unwrap_or(1).max(1));
-                let per_window_secs = t_sweep.elapsed().as_secs_f64() / count;
-                for res in &resolutions {
-                    ctx.metrics.record_sweeper_heartbeat();
-                    ctx.metrics.record_turn_resolution(per_window_secs);
-                    let Ok(Some(campaign)) = storage.get_campaign(&res.campaign_id).await else {
-                        continue;
-                    };
-                    let span = tracing::info_span!(
-                        "sweeper.deliver",
-                        chat_id = redact_chat_id_for_log(campaign.telegram_chat_id),
-                        campaign_id = %campaign.id.0,
-                        window_id = %res.window_id.0,
-                    );
-                    async {
-                        ctx.metrics.record_window_closed(WindowCloseLabel::Timeout);
-                        log_biz_event(
-                            "window_closed_timeout",
-                            campaign.telegram_chat_id,
-                            None,
-                            Some(&campaign.id.0),
-                            "sweeper resolved",
-                        );
-                        deliver_resolution_with_outbox(
-                            &bot,
-                            ChatTarget::from_db(
-                                campaign.telegram_chat_id,
-                                campaign.telegram_thread_id,
-                            ),
-                            &ctx,
-                            res,
-                        )
-                        .await;
-                    }
-                    .instrument(span)
-                    .await;
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                if err.is_billing_exhausted() {
-                    maybe_notify_admin_billing_exhausted(
-                        &bot,
-                        &ctx,
-                        ChatTarget::from_db(0, None),
-                        &err.to_string(),
-                    )
-                    .await;
-                }
-                tracing::warn!("sweep_expired_windows: {err}");
-            }
-        }
-
-        send_deadline_reminders(&bot, &ctx, now_ms()).await;
-        ctx.metrics.record_sweeper_tick(t0.elapsed().as_secs_f64());
-    }
-}
-
 pub fn handle_my_chat_member(
     bot: TgBot,
     update: ChatMemberUpdated,
@@ -5855,509 +3898,6 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
     let _ = tokio::time::timeout(Duration::from_secs(5), announce_handle).await;
 }
 
-fn scene_map(scenario: &ScenarioGraph, scene_id: Option<String>) -> Result<GridMap, String> {
-    let Some(scene) = scene_id.and_then(|id| scenario.scenes.get(&SceneId(id))) else {
-        return Err("Не удалось определить текущую сцену. Карта недоступна.".to_owned());
-    };
-
-    match (scenario.id.as_str(), scene.id.0.as_str()) {
-        ("ashen-dawn", "tavern") => Ok(GridMap::starter_tavern_plan()),
-        _ => Err("Для текущей сцены карта не подготовлена.".to_owned()),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn user_facing_copy_has_no_yo_or_em_dash() {
-        for text in [
-            WELCOME_GROUP,
-            WELCOME_PRIVATE,
-            GROUP_JOIN_WELCOME,
-            RULES_GUIDE,
-        ] {
-            assert!(!text.contains('ё'), "found 'ё' in copy: {text}");
-            assert!(!text.contains('Ё'), "found 'Ё' in copy: {text}");
-            assert!(!text.contains('—'), "found '—' in copy: {text}");
-        }
-        for quip in GENERATION_PROGRESS_QUIPS {
-            assert!(!quip.contains('ё'));
-            assert!(!quip.contains('—'));
-        }
-    }
-
-    #[test]
-    fn scene_map_shows_only_the_current_scene() {
-        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
-        let map = scene_map(&scenario, Some("tavern".to_owned())).unwrap();
-        assert_eq!((map.width, map.height), (12, 10));
-        assert_eq!(map.tokens(), []);
-
-        for id in ["west-arch", "ambush", "negotiation", "finale"] {
-            let msg = scene_map(&scenario, Some(id.to_owned())).unwrap_err();
-            assert_eq!(msg, "Для текущей сцены карта не подготовлена.");
-            assert!(!msg.contains("Засада"));
-        }
-        for id in [None, Some("unknown".to_owned())] {
-            assert_eq!(
-                scene_map(&scenario, id).unwrap_err(),
-                "Не удалось определить текущую сцену. Карта недоступна.",
-            );
-        }
-    }
-
-    #[test]
-    fn escape_html_escapes_required_chars() {
-        assert_eq!(escape_html("a & b < c > d"), "a &amp; b &lt; c &gt; d");
-    }
-
-    #[test]
-    fn format_hero_card_renders_class_conditions_stats_and_inventory() {
-        let mut sheet = dnd_rules::pregens::build_pregen(
-            PregenArchetype::Rogue,
-            dnd_domain::model::CharacterId("c-1".into()),
-            CampaignId("camp-1".into()),
-            UserId(1),
-        );
-        sheet.conditions.push(Condition::Poisoned);
-        let card = format_hero_card(&sheet);
-        assert!(card.starts_with("<b>Герой: "));
-        assert!(card.contains("Плут, ур. "));
-        assert!(card.contains("отравлен"));
-        assert!(card.contains("HP "));
-        assert!(card.contains("AC "));
-        assert!(card.contains("СИЛ "));
-        assert!(card.contains("ХАР "));
-        assert!(card.contains("Снаряжение: "));
-        assert!(!card.contains('ё'));
-        assert!(!card.contains('—'));
-    }
-
-    #[test]
-    fn chunk_respects_utf16_limit_and_preserves_html_tags() {
-        let emoji_text = "🎲".repeat(12); // 24 UTF-16 units
-        for chunk in chunk_message(&emoji_text, 10) {
-            assert!(utf16_len(&chunk) <= 10);
-        }
-        assert_eq!(chunk_message("", 5), Vec::<String>::new());
-
-        let md = format!(
-            "**Важный абзац** {}\n\n*Второй абзац* {}",
-            "слово ".repeat(400),
-            "текст ".repeat(400)
-        );
-        let chunks = render_dm_html_chunks(&md, 1000);
-        assert!(chunks.len() >= 2);
-        for chunk in chunks {
-            assert!(utf16_len(&chunk) <= 1000);
-            assert_eq!(chunk.matches("<b>").count(), chunk.matches("</b>").count());
-            assert_eq!(chunk.matches("<i>").count(), chunk.matches("</i>").count());
-        }
-    }
-
-    #[test]
-    fn render_dm_html_converts_markdown_and_escapes_html() {
-        assert_eq!(
-            render_dm_html("<script>alert(1)</script>"),
-            "&lt;script&gt;alert(1)&lt;/script&gt;"
-        );
-        assert_eq!(
-            render_dm_html("***\n**Эпилог**\n*Так завершается история.*"),
-            "\n<b>Эпилог</b>\n<i>Так завершается история.</i>"
-        );
-        assert_eq!(
-            render_dm_html("* пункт списка и `1d20+3` с **кодом**"),
-            "* пункт списка и <code>1d20+3</code> с <b>кодом</b>"
-        );
-        assert_eq!(
-            render_dm_html("незакрытый **жирный и *курсив"),
-            "незакрытый **жирный и *курсив"
-        );
-    }
-
-    #[test]
-    fn render_dm_html_converts_heading_lines_to_bold() {
-        assert_eq!(render_dm_html("### Эпилог"), "<b>Эпилог</b>");
-        assert_eq!(
-            render_dm_html("# Итог\n## Партия\n### Эпилог & финал"),
-            "<b>Итог</b>\n<b>Партия</b>\n<b>Эпилог &amp; финал</b>"
-        );
-        assert_eq!(
-            render_dm_html("## **Важное** заголовок"),
-            "<b>Важное заголовок</b>"
-        );
-    }
-
-    #[test]
-    fn transition_has_one_action_invitation_and_uses_rendered_player_intro() {
-        let next = ActionWindow {
-            id: WindowId("next".into()),
-            campaign_id: CampaignId("campaign".into()),
-            scene_id: "ambush".into(),
-            kind: WindowKind::Action,
-            status: dnd_domain::window::WindowStatus::Open,
-            opens_at_ms: 1_000,
-            deadline_ms: 2_000,
-            version: 1,
-            scoreboard_message_id: None,
-            slots: std::collections::BTreeMap::new(),
-            vote: None,
-            closing_started_at_ms: None,
-            resolve_attempts: 0,
-            next_retry_at_ms: None,
-            reminded_before_deadline: false,
-        };
-        let mut result = WindowResolution {
-            window_id: WindowId("closed".into()),
-            campaign_id: CampaignId("campaign".into()),
-            narration: "Вы сворачиваете под арку.\n**Что делаете?**".into(),
-            roll_summaries: Vec::new(),
-            next_scene_id: next.scene_id.clone(),
-            next_window: Some(next),
-            is_campaign_finished: false,
-            state_changes: Vec::new(),
-            next_scene_intro: Some("Впереди **ниша** & лестница.".into()),
-            summary: None,
-            outbox_delivery_id: None,
-            delivered_secrets: Vec::new(),
-            leveled_up_users: Vec::new(),
-            advanced_to_act: None,
-            turn_record_id: None,
-            next_scene_kind: None,
-            urgent_combat: false,
-            nearest_counter: None,
-        };
-        let text = format_resolution(&result);
-        assert!(text.contains("Вы сворачиваете под арку.\n\nВпереди <b>ниша</b> &amp; лестница."));
-        assert!(text.contains("<b>Итог хода</b>"));
-        assert!(!text.contains("Итог окна"));
-        assert_eq!(text.matches("Что делаете?").count(), 1);
-        assert!(!text.contains("Засада"));
-
-        result.next_window.as_mut().unwrap().kind = WindowKind::Vote;
-        assert!(!format_resolution(&result).contains("Что делаете?"));
-
-        result.next_window = None;
-        result.next_scene_intro = None;
-        result.is_campaign_finished = true;
-        assert!(!format_resolution(&result).contains("Что делаете?"));
-    }
-
-    #[test]
-    fn action_invitation_cleanup_keeps_npc_dialogue() {
-        let line = "Дозорный спрашивает: «Что делаете?»";
-        assert_eq!(without_turn_invitation(line), line);
-        assert_eq!(
-            without_turn_invitation("Дозорный опускает копье. Что делаешь?"),
-            "Дозорный опускает копье.",
-        );
-    }
-
-    #[test]
-    fn format_scoreboard_and_waiting_summary_for_vote_window() {
-        let names = HashMap::from([
-            (UserId(1), "Торин".to_string()),
-            (UserId(2), "Лира".to_string()),
-            (UserId(3), "Бран".to_string()),
-        ]);
-        let window = ActionWindow {
-            id: WindowId("w-vote".into()),
-            campaign_id: CampaignId("c1".into()),
-            scene_id: "crossroads".into(),
-            kind: WindowKind::Vote,
-            status: WindowStatus::Open,
-            opens_at_ms: 1_000,
-            deadline_ms: 2_000,
-            version: 1,
-            scoreboard_message_id: None,
-            slots: std::collections::BTreeMap::from([
-                (UserId(1), PlayerSlotState::Pending),
-                (UserId(2), PlayerSlotState::Pending),
-                (UserId(3), PlayerSlotState::Paused { missed_streak: 2 }),
-            ]),
-            vote: Some(dnd_domain::window::VoteWindowState {
-                prompt: "Куда идти?".into(),
-                options: vec![
-                    dnd_domain::window::VoteOption {
-                        id: "bridge".into(),
-                        label: "Мост".into(),
-                    },
-                    dnd_domain::window::VoteOption {
-                        id: "alley".into(),
-                        label: "Переулок".into(),
-                    },
-                ],
-                votes: std::collections::BTreeMap::from([(UserId(1), "bridge".to_string())]),
-                tie_breaker: dnd_domain::window::TieBreaker::CaptainThenRandom,
-                extended_once: false,
-                resolved_winner: None,
-            }),
-            closing_started_at_ms: None,
-            resolve_attempts: 0,
-            next_retry_at_ms: None,
-            reminded_before_deadline: false,
-        };
-
-        let board = format_scoreboard(&window, &names);
-        assert!(board.contains("Торин: проголосовал: Мост"));
-        assert!(board.contains("Лира: ждем голос"));
-        assert!(board.contains("Бран: на паузе (пропущено: 2)"));
-        assert!(board.contains("время вышло"));
-
-        let waiting_plain = format_waiting_summary(&window, &names, false);
-        assert_eq!(
-            waiting_plain,
-            "Проголосовали: Торин · Ждем: Лира · На паузе: Бран"
-        );
-        let waiting_ping = format_waiting_summary(&window, &names, true);
-        assert!(waiting_ping.contains("<a href=\"tg://user?id=2\">Лира</a>"));
-    }
-
-    #[test]
-    fn format_waiting_summary_for_multiplayer_action_window() {
-        let names = HashMap::from([
-            (UserId(1), "Торин".to_string()),
-            (UserId(2), "Лира".to_string()),
-            (UserId(3), "Бран".to_string()),
-        ]);
-        let window = ActionWindow {
-            id: WindowId("w-act".into()),
-            campaign_id: CampaignId("c1".into()),
-            scene_id: "tavern".into(),
-            kind: WindowKind::Action,
-            status: WindowStatus::Open,
-            opens_at_ms: 1_000,
-            deadline_ms: 2_000,
-            version: 1,
-            scoreboard_message_id: None,
-            slots: std::collections::BTreeMap::from([
-                (
-                    UserId(1),
-                    PlayerSlotState::ActionRecorded {
-                        text: "Осматриваю зал".into(),
-                        source_message_id: 1,
-                        action_rev: 1,
-                        stakes_message_id: None,
-                        stakes: None,
-                        confirmed: true,
-                        locked_roll: None,
-                        ready: true,
-                    },
-                ),
-                (
-                    UserId(2),
-                    PlayerSlotState::ActionRecorded {
-                        text: "Слушаю у двери".into(),
-                        source_message_id: 2,
-                        action_rev: 1,
-                        stakes_message_id: None,
-                        stakes: None,
-                        confirmed: false,
-                        locked_roll: None,
-                        ready: false,
-                    },
-                ),
-                (UserId(3), PlayerSlotState::Pending),
-            ]),
-            vote: None,
-            closing_started_at_ms: None,
-            resolve_attempts: 0,
-            next_retry_at_ms: None,
-            reminded_before_deadline: false,
-        };
-
-        let waiting = format_waiting_summary(&window, &names, false);
-        assert_eq!(waiting, "Готовы: Торин · Ждем: Лира, Бран");
-    }
-
-    #[test]
-    fn parse_join_archetype_recognizes_ru_and_en() {
-        assert_eq!(parse_join_archetype("воин"), Some(PregenArchetype::Fighter));
-        assert_eq!(parse_join_archetype("Маг"), Some(PregenArchetype::Wizard));
-        assert_eq!(parse_join_archetype("rogue"), Some(PregenArchetype::Rogue));
-        assert_eq!(parse_join_archetype("жрец"), Some(PregenArchetype::Cleric));
-        assert_eq!(parse_join_archetype("бард"), None);
-    }
-
-    #[test]
-    fn sanitize_donate_url_allows_only_http_and_https() {
-        assert_eq!(
-            sanitize_donate_url(Some(" https://boosty.to/ironscribe ".into())),
-            Some("https://boosty.to/ironscribe".into())
-        );
-        assert_eq!(
-            sanitize_donate_url(Some("javascript:alert(1)".into())),
-            None
-        );
-        assert_eq!(sanitize_donate_url(Some("   ".into())), None);
-        assert_eq!(sanitize_donate_url(None), None);
-    }
-
-    #[test]
-    fn format_billing_exhausted_html_includes_escaped_donate_link() {
-        let with_link =
-            format_billing_exhausted_html(Some("https://example.com/pay?a=1&b=2"), true);
-        assert!(with_link.contains("закончились средства"));
-        assert!(with_link.contains("https://example.com/pay?a=1&amp;b=2"));
-
-        let without_link_alert = format_billing_exhausted_html(None, true);
-        assert!(without_link_alert.contains("администратор уже уведомлен"));
-
-        let without_link_no_alert = format_billing_exhausted_html(None, false);
-        assert!(!without_link_no_alert.contains("администратор уже уведомлен"));
-    }
-
-    #[test]
-    fn nested_italic_bold_and_empty_rule_chunks_stay_valid_html() {
-        assert_eq!(
-            render_dm_html("*очень **важная** деталь*"),
-            "<i>очень <b>важная</b> деталь</i>"
-        );
-        // Standalone horizontal rule must not produce an empty Telegram message chunk.
-        assert_eq!(render_dm_html_chunks("---\n***", 100), Vec::<String>::new());
-        // Heavy escaping (`&` -> `&amp;`) must still respect max_utf16 and never tear tags.
-        let escaped_heavy = format!("**{}**", "&".repeat(60));
-        let chunks = render_dm_html_chunks(&escaped_heavy, 80);
-        assert_ne!(chunks.len(), 0);
-        for chunk in &chunks {
-            assert!(utf16_len(chunk) <= 80, "oversized chunk: {chunk}");
-            assert_ne!(chunk.trim(), "");
-            assert_eq!(chunk.matches("<b>").count(), chunk.matches("</b>").count());
-        }
-    }
-
-    #[test]
-    fn format_generation_progress_rotates_clean_quips() {
-        let first = format_generation_progress(0, 0);
-        let second = format_generation_progress(1, 0);
-        assert!(first.contains("Генерирую новое приключение..."));
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn command_names_match_telegram_spec() {
-        let names: Vec<String> = Command::bot_commands()
-            .into_iter()
-            .map(|c| c.command)
-            .collect();
-        for expected in [
-            "/paysupport",
-            "/terms",
-            "/donate",
-            "/byok",
-            "/refund",
-            "/rest",
-            "/tags",
-            "/brief",
-        ] {
-            assert!(
-                names.iter().any(|n| n == expected),
-                "missing command {expected} in {names:?}"
-            );
-        }
-        assert!(
-            !names.iter().any(|n| n == "/pay_support"),
-            "unexpected snake_case /pay_support in {names:?}"
-        );
-    }
-
-    #[test]
-    #[allow(clippy::type_complexity)]
-    fn dptree_endpoint_futures_are_heap_boxed() {
-        // Unboxed inner async fn futures must stay <= 64 KiB so debug builds never overflow worker stacks.
-        const MAX_INNER_FUTURE_BYTES: usize = 65_536;
-        fn size_of_future3<A, B, C, Fut>(_: fn(A, B, C) -> Fut) -> usize {
-            std::mem::size_of::<Fut>()
-        }
-        fn size_of_future4<A, B, C, D, Fut>(_: fn(A, B, C, D) -> Fut) -> usize {
-            std::mem::size_of::<Fut>()
-        }
-        fn size_of_future5<A, B, C, D, E, Fut>(_: fn(A, B, C, D, E) -> Fut) -> usize {
-            std::mem::size_of::<Fut>()
-        }
-        fn size_of_future6<A, B, C, D, E, F, Fut>(_: fn(A, B, C, D, E, F) -> Fut) -> usize {
-            std::mem::size_of::<Fut>()
-        }
-        fn size_of_future10<A, B, C, D, E, F, G, H, I, J, Fut>(
-            _: fn(A, B, C, D, E, F, G, H, I, J) -> Fut,
-        ) -> usize {
-            std::mem::size_of::<Fut>()
-        }
-
-        // Outer dptree endpoints must remain boxed pointers.
-        assert!(size_of_future4(handle_command) <= 32);
-        assert!(size_of_future3(handle_callback) <= 32);
-        assert!(size_of_future3(handle_reply_action) <= 32);
-        assert!(size_of_future3(handle_edited_action) <= 32);
-
-        let checks = [
-            (
-                "handle_command_inner",
-                size_of_future4(handle_command_inner),
-            ),
-            (
-                "cmd_info_and_settings",
-                size_of_future3(cmd_info_and_settings),
-            ),
-            ("cmd_new_oneshot", size_of_future3(cmd_new_oneshot)),
-            (
-                "cmd_monetization_and_tags",
-                size_of_future3(cmd_monetization_and_tags),
-            ),
-            ("cmd_campaign_party", size_of_future4(cmd_campaign_party)),
-            ("cmd_campaign_views", size_of_future4(cmd_campaign_views)),
-            (
-                "handle_callback_inner",
-                size_of_future3(handle_callback_inner),
-            ),
-            (
-                "handle_v012_callback",
-                size_of_future5(handle_v012_callback),
-            ),
-            (
-                "handle_ui_token_callback",
-                size_of_future6(handle_ui_token_callback),
-            ),
-            ("handle_action_inner", size_of_future4(handle_action_inner)),
-            (
-                "handle_byok_command",
-                size_of_future10(crate::v012::handle_byok_command),
-            ),
-        ];
-        for (name, bytes) in checks {
-            assert!(
-                bytes <= MAX_INNER_FUTURE_BYTES,
-                "unboxed async fn `{name}` future too large: {bytes} bytes (limit {MAX_INNER_FUTURE_BYTES})"
-            );
-        }
-    }
-
-    #[test]
-    fn v012_callback_alert_preserves_user_reason_and_sanitizes_internal_errors() {
-        assert_eq!(
-            v012_callback_alert(&EngineError::InvalidToolArgs(
-                "на следующий бросок уже действует преимущество".into(),
-            )),
-            "На следующий бросок уже действует преимущество"
-        );
-        assert_eq!(
-            v012_callback_alert(&EngineError::NotMember),
-            "Вы еще не в партии. Нажмите кнопку героя или введите /join."
-        );
-        let llm_msg = v012_callback_alert(&EngineError::Llm(
-            dnd_ai::provider::LlmError::InvalidResponse("secret stack trace".into()),
-        ));
-        assert!(!llm_msg.contains("secret stack trace"));
-        assert!(llm_msg.contains("ИИ-мастер"));
-        let storage_msg = v012_callback_alert(&EngineError::Storage(
-            dnd_storage::StorageError::VersionConflict {
-                campaign_id: "internal-row-id".into(),
-                stored: 2,
-                attempted: 1,
-            },
-        ));
-        assert!(!storage_msg.contains("internal-row-id"));
-    }
-}
+#[path = "bot_tests.rs"]
+mod tests;

@@ -3,7 +3,10 @@
 
 pub mod bot;
 pub mod cleanup;
+pub(crate) mod delivery;
+pub mod private_delivery;
 pub mod releases;
+pub(crate) mod render;
 pub mod short_post;
 pub mod target;
 pub mod v012;

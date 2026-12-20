@@ -1114,7 +1114,7 @@ pub async fn handle_details_callback(
             req = req.reply_markup(markup);
         }
         let t0 = std::time::Instant::now();
-        let res = req.send().await;
+        let res = req.unobserved().send().await;
         let elapsed = t0.elapsed().as_secs_f64();
         match res {
             Ok(sent) if sent.is_ephemeral() => {
@@ -1123,11 +1123,21 @@ pub async fn handle_details_callback(
                 return;
             }
             Ok(non_eph) => {
-                let _ = bot.delete_message(chat_id, non_eph.message_id).send().await;
+                if non_eph.message_id.0 > 0
+                    && let Err(del_err) = observe_tg(
+                        metrics,
+                        "deleteMessage",
+                        bot.delete_message(chat_id, non_eph.message_id).send(),
+                    )
+                    .await
+                {
+                    tracing::warn!(error = %del_err, "failed to delete unexpected non-ephemeral details message");
+                }
                 metrics.record_tg_api("sendEphemeralMessage", false, elapsed, false);
             }
-            Err(_) => {
-                metrics.record_tg_api("sendEphemeralMessage", false, elapsed, false);
+            Err(err) => {
+                let is_429 = matches!(err.request_error, teloxide::RequestError::RetryAfter(_));
+                metrics.record_tg_api("sendEphemeralMessage", false, elapsed, is_429);
             }
         }
     }
