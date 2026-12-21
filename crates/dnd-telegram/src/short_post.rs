@@ -980,11 +980,12 @@ fn check_group_details_access(
 
 /// Handle `dt:<record_id>:<page>` (open) and `dp:<record_id>:<page>` (paginate) callbacks
 /// with fresh access verification and zero LLM calls.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn handle_details_callback(
     bot: &TgBot,
     metrics: &Metrics,
     storage: &Arc<dyn Storage>,
+    ephemeral_panels: &crate::private_delivery::EphemeralPanelTracker,
     q: &CallbackQuery,
     payload: &str,
     bot_username: Option<&str>,
@@ -1105,6 +1106,40 @@ pub async fn handle_details_callback(
     if let Some(chat_id) = msg_chat_id
         && chat_id.0 < 0
     {
+        let panel_kind = crate::private_delivery::EphemeralPanelKind::Details(record.id.clone());
+        if is_page_turn
+            && let Some(eph_id) = ephemeral_panels.get(chat_id.0, q.from.id.0, &panel_kind)
+        {
+            let private_html = crate::private_delivery::PrivateHtml::new(page_html.clone());
+            match crate::private_delivery::try_edit_ephemeral_text(
+                bot,
+                metrics,
+                chat_id,
+                q.from.id.0,
+                eph_id,
+                &private_html,
+                kb.clone(),
+            )
+            .await
+            {
+                crate::private_delivery::EphemeralEditOutcome::Edited => {
+                    let _ = bot.answer_callback_query(q.id.clone()).send().await;
+                    return;
+                }
+                crate::private_delivery::EphemeralEditOutcome::Transient => {
+                    let _ = bot
+                        .answer_callback_query(q.id.clone())
+                        .text("Telegram временно ограничил обновления. Попробуйте через секунду.")
+                        .show_alert(false)
+                        .send()
+                        .await;
+                    return;
+                }
+                crate::private_delivery::EphemeralEditOutcome::Stale => {
+                    let _ = ephemeral_panels.take_if(chat_id.0, q.from.id.0, &panel_kind, eph_id);
+                }
+            }
+        }
         let params = EphemeralMessageParameters::for_callback_query(q.id.clone());
         let mut req = bot
             .send_ephemeral_message(params, page_html.clone())
@@ -1118,6 +1153,9 @@ pub async fn handle_details_callback(
         let elapsed = t0.elapsed().as_secs_f64();
         match res {
             Ok(sent) if sent.is_ephemeral() => {
+                if let Some(eph_id) = sent.ephemeral_message_id {
+                    ephemeral_panels.put(chat_id.0, q.from.id.0, panel_kind, eph_id);
+                }
                 metrics.record_tg_api("sendEphemeralMessage", true, elapsed, false);
                 let _ = bot.answer_callback_query(q.id.clone()).send().await;
                 return;

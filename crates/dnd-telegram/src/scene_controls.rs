@@ -16,11 +16,14 @@ use dnd_engine::scene_actions::{
     partition_scene_actions, validate_scene_action_click,
 };
 use teloxide::prelude::*;
-use teloxide::types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
+use teloxide::types::{
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
+};
 
 use crate::bot::{BotContext, schedule_service_cleanup};
 use crate::private_delivery::{
-    PrivateHtml, PublicFallbackHtml, send_ephemeral_with_public_fallback,
+    EphemeralEditOutcome, EphemeralPanelKind, PrivateHtml, PublicFallbackHtml,
+    send_ephemeral_with_public_fallback_tracked, try_delete_ephemeral, try_edit_ephemeral_text,
 };
 use crate::render::escape_html;
 use crate::target::{ChatTarget, send_text_html};
@@ -305,6 +308,12 @@ pub fn is_scene_control_callback(data: &str) -> bool {
         || data.starts_with(CB_PREFIX_SLOT_CANCEL)
 }
 
+fn is_dm_drawer(regular_msg: Option<&teloxide::types::Message>) -> bool {
+    regular_msg
+        .and_then(|m| m.text())
+        .is_some_and(|t| t.starts_with("Дополнительные действия") || t.starts_with("План отряда"))
+}
+
 async fn answer_toast(bot: &TgBot, ctx: &BotContext, q: &CallbackQuery, text: &str, alert: bool) {
     let _ = observe_tg(
         &ctx.metrics,
@@ -532,6 +541,43 @@ pub(crate) async fn handle_scene_callback(
     }
 
     if let Some(w_hash) = data.strip_prefix(CB_PREFIX_SCENE_BACK) {
+        let is_private_dm = target.chat_id.0 > 0 && campaign.telegram_chat_id == user.0;
+        if !is_private_dm && regular_msg.is_none() {
+            let uid_u64 = user.0.cast_unsigned();
+            if let Some(eph_id) =
+                ctx.ephemeral_panels
+                    .get(target.chat_id.0, uid_u64, &EphemeralPanelKind::SceneMenu)
+            {
+                if try_delete_ephemeral(bot, &ctx.metrics, target.chat_id, uid_u64, eph_id).await {
+                    let _ = ctx.ephemeral_panels.take_if(
+                        target.chat_id.0,
+                        uid_u64,
+                        &EphemeralPanelKind::SceneMenu,
+                        eph_id,
+                    );
+                    answer_toast(bot, ctx, q, "Меню закрыто.", false).await;
+                } else {
+                    answer_toast(
+                        bot,
+                        ctx,
+                        q,
+                        "Не удалось закрыть меню сейчас. Попробуйте еще раз.",
+                        false,
+                    )
+                    .await;
+                }
+                return;
+            }
+        } else if is_private_dm && is_dm_drawer(regular_msg) {
+            let _ = observe_tg(
+                &ctx.metrics,
+                "deleteMessage",
+                bot.delete_message(target.chat_id, msg.id()).send(),
+            )
+            .await;
+            answer_toast(bot, ctx, q, "Меню закрыто.", false).await;
+            return;
+        }
         let text = if w_hash == current_hash {
             "Закройте это меню и выберите действие на посте сцены."
         } else {
@@ -564,36 +610,123 @@ pub(crate) async fn handle_scene_callback(
             answer_toast(bot, ctx, q, "Вы не участвуете в текущей партии.", false).await;
             return;
         }
-        let _ = observe_tg(
-            &ctx.metrics,
-            "answerCallbackQuery",
-            bot.answer_callback_query(q.id.clone()).send(),
-        )
-        .await;
         let input = scene_input_from_state(&window, &characters);
         let actions = build_scene_actions(&input);
         let part = partition_scene_actions(input.urgent_defense_action, actions);
         let kb = build_personal_more_menu(&window.id.0, &part.more_menu, user);
         let html = "<b>Дополнительные действия</b>\nВыберите вариант или откройте план отряда.";
         if is_private_dm {
+            let _ = observe_tg(
+                &ctx.metrics,
+                "answerCallbackQuery",
+                bot.answer_callback_query(q.id.clone()).send(),
+            )
+            .await;
+            if is_dm_drawer(regular_msg) {
+                let edit_res = observe_tg(
+                    &ctx.metrics,
+                    "editMessageText",
+                    bot.edit_message_text(target.chat_id, msg.id(), html.to_string())
+                        .parse_mode(ParseMode::Html)
+                        .reply_markup(kb.clone())
+                        .send(),
+                )
+                .await;
+                if edit_res.is_ok() {
+                    return;
+                }
+            }
             let _ = send_text_html(bot, &ctx.metrics, target, html, Some(kb)).await;
         } else {
+            let uid_u64 = user.0.cast_unsigned();
             let private_html = PrivateHtml::new(html.to_string());
+            if regular_msg.is_none()
+                && let Some(eph_id) = ctx.ephemeral_panels.get(
+                    target.chat_id.0,
+                    uid_u64,
+                    &EphemeralPanelKind::SceneMenu,
+                )
+            {
+                match try_edit_ephemeral_text(
+                    bot,
+                    &ctx.metrics,
+                    target.chat_id,
+                    uid_u64,
+                    eph_id,
+                    &private_html,
+                    Some(kb.clone()),
+                )
+                .await
+                {
+                    EphemeralEditOutcome::Edited => {
+                        let _ = observe_tg(
+                            &ctx.metrics,
+                            "answerCallbackQuery",
+                            bot.answer_callback_query(q.id.clone()).send(),
+                        )
+                        .await;
+                        return;
+                    }
+                    EphemeralEditOutcome::Transient => {
+                        answer_toast(
+                            bot,
+                            ctx,
+                            q,
+                            "Telegram временно ограничил обновления. Попробуйте через секунду.",
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                    EphemeralEditOutcome::Stale => {
+                        let _ = ctx.ephemeral_panels.take_if(
+                            target.chat_id.0,
+                            uid_u64,
+                            &EphemeralPanelKind::SceneMenu,
+                            eph_id,
+                        );
+                    }
+                }
+            }
+            if regular_msg.is_some()
+                && let Some(old_eph) = ctx.ephemeral_panels.take(
+                    target.chat_id.0,
+                    uid_u64,
+                    &EphemeralPanelKind::SceneMenu,
+                )
+            {
+                let _ =
+                    try_delete_ephemeral(bot, &ctx.metrics, target.chat_id, uid_u64, old_eph).await;
+            }
+            let _ = observe_tg(
+                &ctx.metrics,
+                "answerCallbackQuery",
+                bot.answer_callback_query(q.id.clone()).send(),
+            )
+            .await;
             let fallback_html = PublicFallbackHtml::static_notice(
                 "Личное меню недоступно. Ответьте реплаем на пост сцены или используйте /status.",
             );
-            if let Some(fb_msg) = send_ephemeral_with_public_fallback(
+            let (fb_msg, sent_eph) = send_ephemeral_with_public_fallback_tracked(
                 bot,
                 &ctx.metrics,
                 target,
-                user.0.cast_unsigned(),
+                uid_u64,
                 &private_html,
                 &fallback_html,
                 kb,
                 InlineKeyboardMarkup::default(),
             )
-            .await
-            {
+            .await;
+            if let Some(new_eph) = sent_eph {
+                ctx.ephemeral_panels.put(
+                    target.chat_id.0,
+                    uid_u64,
+                    EphemeralPanelKind::SceneMenu,
+                    new_eph,
+                );
+            }
+            if let Some(fb_msg) = fb_msg {
                 schedule_service_cleanup(bot, ctx, target.chat_id, fb_msg).await;
             }
         }
@@ -616,36 +749,126 @@ pub(crate) async fn handle_scene_callback(
             answer_toast(bot, ctx, q, "Вы не участвуете в текущей партии.", false).await;
             return;
         }
-        let _ = observe_tg(
-            &ctx.metrics,
-            "answerCallbackQuery",
-            bot.answer_callback_query(q.id.clone()).send(),
-        )
-        .await;
         let plan_html = render_party_plan_html(&window, &characters);
-        let back_kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-            "Назад",
-            format!("{CB_PREFIX_SCENE_BACK}{current_hash}"),
-        )]]);
+        let plan_kb = InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("Еще", format!("{CB_PREFIX_SCENE_MORE}{current_hash}")),
+            InlineKeyboardButton::callback(
+                "Назад",
+                format!("{CB_PREFIX_SCENE_BACK}{current_hash}"),
+            ),
+        ]]);
         if is_private_dm {
-            let _ = send_text_html(bot, &ctx.metrics, target, &plan_html, Some(back_kb)).await;
+            let _ = observe_tg(
+                &ctx.metrics,
+                "answerCallbackQuery",
+                bot.answer_callback_query(q.id.clone()).send(),
+            )
+            .await;
+            if is_dm_drawer(regular_msg) {
+                let edit_res = observe_tg(
+                    &ctx.metrics,
+                    "editMessageText",
+                    bot.edit_message_text(target.chat_id, msg.id(), plan_html.clone())
+                        .parse_mode(ParseMode::Html)
+                        .reply_markup(plan_kb.clone())
+                        .send(),
+                )
+                .await;
+                if edit_res.is_ok() {
+                    return;
+                }
+            }
+            let _ = send_text_html(bot, &ctx.metrics, target, &plan_html, Some(plan_kb)).await;
         } else {
+            let uid_u64 = user.0.cast_unsigned();
             let private_html = PrivateHtml::new(plan_html);
+            if regular_msg.is_none()
+                && let Some(eph_id) = ctx.ephemeral_panels.get(
+                    target.chat_id.0,
+                    uid_u64,
+                    &EphemeralPanelKind::SceneMenu,
+                )
+            {
+                match try_edit_ephemeral_text(
+                    bot,
+                    &ctx.metrics,
+                    target.chat_id,
+                    uid_u64,
+                    eph_id,
+                    &private_html,
+                    Some(plan_kb.clone()),
+                )
+                .await
+                {
+                    EphemeralEditOutcome::Edited => {
+                        let _ = observe_tg(
+                            &ctx.metrics,
+                            "answerCallbackQuery",
+                            bot.answer_callback_query(q.id.clone()).send(),
+                        )
+                        .await;
+                        return;
+                    }
+                    EphemeralEditOutcome::Transient => {
+                        answer_toast(
+                            bot,
+                            ctx,
+                            q,
+                            "Telegram временно ограничил обновления. Попробуйте через секунду.",
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                    EphemeralEditOutcome::Stale => {
+                        let _ = ctx.ephemeral_panels.take_if(
+                            target.chat_id.0,
+                            uid_u64,
+                            &EphemeralPanelKind::SceneMenu,
+                            eph_id,
+                        );
+                    }
+                }
+            }
+            if regular_msg.is_some()
+                && let Some(old_eph) = ctx.ephemeral_panels.take(
+                    target.chat_id.0,
+                    uid_u64,
+                    &EphemeralPanelKind::SceneMenu,
+                )
+            {
+                let _ =
+                    try_delete_ephemeral(bot, &ctx.metrics, target.chat_id, uid_u64, old_eph).await;
+            }
+            let _ = observe_tg(
+                &ctx.metrics,
+                "answerCallbackQuery",
+                bot.answer_callback_query(q.id.clone()).send(),
+            )
+            .await;
             let fallback_html = PublicFallbackHtml::static_notice(
                 "План отряда доступен в личном меню или по команде /status.",
             );
-            if let Some(fb_msg) = send_ephemeral_with_public_fallback(
+            let (fb_msg, sent_eph) = send_ephemeral_with_public_fallback_tracked(
                 bot,
                 &ctx.metrics,
                 target,
-                user.0.cast_unsigned(),
+                uid_u64,
                 &private_html,
                 &fallback_html,
-                back_kb,
+                plan_kb,
                 InlineKeyboardMarkup::default(),
             )
-            .await
-            {
+            .await;
+            if let Some(new_eph) = sent_eph {
+                ctx.ephemeral_panels.put(
+                    target.chat_id.0,
+                    uid_u64,
+                    EphemeralPanelKind::SceneMenu,
+                    new_eph,
+                );
+            }
+            if let Some(fb_msg) = fb_msg {
                 schedule_service_cleanup(bot, ctx, target.chat_id, fb_msg).await;
             }
         }

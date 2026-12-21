@@ -4,6 +4,18 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.3] - 2026-12-21
+
+### Для пользователей
+
+- Перелистывание «Подробностей» в группах и переходы между «Еще», «Планом отряда» и «Назад» теперь редактируют или закрывают одно скрытое сообщение на месте (Bot API 10.5 `editEphemeralMessageText` и `deleteEphemeralMessage`) вместо отправки новых сообщений. В личных чатах меню «Еще» и «План отряда» также редактируются и закрываются на месте без перезаписи поста сцены.
+
+### Added
+
+- Bounded FIFO `EphemeralPanelTracker` (`EphemeralPanelKind::{Details(record_id), SceneMenu}`, compare-and-remove `take_if`), `EphemeralEditOutcome::{Edited, Stale, Transient}`, `try_edit_ephemeral_text`, `try_delete_ephemeral`, and `send_ephemeral_with_public_fallback_tracked` in `crates/dnd-telegram/src/private_delivery.rs` (`tg-raw v0.3.0`).
+- Static `MetricsRawObserver` method labels for `editEphemeralMessageText`, `editEphemeralMessageCaption`, `editEphemeralMessageReplyMarkup`, and `deleteEphemeralMessage`.
+- `Opus 5.5` review fixes: unified `is_dm_drawer` guard preventing `sp:` from overwriting the main scene card, `record_id`-scoped `Details` tracking, `take_if` race prevention, `429`/transient handling without dropping tracked IDs or spamming fallback posts, and cleanup of replaced group ephemeral panels.
+
 ## [0.14.2] - 2026-12-21
 
 ### Для пользователей
