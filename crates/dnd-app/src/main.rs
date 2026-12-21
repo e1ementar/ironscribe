@@ -120,6 +120,15 @@ struct Cli {
     )]
     short_delivery_enabled: bool,
 
+    /// Comma-separated Telegram group IDs that opt into illustrated opening posts.
+    #[arg(
+        long,
+        env = "ILLUSTRATED_CHAT_IDS",
+        value_delimiter = ',',
+        allow_hyphen_values = true
+    )]
+    illustrated_chat_ids: Vec<i64>,
+
     /// Enable opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` with automatic HTML fallback
     #[arg(
         long,
@@ -1630,6 +1639,7 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
             .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
             .with_monetization(monetization)
             .with_short_delivery_enabled(cli.short_delivery_enabled)
+            .with_illustrated_chats(cli.illustrated_chat_ids)
             .with_rich_messages_enabled(cli.rich_messages_enabled),
     );
 

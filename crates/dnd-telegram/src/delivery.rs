@@ -56,6 +56,83 @@ pub(crate) async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> 
             .map_or(true, |s| s.short_delivery_enabled)
 }
 
+async fn send_short_start(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    is_private: bool,
+    keyboard: InlineKeyboardMarkup,
+) -> ResponseResult<()> {
+    let player_intro = ctx
+        .coordinator
+        .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+        .await
+        .map(|(_, intro)| intro)
+        .unwrap_or_default();
+    let post = crate::short_post::render_short_start_with_tone(
+        &campaign.name,
+        &player_intro,
+        window.deadline_ms,
+        is_private,
+        campaign.settings.tone,
+    );
+    let detail = format!(
+        "kind={} prose_words={} visible_chars={} has_journal={}",
+        post.kind.as_str(),
+        post.prose_words,
+        post.visible_chars,
+        post.journal_html.is_some()
+    );
+    dnd_telemetry::log_biz_event(
+        "short_post_rendered",
+        target.chat_id.0,
+        None,
+        Some(&campaign.id.0),
+        &detail,
+    );
+    let mut combined_keyboard = keyboard;
+    if window.status == dnd_domain::window::WindowStatus::Open
+        && window.kind == dnd_domain::window::WindowKind::Action
+    {
+        let w_hash = crate::scene_controls::window_short_hash(&window.id.0);
+        if combined_keyboard.inline_keyboard.len() < 3 {
+            combined_keyboard.inline_keyboard.push(vec![
+                InlineKeyboardButton::callback(
+                    "Свой ход ↩",
+                    format!("{}{w_hash}", crate::CB_PREFIX_SCENE_FREE),
+                ),
+                InlineKeyboardButton::callback(
+                    "Еще",
+                    format!("{}{w_hash}", crate::CB_PREFIX_SCENE_MORE),
+                ),
+            ]);
+        }
+    }
+    let sent = send_text_html(
+        bot,
+        &ctx.metrics,
+        target,
+        &post.main_html,
+        Some(combined_keyboard.clone()),
+    )
+    .await?;
+    record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id).await;
+    if !is_private {
+        crate::illustrations::decorate_opening(
+            ctx,
+            bot,
+            &sent,
+            &post,
+            combined_keyboard,
+            &player_intro,
+        )
+        .await;
+    }
+    Ok(())
+}
+
 pub(crate) async fn send_started_oneshot(
     bot: &TgBot,
     target: ChatTarget,
@@ -71,62 +148,7 @@ pub(crate) async fn send_started_oneshot(
         Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
     };
     if is_short_delivery_active(ctx, target.chat_id.0).await {
-        let player_intro = ctx
-            .coordinator
-            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
-            .await
-            .map(|(_, intro)| intro)
-            .unwrap_or_default();
-        let post = crate::short_post::render_short_start_with_tone(
-            &campaign.name,
-            &player_intro,
-            window.deadline_ms,
-            is_private,
-            campaign.settings.tone,
-        );
-        let detail = format!(
-            "kind={} prose_words={} visible_chars={} has_journal={}",
-            post.kind.as_str(),
-            post.prose_words,
-            post.visible_chars,
-            post.journal_html.is_some()
-        );
-        dnd_telemetry::log_biz_event(
-            "short_post_rendered",
-            target.chat_id.0,
-            None,
-            Some(&campaign.id.0),
-            &detail,
-        );
-        let mut combined_keyboard = keyboard;
-        if window.status == dnd_domain::window::WindowStatus::Open
-            && window.kind == dnd_domain::window::WindowKind::Action
-        {
-            let w_hash = crate::scene_controls::window_short_hash(&window.id.0);
-            if combined_keyboard.inline_keyboard.len() < 3 {
-                combined_keyboard.inline_keyboard.push(vec![
-                    InlineKeyboardButton::callback(
-                        "Свой ход ↩",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_FREE),
-                    ),
-                    InlineKeyboardButton::callback(
-                        "Еще",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_MORE),
-                    ),
-                ]);
-            }
-        }
-        let sent = send_text_html(
-            bot,
-            &ctx.metrics,
-            target,
-            &post.main_html,
-            Some(combined_keyboard),
-        )
-        .await?;
-        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
-            .await;
-        return Ok(());
+        return send_short_start(bot, target, ctx, campaign, window, is_private, keyboard).await;
     }
     let mut blocks = vec![format!(
         "<b>Приключение «{}» началось.</b>",
