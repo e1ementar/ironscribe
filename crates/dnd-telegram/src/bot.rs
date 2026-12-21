@@ -225,7 +225,7 @@ pub struct BotContext {
     pub monetization: crate::v012::MonetizationConfig,
     /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
     pub short_delivery_enabled: bool,
-    pub(crate) opening_covers: crate::illustrations::OpeningCovers,
+    pub(crate) illustrations: crate::illustrations::IllustrationCatalog,
     /// Opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` (`RICH_MESSAGES_ENABLED`).
     pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
@@ -251,7 +251,7 @@ impl BotContext {
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
-            opening_covers: crate::illustrations::OpeningCovers::default(),
+            illustrations: crate::illustrations::IllustrationCatalog::default(),
             rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
@@ -266,7 +266,7 @@ impl BotContext {
 
     #[must_use]
     pub fn with_illustrated_chats(mut self, chats: Vec<i64>) -> Self {
-        self.opening_covers.chats = chats.into_iter().collect();
+        self.illustrations.chats = chats.into_iter().collect();
         self
     }
 

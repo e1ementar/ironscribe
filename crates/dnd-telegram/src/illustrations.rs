@@ -5,6 +5,8 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use dnd_domain::window::WindowStatus;
+use dnd_engine::WindowResolution;
 use teloxide::prelude::*;
 use teloxide::types::{
     FileId, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, ParseMode,
@@ -21,6 +23,7 @@ const COVER_TIMEOUT: Duration = Duration::from_secs(2);
 enum Cover {
     HarborTavern,
     FantasyRoad,
+    StoneArch,
 }
 
 impl Cover {
@@ -37,6 +40,14 @@ impl Cover {
         }
     }
 
+    fn for_scene_intro(public_intro: &str) -> Option<Self> {
+        let intro = public_intro.to_lowercase().replace('ё', "е");
+        ["арк", "развилк", "темн", "ход", "мост"]
+            .iter()
+            .all(|word| intro.contains(word))
+            .then_some(Self::StoneArch)
+    }
+
     fn upload(self) -> InputFile {
         let (name, bytes): (_, &'static [u8]) = match self {
             Self::HarborTavern => (
@@ -47,19 +58,23 @@ impl Cover {
                 "fantasy-road-v1.jpg",
                 include_bytes!("../assets/illustrations/fantasy-road-v1.jpg"),
             ),
+            Self::StoneArch => (
+                "stone-arch-fork-v1.jpg",
+                include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg"),
+            ),
         };
         InputFile::memory(bytes).file_name(name)
     }
 }
 
 #[derive(Default)]
-pub(crate) struct OpeningCovers {
+pub(crate) struct IllustrationCatalog {
     pub(crate) chats: HashSet<i64>,
     // Telegram scopes a file_id to one bot. The asset version is fixed for this process.
     files: Mutex<HashMap<(u64, Cover), FileId>>,
 }
 
-impl OpeningCovers {
+impl IllustrationCatalog {
     async fn apply<F, Fut>(&self, bot: u64, cover: Cover, mut edit: F)
     where
         F: FnMut(InputFile) -> Fut,
@@ -108,17 +123,64 @@ pub(crate) async fn decorate_opening(
     keyboard: InlineKeyboardMarkup,
     public_intro: &str,
 ) {
-    if !ctx.opening_covers.chats.contains(&sent.chat.id.0) {
+    if let Some(caption) = post.opening_caption() {
+        decorate(
+            ctx,
+            bot,
+            sent,
+            caption,
+            keyboard,
+            Cover::for_opening(public_intro),
+        )
+        .await;
+    }
+}
+
+pub(crate) async fn decorate_scene_entry(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    post: &RenderedShortPost,
+    keyboard: InlineKeyboardMarkup,
+    resolution: &WindowResolution,
+) {
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) || resolution.is_campaign_finished {
         return;
     }
-    let Some(caption) = post.opening_caption() else {
+    if let Some(caption) = post.scene_caption()
+        && let Some(cover) = resolution
+            .next_scene_intro
+            .as_deref()
+            .and_then(Cover::for_scene_intro)
+        && let Some(next) = &resolution.next_window
+        && let Ok(Some(active)) = ctx
+            .coordinator
+            .storage
+            .get_open_window(&next.campaign_id)
+            .await
+        && active.id == next.id
+        && active.status == WindowStatus::Open
+    {
+        decorate(ctx, bot, sent, caption, keyboard, cover).await;
+    }
+}
+
+async fn decorate(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    caption: &str,
+    keyboard: InlineKeyboardMarkup,
+    cover: Cover,
+) {
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
         return;
-    };
+    }
     let Some(bot_id) = ctx.bot_id() else {
         return;
     };
-    ctx.opening_covers
-        .apply(bot_id.0, Cover::for_opening(public_intro), |file| {
+    ctx.illustrations
+        .apply(bot_id.0, cover, |file| {
             let photo = InputMediaPhoto::new(file)
                 .caption(caption)
                 .parse_mode(ParseMode::Html)
@@ -142,6 +204,22 @@ mod tests {
     use std::{collections::VecDeque, future::ready};
 
     #[test]
+    fn a_fork_illustration_matches_only_public_features() {
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let scene = &scenario.scenes[&dnd_domain::scenario::SceneId("west-arch".into())];
+        assert_eq!(
+            Cover::for_scene_intro(&scene.player_intro),
+            Some(Cover::StoneArch)
+        );
+        assert_eq!(
+            Cover::for_scene_intro("Под каменной аркой развилка. Внизу тёмный ход, справа мост."),
+            Some(Cover::StoneArch),
+        );
+        assert_eq!(Cover::for_scene_intro("Герои увидели мост в долине."), None);
+        assert_eq!(Cover::for_scene_intro(""), None);
+    }
+
+    #[test]
     fn cover_and_caption_use_only_the_rendered_opening() {
         let intro = "За окном ливень. У камина спорят о пропавших учениках.";
         assert_eq!(Cover::for_opening(intro), Cover::HarborTavern);
@@ -158,7 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_uses_current_bot_and_reuploads_a_rejected_id_once() {
-        let catalog = OpeningCovers::default();
+        let catalog = IllustrationCatalog::default();
         let mut requests = Vec::new();
         let photo = |id: &str| {
             serde_json::from_value(json!({

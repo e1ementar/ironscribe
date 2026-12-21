@@ -108,8 +108,22 @@ pub struct RenderedShortPost {
 
 impl RenderedShortPost {
     pub(crate) fn opening_caption(&self) -> Option<&str> {
-        (self.kind == ShortPostKind::Start
-            && self.prose_words <= self.kind.prose_word_budget()
+        (self.kind == ShortPostKind::Start)
+            .then(|| self.photo_caption())
+            .flatten()
+    }
+
+    pub(crate) fn scene_caption(&self) -> Option<&str> {
+        matches!(
+            self.kind,
+            ShortPostKind::LocationEntry | ShortPostKind::Vote
+        )
+        .then(|| self.photo_caption())
+        .flatten()
+    }
+
+    fn photo_caption(&self) -> Option<&str> {
+        (self.prose_words <= self.kind.prose_word_budget()
             && self.visible_chars <= self.kind.visible_char_budget()
             && decode_visible_text(&self.main_html).encode_utf16().count() <= 1024)
             .then_some(self.main_html.as_str())
@@ -1343,6 +1357,39 @@ mod tests {
         assert!(!text.contains('Ё'), "unexpected Ё in: {text}");
         assert!(!text.contains('—'), "unexpected em dash in: {text}");
         assert!(!text.contains('\u{202f}'), "unexpected U+202F in: {text}");
+    }
+
+    #[test]
+    fn illustrated_vote_keeps_both_routes_and_rejects_an_oversized_caption() {
+        let mut res = base_resolution();
+        res.next_scene_intro =
+            Some("Под западной аркой развилка. Слева темный ход, справа мост.".into());
+        res.next_window = Some(sample_window(
+            WindowKind::Vote,
+            Some(VoteWindowState {
+                prompt: "Куда идти?".into(),
+                options: vec![
+                    VoteOption {
+                        id: "passage".into(),
+                        label: "Темный ход".into(),
+                    },
+                    VoteOption {
+                        id: "bridge".into(),
+                        label: "Мост".into(),
+                    },
+                ],
+                votes: BTreeMap::new(),
+                tie_breaker: TieBreaker::CaptainThenRandom,
+                extended_once: false,
+                resolved_winner: None,
+            }),
+        ));
+        let mut post = render_short_resolution(&res, false);
+        let caption = post.scene_caption().expect("vote fits as a caption");
+        assert!(caption.contains("Темный ход / Мост"));
+        assert!(caption.contains("При равенстве"));
+        post.main_html = "🎲".repeat(513);
+        assert!(post.scene_caption().is_none());
     }
 
     #[test]

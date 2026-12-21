@@ -2254,6 +2254,17 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
+    async fn mark_first_delivery_part(&self, id: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pending_deliveries SET sent_parts = 1
+              WHERE id = ?1 AND status = 'pending' AND sent_parts = 0",
+        )
+        .bind(id)
+        .execute(&self.writer)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
         sqlx::query(
             "UPDATE pending_deliveries
@@ -3583,6 +3594,27 @@ mod tests {
             storage.list_chats_needing_changelog("0.4.0").await.unwrap(),
             Vec::<(i64, Option<i32>)>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn first_card_can_only_be_marked_once_even_on_retry() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-photo-outbox", 6007);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        crate::assert_initial_delivery_part_survives_retry(
+            &storage,
+            &PendingDelivery {
+                id: "scene-photo-cas".into(),
+                campaign_id: campaign.id.clone(),
+                chat_id: 6007,
+                thread_id: None,
+                payload_json: serde_json::json!({}),
+                attempts: 0,
+                next_attempt_at_ms: 100,
+                sent_parts: 0,
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
