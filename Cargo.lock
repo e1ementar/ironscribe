@@ -794,6 +794,7 @@ dependencies = [
  "chrono",
  "dnd-ai",
  "dnd-domain",
+ "dnd-map",
  "dnd-rules",
  "dnd-storage",
  "rand 0.10.5",

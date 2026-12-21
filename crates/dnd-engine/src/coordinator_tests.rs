@@ -1105,14 +1105,38 @@ async fn empty_route_vote_keeps_the_party_at_the_fork() {
     let next = result.next_window.unwrap();
     assert_eq!(next.scene_id, "west-arch");
     assert_eq!(next.kind, WindowKind::Vote);
-    assert!(next.vote.unwrap().votes.is_empty());
+    assert!(next.vote.as_ref().unwrap().votes.is_empty());
+    let before = coordinator
+        .storage
+        .get_latest_episode_summary(&campaign.id)
+        .await
+        .unwrap();
+    assert!(
+        before
+            .as_ref()
+            .is_none_or(|summary| summary.entries.is_empty())
+    );
+    let repeated = coordinator
+        .sweep_expired_windows(next.deadline_ms)
+        .await
+        .unwrap();
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0].next_scene_id, "west-arch");
+    assert!(repeated[0].next_window.is_none());
+    assert_eq!(
+        coordinator
+            .storage
+            .get_latest_episode_summary(&campaign.id)
+            .await
+            .unwrap(),
+        before
+    );
     assert!(llm.recorded_requests().is_empty());
 }
 
-/// Live-LLM end-to-end smoke test (no Telegram, no Docker, no prod users).
-/// Run via: `./scripts/smoke-llm.sh`
+/// Legacy one-player smoke test. Use `scripts/playtest.py` for full party reports.
 #[tokio::test]
-#[ignore = "calls live LLM endpoint; run via scripts/smoke-llm.sh"]
+#[ignore = "calls a live LLM endpoint"]
 async fn live_llm_oneshot_smoke() {
     let api_key = std::env::var("LLM_API_KEY").expect("LLM_API_KEY must be set");
     let base_url = std::env::var("LLM_BASE_URL").unwrap_or_else(|_| {
