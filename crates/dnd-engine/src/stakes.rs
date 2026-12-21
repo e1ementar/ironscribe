@@ -50,7 +50,12 @@ pub(crate) fn propose_stakes_tool() -> ToolDefinition {
                     "description": "true если это спасбросок (сопротивление яду, ловушке, страху, заклинанию)"
                 },
                 "difficulty_label": { "type": ["string", "null"] },
-                "dc": { "type": ["integer", "null"] },
+                "dc": {
+                    "type": ["integer", "null"],
+                    "minimum": 8,
+                    "maximum": 19,
+                    "description": "Конкретный DC 8..19 по реальной сложности (8-10 легкая, 11-12 умеренная, 13-14 средняя, 15-16 сложная, 17-19 очень сложная). Не ставь 13 по умолчанию на каждое действие; для тривиального исхода или уже сломленного NPC верни null."
+                },
                 "leverage": {
                     "type": ["object", "null"],
                     "description": "Опциональный бонус от предмета, кода или улики из инвентаря/памяти отряда",
@@ -319,8 +324,9 @@ pub(crate) fn parse_dc_value(val: Option<&Value>) -> Option<u8> {
 pub(crate) const fn dc_difficulty_label_ru(dc: u8) -> &'static str {
     match dc {
         0..=10 => "Легкая",
-        11..=13 => "Средняя",
-        14..=16 => "Сложная",
+        11..=12 => "Умеренная",
+        13..=14 => "Средняя",
+        15..=16 => "Сложная",
         _ => "Очень сложная",
     }
 }
@@ -566,5 +572,24 @@ pub(crate) fn parse_stakes(
         leverage_hook_id,
         is_save,
         chosen_branch: StakesChoice::RiskyRoll,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_difficulty_labels_cover_all_five_bands() {
+        assert_eq!(dc_difficulty_label_ru(8), "Легкая");
+        assert_eq!(dc_difficulty_label_ru(10), "Легкая");
+        assert_eq!(dc_difficulty_label_ru(11), "Умеренная");
+        assert_eq!(dc_difficulty_label_ru(12), "Умеренная");
+        assert_eq!(dc_difficulty_label_ru(13), "Средняя");
+        assert_eq!(dc_difficulty_label_ru(14), "Средняя");
+        assert_eq!(dc_difficulty_label_ru(15), "Сложная");
+        assert_eq!(dc_difficulty_label_ru(16), "Сложная");
+        assert_eq!(dc_difficulty_label_ru(17), "Очень сложная");
+        assert_eq!(dc_difficulty_label_ru(20), "Очень сложная");
     }
 }
