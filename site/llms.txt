@@ -1,6 +1,6 @@
 # Ironscribe
 
-> Open-source self-hosted AI Dungeon Master Telegram bot for async D&D 5e groups, written in Rust (edition 2024) by Alexander Goncharov (websanya). Combines an OpenAI-compatible LLM narrator with a deterministic Rust dice, rules, turn-window, and 2D PNG battlemap engine.
+> Ironscribe is an open-source Telegram bot for asynchronous D&D 5e games by Alexander Goncharov (websanya). Groups can host it on their own server. An AI Dungeon Master narrates scenes while a Rust engine rolls the dice, applies the rules, tracks turns and draws battle maps.
 
 ### Disambiguation
 

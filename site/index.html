@@ -6,8 +6,8 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
   <meta name="color-scheme" content="dark light">
   <meta id="meta-theme-color" name="theme-color" content="#12100e">
-  <title>Ironscribe, open-source Rust AI Dungeon Master for Telegram</title>
-  <meta name="description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for Telegram groups. Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps.">
+  <title>Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master</title>
+  <meta name="description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
   <link rel="canonical" href="https://websanya.github.io/ironscribe/">
   <link rel="alternate" hreflang="en" href="https://websanya.github.io/ironscribe/">
   <link rel="alternate" hreflang="ru" href="https://websanya.github.io/ironscribe/ru/">
@@ -23,8 +23,8 @@
   <link rel="preload" as="image" href="assets/hero.webp" fetchpriority="high">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ironscribe">
-  <meta property="og:title" content="Ironscribe, open-source Rust AI Dungeon Master for Telegram">
-  <meta property="og:description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for Telegram groups. Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps.">
+  <meta property="og:title" content="Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master">
+  <meta property="og:description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
   <meta property="og:url" content="https://websanya.github.io/ironscribe/">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="ru_RU">
@@ -34,8 +34,8 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Ironscribe, open-source Rust AI Dungeon Master for Telegram">
-  <meta name="twitter:description" content="Self-hosted D&amp;D 5e AI Dungeon Master bot in Rust for Telegram groups. Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps.">
+  <meta name="twitter:title" content="Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master">
+  <meta name="twitter:description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
   <meta name="twitter:image" content="https://websanya.github.io/ironscribe/og-image.png">
   <meta name="twitter:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
   <script src="theme-init.js"></script>
@@ -68,7 +68,7 @@
       ],
       "@id": "https://websanya.github.io/ironscribe/#software",
       "name": "Ironscribe",
-      "description": "Self-hosted D&D 5e AI Dungeon Master bot in Rust for Telegram groups. Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps.",
+      "description": "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.",
       "url": "https://websanya.github.io/ironscribe/",
       "codeRepository": "https://github.com/websanya/ironscribe",
       "programmingLanguage": "Rust",
@@ -87,7 +87,7 @@
         "https://websanya.github.io/ironscribe/assets/tavern-map.png"
       ],
       "featureList": [
-        "Deterministic Rust dice and combat",
+        "Dice rolls and combat in Rust",
         "Stakes before you roll",
         "Class kits, rest, and 3-act arcs",
         "Bot API 10.5 UX and calm windows",
@@ -107,8 +107,8 @@
       "@type": "WebPage",
       "@id": "https://websanya.github.io/ironscribe/#webpage",
       "url": "https://websanya.github.io/ironscribe/",
-      "name": "Ironscribe, open-source Rust AI Dungeon Master for Telegram",
-      "description": "Self-hosted D&D 5e AI Dungeon Master bot in Rust for Telegram groups. Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps.",
+      "name": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
+      "description": "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.",
       "inLanguage": "en-US",
       "isPartOf": {
         "@id": "https://websanya.github.io/#website"
@@ -161,8 +161,8 @@
       <div class="container hero-grid">
         <div>
           <span class="eyebrow">v0.14.4 · Rust 2024 · MIT / Apache-2.0</span>
-          <h1>Honest dice and calm turn windows for Telegram D&amp;D</h1>
-          <p class="lead">Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.</p>
+          <h1>Ironscribe, a Telegram bot for D&amp;D 5e</h1>
+          <p class="lead">Your group can play even when everyone is online at different times. An AI Dungeon Master narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns.</p>
           <div class="cta-row">
             <a class="btn btn-primary" href="#install">Deploy with Docker</a>
             <a class="btn btn-secondary" href="https://github.com/websanya/ironscribe">View source on GitHub</a>
@@ -185,7 +185,7 @@
         <p class="section-intro">Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.</p>
         <div class="cards-grid">
         <article class="card">
-          <h3>Deterministic Rust dice and combat</h3>
+          <h3>Dice rolls and combat in Rust</h3>
           <p>Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.</p>
         </article>
         <article class="card">

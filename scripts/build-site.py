@@ -54,11 +54,11 @@ CONTENT = {
         "md_url": f"{BASE_URL}/index.md",
         "og_image": f"{BASE_URL}/og-image.png",
         "og_alt": "Ironscribe open-source Rust AI Dungeon Master for D&D 5e in Telegram",
-        "title": "Ironscribe, Open-Source Rust AI Dungeon Master for Telegram",
-        "title_clean": "Ironscribe, open-source Rust AI Dungeon Master for Telegram",
+        "title": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
+        "title_clean": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
         "description": (
-            "Self-hosted D&D 5e AI Dungeon Master bot in Rust for Telegram groups. "
-            "Deterministic CSPRNG dice, async turns, SQLite or Postgres 19, and PNG battlemaps."
+            "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI "
+            "and uses Rust to roll dice, apply the rules and track turns."
         ),
         "skip": "Skip to content",
         "nav_features": "Features",
@@ -68,11 +68,10 @@ CONTENT = {
         "nav_github": "GitHub",
         "theme_label": "Theme",
         "eyebrow": f"v{VERSION} · Rust 2024 · MIT / Apache-2.0",
-        "h1": "Honest dice and calm turn windows for Telegram D&D",
+        "h1": "Ironscribe, a Telegram bot for D&D 5e",
         "lead": (
-            "Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, "
-            "while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, "
-            "and 2D PNG battlemaps."
+            "Your group can play even when everyone is online at different times. An AI Dungeon Master "
+            "narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns."
         ),
         "cta_primary": "Deploy with Docker",
         "cta_secondary": "View source on GitHub",
@@ -85,7 +84,7 @@ CONTENT = {
         ),
         "cards": [
             (
-                "Deterministic Rust dice and combat",
+                "Dice rolls and combat in Rust",
                 "Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.",
             ),
             (
@@ -212,11 +211,11 @@ CONTENT = {
         "md_url": f"{BASE_URL}/ru/index.md",
         "og_image": f"{BASE_URL}/og-image-ru.png",
         "og_alt": "Ironscribe открытый ИИ-мастер для D&D 5e в Telegram на Rust",
-        "title": "Ironscribe, открытый ИИ-мастер для D&D 5e в Telegram на Rust",
-        "title_clean": "Ironscribe, открытый ИИ-мастер для D&D 5e в Telegram на Rust",
+        "title": "Ironscribe, Telegram-бот для партий в D&D 5e с ИИ-мастером",
+        "title_clean": "Ironscribe, Telegram-бот для партий в D&D 5e с ИИ-мастером",
         "description": (
-            "Открытый ИИ-мастер для асинхронных партий D&D 5e в группах Telegram на Rust. "
-            "Честные кубы CSPRNG, асинхронные ходы, SQLite или Postgres 19 и PNG-карты боя."
+            "Играйте в D&D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, "
+            "а движок на Rust бросает кубики, применяет правила и следит за ходами."
         ),
         "skip": "Перейти к содержимому",
         "nav_features": "Возможности",
@@ -226,11 +225,10 @@ CONTENT = {
         "nav_github": "GitHub",
         "theme_label": "Тема",
         "eyebrow": f"v{VERSION} · Rust 2024 · MIT / Apache-2.0",
-        "h1": "Честные кубы и спокойный ритм D&D в чате Telegram",
+        "h1": "Ironscribe, Telegram-бот для игры в D&D 5e",
         "lead": (
-            "Ironscribe четко разделяет роли. Языковая модель описывает сцены, "
-            "а детерминированный движок на Rust считает броски CSPRNG, сроки ходов, "
-            "листы персонажей и рендерит 2D-карты боя в PNG."
+            "Игрокам не нужно собираться в чате одновременно. Каждый ходит, когда ему удобно. "
+            "ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за сроками ходов."
         ),
         "cta_primary": "Запустить в Docker",
         "cta_secondary": "Исходный код на GitHub",
@@ -243,7 +241,7 @@ CONTENT = {
         ),
         "cards": [
             (
-                "Детерминированные кубы и бой",
+                "Броски кубиков и бой",
                 "Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Враги из 10 монстров SRD бьют по AC героя, а двухфазные боссы заранее объявляют удар на спасбросок.",
             ),
             (
@@ -716,7 +714,7 @@ def render_sitemap() -> str:
 def render_llms_txt() -> str:
     return f"""# Ironscribe
 
-> Open-source self-hosted AI Dungeon Master Telegram bot for async D&D 5e groups, written in Rust (edition 2024) by Alexander Goncharov (websanya). Combines an OpenAI-compatible LLM narrator with a deterministic Rust dice, rules, turn-window, and 2D PNG battlemap engine.
+> Ironscribe is an open-source Telegram bot for asynchronous D&D 5e games by Alexander Goncharov (websanya). Groups can host it on their own server. An AI Dungeon Master narrates scenes while a Rust engine rolls the dice, applies the rules, tracks turns and draws battle maps.
 
 ### Disambiguation
 

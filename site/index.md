@@ -1,6 +1,6 @@
-# Ironscribe, open-source Rust AI Dungeon Master for Telegram
+# Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master
 
-Ironscribe splits tabletop play cleanly. An OpenAI-compatible LLM narrates scenes, while a deterministic Rust engine owns CSPRNG rolls, deadlines, character sheets, and 2D PNG battlemaps.
+Your group can play even when everyone is online at different times. An AI Dungeon Master narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns.
 
 Version 0.14.4, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
@@ -8,7 +8,7 @@ Version 0.14.4, released 2026-12-21. Source repository at https://github.com/web
 
 Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.
 
-### Deterministic Rust dice and combat
+### Dice rolls and combat in Rust
 
 Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.
 
