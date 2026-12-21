@@ -4,6 +4,18 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.4] - 2026-12-21
+
+### Для пользователей
+
+- Исправлена фиксация сложности проверок на `DC 13`: теперь используется пятиступенчатая шкала `8-19` по реальной ситуации, без `13` по умолчанию.
+- Усилена защита выбора игрока (включая соло-партии): мастер больше не решает за героя, не выкладывает предметы, документы или улики без явной заявки, не завершает акт или финал до решения игрока и держит текст строго на русском без случайных английских вставок.
+
+### Fixed
+
+- Removed the `DC 13` anchoring example from `propose_stakes_or_answer` in `crates/dnd-engine/src/coordinator.rs` and updated `propose_stakes_tool().dc` (`minimum: 8`, `maximum: 19`) and `dc_difficulty_label_ru` to a 5-band scale (`8-10`, `11-12`, `13-14`, `15-16`, `17-19`) in `crates/dnd-engine/src/stakes.rs` (`6ef0300`).
+- Added an unconditional player agency guard across all party sizes (including solo), renamed active story hook markers to explicit player-triggered wording, and tightened `is_finale` against premature `finish_campaign` calls in `crates/dnd-engine/src/dm_prompt.rs` (`6ef0300`).
+
 ## [0.14.3] - 2026-12-21
 
 ### Для пользователей
