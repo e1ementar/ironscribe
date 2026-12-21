@@ -199,6 +199,9 @@ pub struct WindowResolution {
     /// Deterministic single-post selection computed by `post_decision::decide_primary_post` (#38/#39).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_decision: Option<crate::post_decision::PostDecision>,
+    /// Validated short copy. Legacy deliveries may only contain the original narration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_story: Option<crate::storyteller::PublicStory>,
     /// Monotonic version of the card emitted for this resolution (#39).
     #[serde(default)]
     pub card_version: u32,
@@ -226,6 +229,7 @@ pub struct TurnCoordinator {
     pub dm_model: String,
     pub router_model: String,
     pub builder_model: String,
+    public_story_model: Option<String>,
     pub dm_reasoning_effort: Option<String>,
     pub builder_reasoning_effort: Option<String>,
     pub scenario: ScenarioGraph,
@@ -318,7 +322,7 @@ fn build_turn_post_decision(
     next_scene_changed: bool,
     next_scene_intro: Option<&str>,
     nearest_counter: Option<&str>,
-    state_changes: &[String],
+    events: &[(GameEvent, u64)],
     current_act: u8,
     unconscious_users: &HashSet<UserId>,
     now_ms: u64,
@@ -343,19 +347,31 @@ fn build_turn_post_decision(
             hook_heroes: Vec::new(),
             is_joke_continuation: false,
         });
-        if !state_changes.is_empty() {
+    } else {
+        for (index, (event, _)) in events.iter().enumerate() {
+            let (kind, effect, fact) = match event {
+                GameEvent::ItemGranted { .. } => {
+                    (PrimaryPostKind::Reward, "reward", "Отряд получил предмет")
+                }
+                GameEvent::BossPhaseChanged { .. } => {
+                    (PrimaryPostKind::Twist, "boss_phase", "Угроза изменилась")
+                }
+                GameEvent::PartyRested { .. } => {
+                    (PrimaryPostKind::Rest, "rest", "Отряд завершил привал")
+                }
+                _ => continue,
+            };
             candidates.push(CandidateEvent {
-                source_id: format!("{}:outcome", window.id.0),
-                kind: PrimaryPostKind::Outcome,
-                fact: state_changes[0].clone(),
-                effect_key: "turn_outcome".to_string(),
+                source_id: format!("{}:{effect}:{index}", window.id.0),
+                kind,
+                fact: fact.to_owned(),
+                effect_key: effect.to_owned(),
                 mandatory: false,
                 clue_for_choice: false,
                 hook_heroes: Vec::new(),
                 is_joke_continuation: false,
             });
         }
-    } else {
         if urgent_combat {
             candidates.push(CandidateEvent {
                 source_id: format!("{}:threat", window.id.0),
@@ -395,18 +411,16 @@ fn build_turn_post_decision(
                 });
             }
         }
-        if !state_changes.is_empty() {
-            candidates.push(CandidateEvent {
-                source_id: format!("{}:outcome", window.id.0),
-                kind: PrimaryPostKind::Outcome,
-                fact: state_changes[0].clone(),
-                effect_key: "turn_outcome".to_string(),
-                mandatory: false,
-                clue_for_choice: false,
-                hook_heroes: Vec::new(),
-                is_joke_continuation: false,
-            });
-        }
+        candidates.push(CandidateEvent {
+            source_id: format!("{}:outcome", window.id.0),
+            kind: PrimaryPostKind::Outcome,
+            fact: "Итог действий отряда".to_string(),
+            effect_key: "turn_outcome".to_string(),
+            mandatory: false,
+            clue_for_choice: false,
+            hook_heroes: Vec::new(),
+            is_joke_continuation: false,
+        });
     }
 
     let present_hero_ids: Vec<String> = window
@@ -487,6 +501,7 @@ impl TurnCoordinator {
             llm,
             router_model: dm_model.clone(),
             builder_model: dm_model.clone(),
+            public_story_model: None,
             dm_model,
             dm_reasoning_effort: None,
             builder_reasoning_effort: None,
@@ -510,6 +525,14 @@ impl TurnCoordinator {
         if !builder_model.trim().is_empty() {
             self.builder_model = builder_model;
         }
+        self
+    }
+
+    #[must_use]
+    pub fn with_public_story_model(mut self, model: Option<String>) -> Self {
+        self.public_story_model = model
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty());
         self
     }
 
@@ -2941,6 +2964,11 @@ impl TurnCoordinator {
         let mut committed_delivery_id: Option<String> = None;
         let mut committed_turn_record_id: Option<String> = None;
         let mut committed_post_decision: Option<crate::post_decision::PostDecision> = None;
+        let mut committed_story = None;
+        let mut story_selection: Option<(
+            crate::storyteller::StoryInput,
+            crate::storyteller::PublicStory,
+        )> = None;
         let mut committed_card_version: u32 = 0;
         let mut committed_finish_outcome: Option<String> = None;
         let mut committed_tone = campaign.settings.tone;
@@ -3165,7 +3193,7 @@ impl TurnCoordinator {
                 next_scene_id != window.scene_id,
                 next_scene_intro.as_deref(),
                 nearest_counter.as_deref(),
-                &state_changes,
+                &attempt_events,
                 pre_transition_act,
                 &post_turn_unconscious,
                 now_ms,
@@ -3189,7 +3217,7 @@ impl TurnCoordinator {
             let turn_record_id = turn_record.as_ref().map(|r| r.id.clone());
 
             let delivery_id = format!("resolve:{}", window.id.0);
-            let outbox_payload = WindowResolution {
+            let mut outbox_payload = WindowResolution {
                 window_id: window.id.clone(),
                 campaign_id: campaign_id.clone(),
                 narration: attempt_narration.clone(),
@@ -3213,10 +3241,45 @@ impl TurnCoordinator {
                 urgent_combat,
                 nearest_counter: nearest_counter.clone(),
                 post_decision: Some(post_decision.clone()),
+                public_story: None,
                 card_version,
                 finish_outcome: finish_outcome.clone(),
                 campaign_tone: attempt_tone,
             };
+            let input = crate::storyteller::from_turn(
+                &outbox_payload,
+                &window,
+                &attempt_events,
+                &merged_chars,
+            );
+            let story = if let Some((previous, story)) = &story_selection {
+                if *previous == input {
+                    story.clone()
+                } else {
+                    input.fallback()
+                }
+            } else {
+                let model = if self.public_story_model.is_some()
+                    && self
+                        .storage
+                        .get_chat_settings(fresh_campaign.telegram_chat_id)
+                        .await
+                        .is_ok_and(|settings| settings.short_delivery_enabled)
+                {
+                    self.public_story_model.as_deref()
+                } else {
+                    None
+                };
+                let story = Box::pin(input.select(
+                    self.llm.as_ref(),
+                    model,
+                    fresh_campaign.telegram_chat_id,
+                ))
+                .await;
+                story_selection = Some((input, story.clone()));
+                story
+            };
+            outbox_payload.public_story = Some(story);
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
                 .map(|payload_json| PendingDelivery {
@@ -3259,6 +3322,7 @@ impl TurnCoordinator {
                     committed_delivery_id = Some(delivery_id);
                     committed_turn_record_id = turn_record_id;
                     committed_post_decision = Some(post_decision);
+                    committed_story = outbox_payload.public_story;
                     committed_card_version = card_version;
                     committed_finish_outcome = finish_outcome;
                     committed_tone = attempt_tone;
@@ -3306,6 +3370,7 @@ impl TurnCoordinator {
             urgent_combat,
             nearest_counter,
             post_decision: committed_post_decision,
+            public_story: committed_story,
             card_version: committed_card_version,
             finish_outcome: committed_finish_outcome,
             campaign_tone: committed_tone,
@@ -3341,6 +3406,7 @@ impl TurnCoordinator {
             urgent_combat: false,
             nearest_counter: None,
             post_decision: None,
+            public_story: None,
             card_version: 0,
             finish_outcome: None,
             campaign_tone: campaign.settings.tone,
@@ -3591,6 +3657,13 @@ impl TurnCoordinator {
                             enemy_attacked_this_turn = true;
                         }
                         if actual_delta != 0 {
+                            pending_events.push(GameEvent::HpChanged {
+                                campaign_id: campaign.id.clone(),
+                                character: sheet.id.clone(),
+                                delta: actual_delta,
+                                temp_hp_delta: 0,
+                                new_current: new_hp,
+                            });
                             state_changes.push(format!(
                                 "{}: HP {old_hp} -> {new_hp}/{} ({actual_delta:+})",
                                 sheet.name, sheet.hp_max
@@ -4039,6 +4112,7 @@ impl TurnCoordinator {
                             continue;
                         };
                         let mut changed = false;
+                        let previous_hp = sheet.hp_current;
                         let mut exhaustion_reply: Option<u8> = None;
                         if parsed == Condition::Exhaustion {
                             let cur = sheet.effective_exhaustion();
@@ -4105,6 +4179,31 @@ impl TurnCoordinator {
                             changed = true;
                         }
                         if changed {
+                            let event = if active || exhaustion_reply.is_some_and(|level| level > 0)
+                            {
+                                GameEvent::ConditionApplied {
+                                    campaign_id: campaign.id.clone(),
+                                    character: sheet.id.clone(),
+                                    condition: parsed,
+                                    duration_rounds: None,
+                                }
+                            } else {
+                                GameEvent::ConditionRemoved {
+                                    campaign_id: campaign.id.clone(),
+                                    character: sheet.id.clone(),
+                                    condition: parsed,
+                                }
+                            };
+                            pending_events.push(event);
+                            if sheet.hp_current != previous_hp {
+                                pending_events.push(GameEvent::HpChanged {
+                                    campaign_id: campaign.id.clone(),
+                                    character: sheet.id.clone(),
+                                    delta: sheet.hp_current - previous_hp,
+                                    temp_hp_delta: 0,
+                                    new_current: sheet.hp_current,
+                                });
+                            }
                             dirty_heroes.insert(user);
                         }
                         let reply = if let Some(lvl) = exhaustion_reply {
