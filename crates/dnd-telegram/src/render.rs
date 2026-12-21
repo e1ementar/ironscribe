@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use dnd_domain::memory::{EntryKind, EpisodeSummary, EpistemicStatus};
-use dnd_domain::model::{Ability, CharacterSheet, Condition, ItemStatus, UserId};
+use dnd_domain::model::{Ability, CampaignTone, CharacterSheet, Condition, ItemStatus, UserId};
 use dnd_domain::scenario::{ScenarioGraph, SceneId};
 use dnd_domain::window::{ActionWindow, PlayerSlotState, StakesProposal, WindowKind};
 use dnd_engine::coordinator::{EngineError, WindowResolution};
@@ -70,7 +70,7 @@ pub(crate) const RULES_GUIDE: &str = concat!(
     "Когда группе нужно выбрать один путь, бот запускает голосование кнопками. ",
     "Те, кто сейчас молчит, не тормозят выбор.\n\n",
     "<b>Команды в чате:</b>\n",
-    "/new_oneshot (начать новое приключение или /new_oneshot старт для готового приключения без генерации)\n",
+    "/new_oneshot (начать новое приключение; режимы «Классика», «Мрачный» и «Без пощады» выбираются кнопками или словом в начале, например /new_oneshot мрачный детектив; /new_oneshot старт: готовое приключение без генерации)\n",
     "/join (выбрать класс героя или /join маг)\n",
     "/hero (карточка вашего героя: HP, AC, характеристики, снаряжение)\n",
     "/rest (устроить короткий или долгий привал отряда)\n",
@@ -847,10 +847,26 @@ pub(crate) fn without_turn_invitation(narration: &str) -> &str {
         .unwrap_or(narration)
 }
 
+/// The «Хотите жестче?» discovery hint is shown only after a plain Classic ending.
+pub(crate) fn should_show_tone_discovery(tone: CampaignTone, outcome: Option<&str>) -> bool {
+    tone == CampaignTone::Classic && matches!(outcome, None | Some("victory" | "partial"))
+}
+
+/// Finale heading by `WindowResolution.finish_outcome`.
+pub(crate) fn finale_heading_html(outcome: Option<&str>) -> &'static str {
+    match outcome {
+        Some("pyrrhic") => "<b>Пиррова победа</b>",
+        Some("dark_twist") => "<b>Мрачная развязка</b>",
+        Some("defeat") => "<b>Поражение</b>",
+        Some("tpk") => "<b>Гибель отряда</b>",
+        _ => "<b>Приключение завершено</b>",
+    }
+}
+
 /// Build HTML-safe, UTF-16-bounded message chunks for a resolved turn.
 pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool) -> Vec<String> {
     let heading = if res.is_campaign_finished {
-        "<b>Приключение завершено</b>"
+        finale_heading_html(res.finish_outcome.as_deref())
     } else {
         "<b>Итог хода</b>"
     };
@@ -902,6 +918,11 @@ pub(crate) fn format_resolution_chunks(res: &WindowResolution, is_private: bool)
         footer.push_str(
             "\nИстория партии готова к выгрузке: /export. Начать новое приключение: /new_oneshot.",
         );
+        if should_show_tone_discovery(res.campaign_tone, res.finish_outcome.as_deref()) {
+            footer.push_str(
+                "\nХотите жестче? В /new_oneshot доступны режимы «Мрачный» и «Без пощады».",
+            );
+        }
     } else if let Some(next) = &res.next_window {
         let _ = writeln!(
             footer,

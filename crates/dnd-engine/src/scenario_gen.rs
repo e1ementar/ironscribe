@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use dnd_ai::provider::{ChatMessage, ToolDefinition};
+use dnd_domain::model::CampaignTone;
 use dnd_domain::scenario::{ScenarioConcept, ScenarioGraph};
 use rand::{Rng, RngExt};
 use serde_json::{Value, json};
@@ -229,7 +230,7 @@ const TOPOLOGIES: &[(&str, &str)] = &[
         "topo:5-diamond",
         "Ровно 5 сцен (ромб):\n\
          1) start (is_start=true, is_finale=false): 1 ребро requires_vote=false -> fork.\n\
-         2) fork (is_start=false, is_finale=false): развилка голосования — РОВНО 2 ребра requires_vote=true \
+         2) fork (is_start=false, is_finale=false): развилка голосования: РОВНО 2 ребра requires_vote=true \
             на 2 разные сцены-ветки (branch-a, branch-b).\n\
          3) 2 сцены-ветки (is_start=false, is_finale=false): из каждой 1 ребро requires_vote=false -> finale.\n\
          4) finale (is_start=false, is_finale=true): финальная развязка, edges=[].",
@@ -238,7 +239,7 @@ const TOPOLOGIES: &[(&str, &str)] = &[
         "topo:6-trident",
         "Ровно 6 сцен (три пути):\n\
          1) start (is_start=true, is_finale=false): 1 ребро requires_vote=false -> fork.\n\
-         2) fork (is_start=false, is_finale=false): развилка голосования — РОВНО 3 ребра requires_vote=true \
+         2) fork (is_start=false, is_finale=false): развилка голосования: РОВНО 3 ребра requires_vote=true \
             на 3 разные сцены-ветки (branch-a, branch-b, branch-c).\n\
          3) 3 сцены-ветки (is_start=false, is_finale=false): из каждой 1 ребро requires_vote=false -> finale.\n\
          4) finale (is_start=false, is_finale=true): финальная развязка, edges=[].",
@@ -247,7 +248,7 @@ const TOPOLOGIES: &[(&str, &str)] = &[
         "topo:4-compact",
         "Ровно 4 сцены (динамичный темп):\n\
          1) start (is_start=true, is_finale=false): 1 ребро requires_vote=false -> fork.\n\
-         2) fork (is_start=false, is_finale=false): развилка голосования — РОВНО 2 ребра requires_vote=true: \
+         2) fork (is_start=false, is_finale=false): развилка голосования: РОВНО 2 ребра requires_vote=true: \
             одно в обходную сцену side-route, второе сразу в finale (прямой риск).\n\
          3) side-route (is_start=false, is_finale=false): 1 ребро requires_vote=false -> finale.\n\
          4) finale (is_start=false, is_finale=true): финальная развязка, edges=[].",
@@ -430,6 +431,9 @@ impl ScenarioPremise {
             tone: self.tone,
             palette: self.palette,
             seed_tags,
+            hidden_truth: String::new(),
+            catastrophe_outcome: String::new(),
+            dark_twist_active: false,
         }
     }
 }
@@ -627,17 +631,81 @@ pub fn select_novel_premise<R: Rng>(
     premises.get(chosen_idx).cloned()
 }
 
+/// Rolls whether a scenario of the given tone hides a mandatory dark twist.
+pub fn roll_dark_twist<R: Rng + ?Sized>(tone: CampaignTone, rng: &mut R) -> bool {
+    rng.random_range(0..100_u8) < tone.dark_twist_chance_pct()
+}
+
+const fn tone_pitch_hint(tone: CampaignTone) -> &'static str {
+    match tone {
+        CampaignTone::Classic => {
+            "Тон кампании «Классика»: приключение с честным риском, у конфликта есть настоящая цена поражения."
+        }
+        CampaignTone::Grim => {
+            "Тон кампании «Мрачный»: у каждой концепции тяжелая цена и моральная серая зона, счастливая развязка не гарантирована."
+        }
+        CampaignTone::Brutal => {
+            "Тон кампании «Без пощады»: мир опасен и не прощает ошибок, угроза по-настоящему смертельна."
+        }
+    }
+}
+
+const fn tone_scenario_rule(tone: CampaignTone) -> &'static str {
+    match tone {
+        CampaignTone::Classic => {
+            "- Тон «Классика»: честный риск. Герои могут победить, но реальное поражение возможно, \
+             если партия ошибается или тянет время.\n"
+        }
+        CampaignTone::Grim => {
+            "- Тон «Мрачный»: никакой сюжетной брони. У каждой победы суровая цена, горько-сладкие \
+             и пирровы финалы уместны, а конфликты внутри партии имеют настоящие последствия.\n"
+        }
+        CampaignTone::Brutal => {
+            "- Тон «Без пощады»: мир не прощает ошибок. Ловушки смертельны, доверие подозрительным \
+             силам бьет по героям в полную силу, 0 HP означает смертельную опасность.\n"
+        }
+    }
+}
+
+const fn dark_twist_scenario_rule(dark_twist_active: bool) -> &'static str {
+    if dark_twist_active {
+        "- Темный поворот АКТИВЕН: запрещен штамп «это не злодей, а безобидный непонятый NPC». \
+         За видимой угрозой стоит настоящая хищная, порочная или трагическая правда. \
+         Заполни поле верхнего уровня hidden_truth (тайная правда, которая НИКОГДА не раскрывается в player_intro; \
+         намеки допустимы только в clues и prompt_seed) и поле catastrophe_outcome (что ужасного произойдет, \
+         если герои наивно пощадят, спасут угрозу или доверятся ей). \
+         В prompt_seed финальной сцены опиши и этот темный исход.\n"
+    } else {
+        "- Темный поворот не обязателен: hidden_truth может остаться пустым или описывать честный бытовой поворот \
+         без скрытого чудовища, catastrophe_outcome тоже можно оставить пустым. \
+         Игроки не должны заранее знать, есть ли в истории двойное дно.\n"
+    }
+}
+
 #[must_use]
 pub fn build_pitch_messages(
     theme: Option<&str>,
     selection: &SeedDeckSelection,
     recent: &[ScenarioGraph],
+    tone: CampaignTone,
+    dark_twist_active: bool,
 ) -> Vec<ChatMessage> {
-    let system = "Ты креативный геймдизайнер настольно-ролевых ваншотов Ironscribe на русском языке.\n\
-        Придумай 4 структурно РАЗНЫЕ концепции короткого ваншота и верни их через инструмент propose_premises.\n\
-        Все 4 варианта должны отличаться миром, световой и звуковой палитрой, типом угрозы и настроением.\n\
-        В каждом варианте укажи 3-4 конкретных чувственных образа в palette (свет, запахи, звуки, фактуры), \
-        которые сразу рисуют живую картину места.";
+    let mut system = String::from(
+        "Ты креативный геймдизайнер настольно-ролевых ваншотов Ironscribe на русском языке.\n\
+         Придумай 4 структурно РАЗНЫЕ концепции короткого ваншота и верни их через инструмент propose_premises.\n\
+         Все 4 варианта должны отличаться миром, световой и звуковой палитрой, типом угрозы и настроением.\n\
+         В каждом варианте укажи 3-4 конкретных чувственных образа в palette (свет, запахи, звуки, фактуры), \
+         которые сразу рисуют живую картину места.\n",
+    );
+    system.push_str(tone_pitch_hint(tone));
+    system
+        .push_str(" Тон задает суровость мира, а не сеттинг: миры все равно должны быть разными.");
+    if dark_twist_active {
+        system.push_str(
+            "\nОставь в антагонисте и конфликте место для второго дна: видимая угроза может оказаться \
+             не тем, чем кажется. Саму разгадку в концепции не раскрывай.",
+        );
+    }
 
     let mut user = String::new();
     if let Some(t) = theme {
@@ -658,8 +726,8 @@ pub fn build_pitch_messages(
         if let Some((_, atm)) = selection.atmosphere {
             let _ = writeln!(user, "- Свет и погода: {atm}");
         }
-        if let Some((_, tone)) = selection.tone {
-            let _ = writeln!(user, "- Жанровый акцент: {tone}");
+        if let Some((_, tone_axis)) = selection.tone {
+            let _ = writeln!(user, "- Жанровый акцент: {tone_axis}");
         }
         if let Some((_, ant)) = selection.antagonist {
             let _ = writeln!(user, "- Сила конфликта: {ant}");
@@ -700,7 +768,7 @@ pub fn build_pitch_messages(
     vec![
         ChatMessage {
             role: "system".into(),
-            content: system.into(),
+            content: system,
             tool_call_id: None,
             tool_calls: Vec::new(),
         },
@@ -720,17 +788,25 @@ pub fn build_scenario_messages(
     theme: Option<&str>,
     selection: &SeedDeckSelection,
     recent: &[ScenarioGraph],
+    tone: CampaignTone,
+    dark_twist_active: bool,
 ) -> Vec<ChatMessage> {
+    let topology = selection.topology.1;
+    let tone_rule = tone_scenario_rule(tone);
+    let twist_rule = dark_twist_scenario_rule(dark_twist_active);
     let system = format!(
         "Ты геймдизайнер коротких настольно-ролевых ваншотов Ironscribe на русском языке.\n\
          Собери цельный ваншот по заданной структуре графа:\n\
-         {}\n\
+         {topology}\n\
          Обязательные правила:\n\
          - id каждой сцены: только короткий латинский slug через дефис (a-z, 0-9, '-'), например: \
            scene-start, scene-fork, branch-a, branch-b, scene-finale (до 32 символов, без пробелов и кириллицы).\n\
          - Стартовая сцена (is_start=true) НИКОГДА не является развилкой голосования (у нее только requires_vote=false).\n\
          - Никогда не смешивай requires_vote=true и requires_vote=false в одной сцене; в сцене голосования минимум 2 разных ребра.\n\
          - front_clock: max=4 и escalation_steps содержит РОВНО 4 непустые строки, привязанные к конкретному конфликту этого мира.\n\
+         - Последний шаг escalation_steps (часы на максимуме) обязан быть настоящей необратимой катастрофой \
+           или потерей для этого мира: гибель, разрушение, победа угрозы. Никаких мягких аварийных выходов вроде \
+           «уйти без реальной потери»: если часы дошли до конца, герои опоздали.\n\
          - Строго разделяй player_intro (только наблюдаемые детали при входе, до 500 символов, без спойлеров и тайн) \
            и prompt_seed (закрытые заметки мастера: мотивы NPC, секреты, угрозы, разгадка и варианты развязки).\n\
          - title до 60 символов, clues: до 4 коротких улик на сцену.\n\
@@ -741,8 +817,9 @@ pub fn build_scenario_messages(
            setup_scene (или null + pregen_archetype для стартового предмета; setup_scene НЕ может быть сценой голосования!), \
            setup_hint, payoff_scenes (достижимы после setup_scene, в том числе финал), конкретный payoff_effect \
            (преимущество, -DC, обход или автоуспех) и fallback_note (как партия пройдет без этой детали, чтобы не было тупиков).\n\
-         Вызови ровно один инструмент create_scenario.",
-        selection.topology.1
+         {tone_rule}\
+         {twist_rule}\
+         Вызови ровно один инструмент create_scenario."
     );
 
     let mut user = String::new();
@@ -977,5 +1054,117 @@ mod tests {
         let parsed = parse_premises(&args).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].palette.len(), 3);
+    }
+
+    fn assert_clean_typography(text: &str) {
+        assert!(!text.contains('\u{451}'), "lowercase yo found");
+        assert!(!text.contains('\u{401}'), "uppercase yo found");
+        assert!(!text.contains('\u{2014}'), "em-dash found");
+        assert!(!text.contains('\u{202f}'), "narrow nbsp found");
+    }
+
+    fn joined(messages: &[ChatMessage]) -> String {
+        messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn roll_dark_twist_follows_tone_probabilities() {
+        assert!(CampaignTone::Classic.dark_twist_chance_pct() > 0);
+        assert!(
+            CampaignTone::Classic.dark_twist_chance_pct()
+                < CampaignTone::Grim.dark_twist_chance_pct()
+        );
+        assert!(
+            CampaignTone::Grim.dark_twist_chance_pct()
+                < CampaignTone::Brutal.dark_twist_chance_pct()
+        );
+        assert!(CampaignTone::Brutal.dark_twist_chance_pct() < 100);
+
+        let mut rng = StdRng::seed_from_u64(2026);
+        for (tone, low, high) in [
+            (CampaignTone::Classic, 2_000_usize, 3_000_usize),
+            (CampaignTone::Grim, 5_500, 6_500),
+            (CampaignTone::Brutal, 7_500, 8_500),
+        ] {
+            let hits = (0..10_000)
+                .filter(|_| roll_dark_twist(tone, &mut rng))
+                .count();
+            assert!(
+                (low..=high).contains(&hits),
+                "{tone:?}: {hits} hits outside {low}..={high}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompts_carry_tone_and_twist_rules_without_spoilers() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let selection = draw_seed_selection(&[], false, &mut rng);
+        for tone in CampaignTone::ALL {
+            for twist in [false, true] {
+                let pitch = joined(&build_pitch_messages(None, &selection, &[], tone, twist));
+                assert_clean_typography(&pitch);
+                assert!(pitch.contains(tone.label_ru()));
+                assert!(!pitch.contains("hidden_truth"));
+                assert!(!pitch.contains("catastrophe_outcome"));
+
+                let scenario = joined(&build_scenario_messages(
+                    None,
+                    None,
+                    &selection,
+                    &[],
+                    tone,
+                    twist,
+                ));
+                assert_clean_typography(&scenario);
+                assert!(scenario.contains(tone.label_ru()));
+                assert!(scenario.contains("необратимой катастрофой"));
+                assert!(scenario.contains("уйти без реальной потери"));
+                assert!(!scenario.contains("разбить стекло"));
+                assert!(scenario.contains("hidden_truth"));
+                if twist {
+                    assert!(scenario.contains("Темный поворот АКТИВЕН"));
+                    assert!(scenario.contains("безобидный непонятый NPC"));
+                    assert!(scenario.contains("catastrophe_outcome"));
+                    assert!(scenario.contains("НИКОГДА не раскрывается в player_intro"));
+                } else {
+                    assert!(scenario.contains("Темный поворот не обязателен"));
+                    assert!(!scenario.contains("Темный поворот АКТИВЕН"));
+                }
+            }
+        }
+        let classic = joined(&build_scenario_messages(
+            None,
+            None,
+            &selection,
+            &[],
+            CampaignTone::Classic,
+            false,
+        ));
+        assert!(classic.contains("честный риск"));
+        let grim = joined(&build_scenario_messages(
+            None,
+            None,
+            &selection,
+            &[],
+            CampaignTone::Grim,
+            false,
+        ));
+        assert!(grim.contains("никакой сюжетной брони"));
+        assert!(grim.contains("пирровы"));
+        let brutal = joined(&build_scenario_messages(
+            None,
+            None,
+            &selection,
+            &[],
+            CampaignTone::Brutal,
+            true,
+        ));
+        assert!(brutal.contains("Ловушки смертельны"));
+        assert!(brutal.contains("0 HP"));
     }
 }

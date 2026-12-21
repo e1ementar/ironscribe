@@ -2,7 +2,7 @@
 
 Your group can play even when everyone is online at different times. An AI Dungeon Master narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns.
 
-Version 0.14.4, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
+Version 0.15.0, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
 ## Built for real group chats, not fragile chat demos
 

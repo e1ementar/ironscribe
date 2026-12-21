@@ -202,6 +202,12 @@ pub struct WindowResolution {
     /// Monotonic version of the card emitted for this resolution (#39).
     #[serde(default)]
     pub card_version: u32,
+    /// Outcome code of the final `CampaignFinished` event (`victory`, `pyrrhic`, `dark_twist`, `tpk`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_outcome: Option<String>,
+    /// Tone of the campaign this resolution belongs to.
+    #[serde(default)]
+    pub campaign_tone: dnd_domain::model::CampaignTone,
 }
 
 type WindowUsageMap = HashMap<(String, i64), (u8, u8, u64)>;
@@ -694,6 +700,29 @@ impl TurnCoordinator {
         mode: OneshotMode<'_>,
         now_ms: u64,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
+        self.start_oneshot_with_mode_and_tone(
+            chat_id,
+            thread_id,
+            owner,
+            preset,
+            mode,
+            dnd_domain::model::CampaignTone::Classic,
+            now_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_oneshot_with_mode_and_tone(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        owner: UserId,
+        preset: WindowPreset,
+        mode: OneshotMode<'_>,
+        tone: dnd_domain::model::CampaignTone,
+        now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
         let _gen_guard = if matches!(mode, OneshotMode::Generated { .. }) {
             Some(self.acquire_generation_guard(chat_id)?)
         } else {
@@ -713,7 +742,10 @@ impl TurnCoordinator {
         }
         let scenario = match mode {
             OneshotMode::Starter => self.scenario.clone(),
-            OneshotMode::Generated { theme } => self.generate_scenario(chat_id, theme).await?,
+            OneshotMode::Generated { theme } => {
+                self.generate_scenario_with_tone(chat_id, theme, tone)
+                    .await?
+            }
         };
         // Re-check latest campaign state after slow LLM generation to avoid TOCTOU.
         let latest_previous = if matches!(mode, OneshotMode::Generated { .. }) {
@@ -740,6 +772,7 @@ impl TurnCoordinator {
                 now_ms,
                 latest_previous.as_ref(),
                 None,
+                tone,
             )
             .await;
         if matches!(
@@ -788,6 +821,31 @@ impl TurnCoordinator {
         mode: OneshotMode<'_>,
         now_ms: u64,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
+        self.replace_oneshot_with_mode_and_tone(
+            chat_id,
+            thread_id,
+            user,
+            campaign_id,
+            window_id,
+            mode,
+            dnd_domain::model::CampaignTone::Classic,
+            now_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_oneshot_with_mode_and_tone(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        user: UserId,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        mode: OneshotMode<'_>,
+        tone: dnd_domain::model::CampaignTone,
+        now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
         let _gen_guard = if matches!(mode, OneshotMode::Generated { .. }) {
             Some(self.acquire_generation_guard(chat_id)?)
         } else {
@@ -817,7 +875,10 @@ impl TurnCoordinator {
         // Generate & validate BEFORE mutating/closing the active campaign.
         let scenario = match mode {
             OneshotMode::Starter => self.scenario.clone(),
-            OneshotMode::Generated { theme } => self.generate_scenario(chat_id, theme).await?,
+            OneshotMode::Generated { theme } => {
+                self.generate_scenario_with_tone(chat_id, theme, tone)
+                    .await?
+            }
         };
         // Re-verify active campaign and open window after LLM generation (avoid TOCTOU).
         let (fresh_current, fresh_window) = if matches!(mode, OneshotMode::Generated { .. }) {
@@ -849,6 +910,7 @@ impl TurnCoordinator {
             now_ms,
             Some(&fresh_current),
             Some(&fresh_window),
+            tone,
         )
         .await
     }
@@ -864,6 +926,7 @@ impl TurnCoordinator {
         now_ms: u64,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
+        tone: dnd_domain::model::CampaignTone,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
         let start = scenario
             .scenes
@@ -886,6 +949,7 @@ impl TurnCoordinator {
                 show_en_terms_hint: false,
                 window_preset: preset,
                 campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
+                tone,
             },
             owner,
             members: BTreeMap::from([(owner, CampaignRole::Owner)]),
@@ -1257,7 +1321,7 @@ impl TurnCoordinator {
                    голос не засчитывается, маршрут за группу не выбирается.\n\
                  - Если игрок пытается начать бой или рискованное действие, через answer_question коротко \
                    объясни видимое препятствие и предложи сначала выбрать маршрут кнопкой ниже.\n",
-                ruleset_prompt_label(campaign.settings.ruleset),
+                ruleset_prompt_label(campaign.settings.ruleset, campaign.settings.tone),
             )
         } else {
             format!(
@@ -1280,7 +1344,7 @@ impl TurnCoordinator {
                  Укажи конкретную и выполнимую цену провала (failure_cost) и реальную безопасную альтернативу \
                  без броска (safe_fallback, если она уместна). \
                  Формулу костей НЕ считай: движок сам посчитает модификатор, спасбросок и состояния героя.\n",
-                ruleset_prompt_label(campaign.settings.ruleset),
+                ruleset_prompt_label(campaign.settings.ruleset, campaign.settings.tone),
             )
         };
         let _ = writeln!(
@@ -2795,7 +2859,8 @@ impl TurnCoordinator {
         let finished_with_defeat = all_events.iter().any(|(ev, _)| {
             matches!(
                 ev,
-                GameEvent::CampaignFinished { outcome, .. } if outcome == "defeat"
+                GameEvent::CampaignFinished { outcome, .. }
+                    if matches!(outcome.as_str(), "defeat" | "tpk")
             )
         });
         if finale_finished && !finished_with_defeat && scenario.current_act < scenario.total_acts {
@@ -2877,6 +2942,8 @@ impl TurnCoordinator {
         let mut committed_turn_record_id: Option<String> = None;
         let mut committed_post_decision: Option<crate::post_decision::PostDecision> = None;
         let mut committed_card_version: u32 = 0;
+        let mut committed_finish_outcome: Option<String> = None;
+        let mut committed_tone = campaign.settings.tone;
         let next_scene_kind = active_scenario
             .scenes
             .get(&SceneId(next_scene_id.clone()))
@@ -2935,14 +3002,29 @@ impl TurnCoordinator {
 
             let mut attempt_narration = narration.clone();
             let mut attempt_events = all_events.clone();
+            let attempt_tone = fresh_campaign.settings.tone;
             if is_campaign_finished && all_heroes_down && !effective_finale_finished {
-                attempt_narration
-                    .push_str("\n\nВсе герои пали без сознания. Приключение завершено.");
+                let (auto_outcome, auto_text, auto_summary) = if attempt_tone
+                    == dnd_domain::model::CampaignTone::Brutal
+                {
+                    (
+                        "tpk",
+                        "\n\nПомощь не пришла. Все герои погибли, и их история обрывается здесь. Приключение завершено.",
+                        "Вся партия погибла (0 HP).",
+                    )
+                } else {
+                    (
+                        "defeat",
+                        "\n\nВсе герои пали без сознания. Приключение завершено.",
+                        "Все герои пали (0 HP).",
+                    )
+                };
+                attempt_narration.push_str(auto_text);
                 attempt_events.push((
                     GameEvent::CampaignFinished {
                         campaign_id: campaign_id.clone(),
-                        outcome: "defeat".to_owned(),
-                        summary: "Все герои пали (0 HP).".to_owned(),
+                        outcome: auto_outcome.to_owned(),
+                        summary: auto_summary.to_owned(),
                     },
                     now_ms,
                 ));
@@ -2962,6 +3044,26 @@ impl TurnCoordinator {
                     now_ms,
                 ));
             }
+            if is_campaign_finished && all_heroes_down {
+                let brutal = attempt_tone == dnd_domain::model::CampaignTone::Brutal;
+                let forced = if brutal { "tpk" } else { "defeat" };
+                for (ev, _) in &mut attempt_events {
+                    if let GameEvent::CampaignFinished { outcome, .. } = ev
+                        && (matches!(outcome.as_str(), "victory" | "pyrrhic")
+                            || (brutal && outcome.as_str() == "defeat"))
+                    {
+                        forced.clone_into(outcome);
+                    }
+                }
+            }
+            let finish_outcome: Option<String> = if is_campaign_finished {
+                attempt_events.iter().rev().find_map(|(ev, _)| match ev {
+                    GameEvent::CampaignFinished { outcome, .. } => Some(outcome.clone()),
+                    _ => None,
+                })
+            } else {
+                None
+            };
 
             let next_window = if !is_campaign_finished
                 && let Some(node) = active_scenario.scenes.get(&SceneId(next_scene_id.clone()))
@@ -3112,6 +3214,8 @@ impl TurnCoordinator {
                 nearest_counter: nearest_counter.clone(),
                 post_decision: Some(post_decision.clone()),
                 card_version,
+                finish_outcome: finish_outcome.clone(),
+                campaign_tone: attempt_tone,
             };
             let outbox_delivery = serde_json::to_value(&outbox_payload)
                 .ok()
@@ -3156,6 +3260,8 @@ impl TurnCoordinator {
                     committed_turn_record_id = turn_record_id;
                     committed_post_decision = Some(post_decision);
                     committed_card_version = card_version;
+                    committed_finish_outcome = finish_outcome;
+                    committed_tone = attempt_tone;
                     committed = Some(res);
                     break;
                 }
@@ -3201,6 +3307,8 @@ impl TurnCoordinator {
             nearest_counter,
             post_decision: committed_post_decision,
             card_version: committed_card_version,
+            finish_outcome: committed_finish_outcome,
+            campaign_tone: committed_tone,
         })
     }
 
@@ -3234,6 +3342,8 @@ impl TurnCoordinator {
             nearest_counter: None,
             post_decision: None,
             card_version: 0,
+            finish_outcome: None,
+            campaign_tone: campaign.settings.tone,
         };
         let mut expected_version = campaign.version;
         for attempt in 0..3 {
@@ -3362,6 +3472,7 @@ impl TurnCoordinator {
         let mut system = Self::dm_system_prompt(
             scenario,
             campaign.settings.ruleset,
+            campaign.settings.tone,
             &window.scene_id,
             roll_summaries,
             prev_summary,
@@ -4587,7 +4698,7 @@ impl TurnCoordinator {
                                     "clock": next,
                                     "max": clock.max,
                                     "clock_maxed": true,
-                                    "instruction": "Угроза достигла пика в финале: разреши развязку и вызови finish_campaign(defeat|partial|retreat)."
+                                    "instruction": crate::dm_prompt::clock_max_instruction(campaign.settings.tone)
                                 }),
                             ));
                         } else {
@@ -4622,17 +4733,38 @@ impl TurnCoordinator {
                                 .push(tool_message(call, &json!({ "error": "summary required" })));
                             continue;
                         };
-                        if !matches!(outcome, "victory" | "partial" | "retreat" | "defeat") {
+                        if !crate::dm_prompt::FINISH_OUTCOMES.contains(&outcome) {
                             messages
                                 .push(tool_message(call, &json!({ "error": "unknown outcome" })));
                             continue;
                         }
                         let all_down_now = !buffered_heroes.is_empty()
                             && buffered_heroes.values().all(|h| h.hp_current <= 0);
-                        if all_down_now && outcome == "victory" {
+                        if outcome == "tpk" && !all_down_now {
                             messages.push(tool_message(
                                 call,
-                                &json!({ "error": "cannot record victory when all heroes have 0 HP; use defeat or partial" }),
+                                &json!({ "error": "tpk requires all heroes at 0 HP" }),
+                            ));
+                            continue;
+                        }
+                        if outcome == "victory" && clock_maxed_in_finale {
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": "cannot record victory after threat clock reached max" }),
+                            ));
+                            continue;
+                        }
+                        if all_down_now && matches!(outcome, "victory" | "pyrrhic") {
+                            let hint = if campaign.settings.tone
+                                == dnd_domain::model::CampaignTone::Brutal
+                            {
+                                "tpk"
+                            } else {
+                                "defeat"
+                            };
+                            messages.push(tool_message(
+                                call,
+                                &json!({ "error": format!("cannot record {outcome} when all heroes have 0 HP; use {hint}") }),
                             ));
                             continue;
                         }

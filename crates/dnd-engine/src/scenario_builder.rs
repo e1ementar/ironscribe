@@ -12,7 +12,7 @@ use dnd_ai::provider::{
     ChatMessage, CompletionRequest, LlmError, LlmStage, ToolChoice, ToolDefinition,
 };
 use dnd_domain::model::{
-    Ability, CampaignId, CharacterId, CharacterSheet, Item, ItemStatus, Skill, UserId,
+    Ability, CampaignId, CampaignTone, CharacterId, CharacterSheet, Item, ItemStatus, Skill, UserId,
 };
 use dnd_domain::scenario::{
     FrontClock, HookKind, ScenarioConcept, ScenarioGraph, ScenarioPregen, SceneEdge, SceneId,
@@ -21,11 +21,21 @@ use dnd_domain::scenario::{
 use dnd_rules::pregens::{PregenArchetype, build_themed_pregen};
 
 impl TurnCoordinator {
-    #[allow(clippy::too_many_lines)]
     pub async fn generate_scenario(
         &self,
         chat_id: i64,
         theme: Option<&str>,
+    ) -> Result<ScenarioGraph, EngineError> {
+        self.generate_scenario_with_tone(chat_id, theme, CampaignTone::Classic)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub async fn generate_scenario_with_tone(
+        &self,
+        chat_id: i64,
+        theme: Option<&str>,
+        tone: CampaignTone,
     ) -> Result<ScenarioGraph, EngineError> {
         let sanitized_theme = theme.map(sanitize_theme).filter(|t| !t.is_empty());
         let recent = self
@@ -33,9 +43,11 @@ impl TurnCoordinator {
             .list_recent_chat_scenarios(chat_id, 6)
             .await
             .unwrap_or_default();
-        let selection = {
+        let (selection, dark_twist_active) = {
             let mut rng = rand::rng();
-            scenario_gen::draw_seed_selection(&recent, sanitized_theme.is_some(), &mut rng)
+            let selection =
+                scenario_gen::draw_seed_selection(&recent, sanitized_theme.is_some(), &mut rng);
+            (selection, scenario_gen::roll_dark_twist(tone, &mut rng))
         };
         let seed_tags = selection.seed_tags();
 
@@ -44,8 +56,13 @@ impl TurnCoordinator {
             .builder_reasoning_effort
             .clone()
             .or_else(|| self.dm_reasoning_effort.clone());
-        let pitch_messages =
-            scenario_gen::build_pitch_messages(sanitized_theme.as_deref(), &selection, &recent);
+        let pitch_messages = scenario_gen::build_pitch_messages(
+            sanitized_theme.as_deref(),
+            &selection,
+            &recent,
+            tone,
+            dark_twist_active,
+        );
         let chosen_premise = match self
             .llm
             .complete(CompletionRequest {
@@ -86,6 +103,8 @@ impl TurnCoordinator {
             sanitized_theme.as_deref(),
             &selection,
             &recent,
+            tone,
+            dark_twist_active,
         );
         let mut last_reason = "сценарий не прошел проверку".to_owned();
         for attempt in 0..3 {
@@ -123,11 +142,26 @@ impl TurnCoordinator {
                 .find(|call| call.name == "create_scenario");
             let parsed = matched_call.map_or_else(
                 || Err("модель не вызвала инструмент create_scenario".to_owned()),
-                |call| parse_generated_scenario(&call.arguments),
+                |call| {
+                    let first =
+                        parse_generated_scenario_with_twist(&call.arguments, dark_twist_active);
+                    match first {
+                        Err(ref reason)
+                            if attempt == 2
+                                && dark_twist_active
+                                && (reason.starts_with("hidden_truth:")
+                                    || reason.starts_with("catastrophe_outcome:")) =>
+                        {
+                            parse_generated_scenario_with_twist(&call.arguments, false)
+                                .map(|r| (r, false))
+                        }
+                        other => other.map(|r| (r, dark_twist_active)),
+                    }
+                },
             );
             match parsed {
-                Ok(mut graph) => {
-                    let concept = chosen_premise.map_or_else(
+                Ok(((mut graph, hidden_truth, catastrophe_outcome), effective_twist)) => {
+                    let mut concept = chosen_premise.map_or_else(
                         || ScenarioConcept {
                             atmosphere: selection
                                 .atmosphere
@@ -142,12 +176,18 @@ impl TurnCoordinator {
                         },
                         |premise| premise.into_concept(seed_tags.clone()),
                     );
+                    concept.hidden_truth = hidden_truth;
+                    concept.catastrophe_outcome = catastrophe_outcome;
+                    concept.dark_twist_active = effective_twist;
+                    // Spoiler safety: never log hidden_truth / catastrophe_outcome.
                     tracing::info!(
                         chat_id,
                         title = %graph.title,
                         scenes = graph.scenes.len(),
                         seed_tags = ?concept.seed_tags,
                         palette = ?concept.palette,
+                        tone = tone.code(),
+                        dark_twist_active = effective_twist,
                         "generated scenario"
                     );
                     graph.concept = Some(concept);
@@ -449,6 +489,14 @@ pub(crate) fn create_scenario_tool() -> ToolDefinition {
             "type": "object",
             "properties": {
                 "title": { "type": "string" },
+                "hidden_truth": {
+                    "type": "string",
+                    "description": "Только для мастера: тайная правда за видимой угрозой. Никогда не раскрывай ее в player_intro."
+                },
+                "catastrophe_outcome": {
+                    "type": "string",
+                    "description": "Только для мастера: что ужасного случится, если герои наивно пощадят, спасут угрозу или доверятся ей."
+                },
                 "front_clock": {
                     "type": "object",
                     "properties": {
@@ -557,8 +605,41 @@ pub(crate) fn create_scenario_tool() -> ToolDefinition {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code)]
 pub(crate) fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, String> {
+    parse_generated_scenario_with_twist(args, false).map(|(graph, _, _)| graph)
+}
+
+/// True when a DM-only secret (>= 12 chars, case-insensitive) appears verbatim in any intro.
+fn secret_leaks_into_intro<'a>(
+    secrets: [&str; 2],
+    intros: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let needles: Vec<String> = secrets
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| s.chars().count() >= 12)
+        .collect();
+    intros.into_iter().any(|intro| {
+        let intro = intro.to_lowercase();
+        needles.iter().any(|n| intro.contains(n.as_str()))
+    })
+}
+
+/// DM-only free text from the generator: sanitized, trimmed, capped to 500 chars.
+fn parse_dm_only_text(raw: Option<&Value>) -> String {
+    raw.and_then(Value::as_str)
+        .map(|s| truncate_chars(&sanitize_prompt_data(s), 500))
+        .unwrap_or_default()
+}
+
+/// Parses `create_scenario` args into a validated graph plus DM-only `hidden_truth` and
+/// `catastrophe_outcome`. With `dark_twist_active` both strings must be non-empty.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_generated_scenario_with_twist(
+    args: &Value,
+    dark_twist_active: bool,
+) -> Result<(ScenarioGraph, String, String), String> {
     let title = args
         .get("title")
         .and_then(Value::as_str)
@@ -742,7 +823,31 @@ pub(crate) fn parse_generated_scenario(args: &Value) -> Result<ScenarioGraph, St
             .collect::<Vec<_>>()
             .join("; ")
     })?;
-    Ok(graph)
+    let hidden_truth = parse_dm_only_text(args.get("hidden_truth"));
+    let catastrophe_outcome = parse_dm_only_text(args.get("catastrophe_outcome"));
+    if dark_twist_active {
+        if hidden_truth.is_empty() {
+            return Err(
+                "hidden_truth: ожидается непустая строка (темный поворот активен)".to_owned(),
+            );
+        }
+        if catastrophe_outcome.is_empty() {
+            return Err(
+                "catastrophe_outcome: ожидается непустая строка (темный поворот активен)"
+                    .to_owned(),
+            );
+        }
+    }
+    if secret_leaks_into_intro(
+        [&hidden_truth, &catastrophe_outcome],
+        graph.scenes.values().map(|n| n.player_intro.as_str()),
+    ) {
+        return Err(
+            "player_intro: содержит текст hidden_truth/catastrophe_outcome; убери спойлер из вступления сцены"
+                .to_owned(),
+        );
+    }
+    Ok((graph, hidden_truth, catastrophe_outcome))
 }
 
 pub(crate) fn parse_story_hooks(raw: Option<&Value>) -> Vec<StoryHook> {
@@ -828,4 +933,33 @@ pub(crate) fn parse_story_hooks(raw: Option<&Value>) -> Vec<StoryHook> {
         });
     }
     hooks
+}
+
+#[cfg(test)]
+mod v015_twist_tests {
+    use super::secret_leaks_into_intro;
+
+    #[test]
+    fn detects_verbatim_secret_case_insensitively() {
+        let secrets = ["Смотритель кормит маяк путниками", ""];
+        assert!(secret_leaks_into_intro(
+            secrets,
+            ["Вы видите, что СМОТРИТЕЛЬ кормит маяк путниками, увы."]
+        ));
+    }
+
+    #[test]
+    fn ignores_short_or_absent_secrets() {
+        assert!(!secret_leaks_into_intro(
+            ["яд", "маяк гаснет"],
+            ["яд в чашке, маяк гаснет"]
+        ));
+        assert!(!secret_leaks_into_intro(
+            [
+                "Смотритель кормит маяк путниками",
+                "Берег погрузится во тьму"
+            ],
+            ["Туман у причала, скрипит старая баржа."]
+        ));
+    }
 }

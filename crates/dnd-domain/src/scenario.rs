@@ -245,6 +245,15 @@ pub struct ScenarioConcept {
     /// Axis tags chosen by the seed deck for draw-without-replacement across chat history.
     #[serde(default)]
     pub seed_tags: Vec<String>,
+    /// DM-only secret reality behind the visible threat (never shown to players, never logged).
+    #[serde(default)]
+    pub hidden_truth: String,
+    /// DM-only: what unfolds if the party naively spares, saves, or trusts the threat (never logged).
+    #[serde(default)]
+    pub catastrophe_outcome: String,
+    /// True when the generator rolled a mandatory dark twist for this scenario.
+    #[serde(default)]
+    pub dark_twist_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

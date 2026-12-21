@@ -43,6 +43,7 @@ pub const CB_PREFIX_PERK: &str = "prk:";
 pub const CB_PREFIX_SECRET: &str = "sec:";
 pub const CB_PREFIX_SHARE_HERO: &str = "sh:";
 pub const CB_PREFIX_FORMAT: &str = "fmt:";
+pub const CB_PREFIX_TONE: &str = "tone:";
 pub const CB_PREFIX_INSPIRATION: &str = "ins:";
 pub const CB_PREFIX_PAY: &str = "pay:";
 pub const CB_PREFIX_DETAILS: &str = "dt:";
@@ -96,6 +97,8 @@ impl ButtonPolicy for IronscribeButtonPolicy {
         {
             Some(ButtonStyle::Danger)
         } else {
+            // CB_PREFIX_TONE ("tone:") и прочие: нейтральный стиль по умолчанию.
+            // Выбранный тон отмечается префиксом "✓ " в тексте кнопки.
             None
         };
         ButtonAppearance {

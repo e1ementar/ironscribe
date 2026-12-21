@@ -77,11 +77,12 @@ pub(crate) async fn send_started_oneshot(
             .await
             .map(|(_, intro)| intro)
             .unwrap_or_default();
-        let post = crate::short_post::render_short_start(
+        let post = crate::short_post::render_short_start_with_tone(
             &campaign.name,
             &player_intro,
             window.deadline_ms,
             is_private,
+            campaign.settings.tone,
         );
         let detail = format!(
             "kind={} prose_words={} visible_chars={} has_journal={}",

@@ -4,6 +4,25 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-21
+
+### Для пользователей
+
+- Появились три тона последствий: «Классика» (по умолчанию), «Мрачный» и «Без пощады». Их можно выбрать кнопками в `/new_oneshot` или словом в начале команды (например, `/new_oneshot мрачный детектив`). На стартовой карточке неклассического режима выводится компактная метка, а описание режимов добавлено в `/rules`.
+- Добавлены непредсказуемые мрачные развязки: у сценария может оказаться скрытая правда (`25%` в «Классике», `60%` в «Мрачном», `80%` в «Без пощады»), а последний шаг часов угрозы теперь всегда приводит к необратимой потере. Успешный бросок больше не гарантирует счастливый финал, если игрок сам решил спасти опасную угрозу.
+- Эпилоги получили отдельные заголовки исходов: «Пиррова победа», «Мрачная развязка», «Поражение» и «Гибель отряда». В обычных финалах «Классики» добавлена ненавязчивая строка о режимах «Мрачный» и «Без пощады» в `/new_oneshot`.
+
+### Added
+
+- `CampaignTone` (`Classic`, `Grim`, `Brutal`) with `#[serde(default)]` `CampaignSettings.tone`, UTF-8-safe `parse_prefix_ru`, and `ScenarioConcept.{hidden_truth, catastrophe_outcome, dark_twist_active}` (zero SQL migration required).
+- Probabilistic `roll_dark_twist` (`25% / 60% / 80%`), DM-only `hidden_truth` and `catastrophe_outcome` injection with `secret_leaks_into_intro` spoiler rejection and graceful `attempt == 2` fallback, anti-plot-armor rules, irreversible `max/max` threat clock escalations, and extended `FINISH_OUTCOMES` (`victory`, `pyrrhic`, `dark_twist`, `partial`, `retreat`, `defeat`, `tpk`) exposed via `WindowResolution.{finish_outcome, campaign_tone}`.
+- Tone-aware `start_oneshot_with_length_and_tone` and `replace_oneshot_with_mode_and_tone` (preserving tone and full theme through `ro:` replacement confirmations), two-row `/new_oneshot` tone/format keyboard (`tone:` + `fmt:`, `<= 64` bytes, legacy `fmt:` compatible), start-card tone badge, typed finale headings, and budget-safe Classic finale discovery line (`should_show_tone_discovery`).
+
+### Fixed
+
+- Updated the stale `Rules-Lite` prompt label from `10/13/16` to `шкала сложностей 8-19` and added lethal `0 HP` warning wording for `Brutal` campaigns.
+- `gpt-6.3-astra` and `fable-5.2` cross-review fixes: preserved tone across `ro:` replacement confirmations, enforced `tpk`/`victory`/`pyrrhic` validation against party HP and `clock_maxed_in_finale` plus commit-time outcome normalization, made `clock_max_instruction` tone-aware, added explicit no-twist DM guard when `!dark_twist_active`, moved the party-split rule strictly under multiplayer without scripting hero dialogue, removed playtest-specific prompt examples, bounded `Start` card badge/title fallback inside `520` chars, gated the Classic discovery hint off dark/loss endings and appended it strictly after epilogue prose sizing, prevented `-`/`_` compounds from matching `strip_tone_prefix`, and stabilized `generated_scenarios_are_distinct_isolated_and_survive_restart` fixtures.
+
 ## [0.14.4] - 2026-12-21
 
 ### Для пользователей

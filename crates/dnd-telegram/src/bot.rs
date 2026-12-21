@@ -22,13 +22,13 @@ use crate::{
     CB_PREFIX_FORMAT, CB_PREFIX_INSPIRATION, CB_PREFIX_JOIN, CB_PREFIX_PAY, CB_PREFIX_PERK,
     CB_PREFIX_REST, CB_PREFIX_RESTART_CANCEL, CB_PREFIX_RESTART_OK, CB_PREFIX_REVIVE,
     CB_PREFIX_ROLL, CB_PREFIX_SAFE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, CB_PREFIX_SLOT_CANCEL,
-    CB_PREFIX_SLOT_EDIT, CB_PREFIX_VOTE, TgBot, observe_tg,
+    CB_PREFIX_SLOT_EDIT, CB_PREFIX_TONE, CB_PREFIX_VOTE, TgBot, observe_tg,
 };
 
 use dnd_domain::CampaignId;
 use dnd_domain::event::GameEvent;
 use dnd_domain::memory::EpistemicStatus;
-use dnd_domain::model::{Ability, Campaign, Condition, ItemStatus, UserId};
+use dnd_domain::model::{Ability, Campaign, CampaignTone, Condition, ItemStatus, UserId};
 use dnd_domain::window::{PlayerSlotState, WindowId, WindowPreset};
 use dnd_engine::coordinator::{EngineError, OneshotMode, SubmitOutcome, TurnCoordinator};
 use dnd_rules::pregens::PregenArchetype;
@@ -1279,7 +1279,13 @@ async fn cmd_new_oneshot(
         cmd_guard.mark_ok();
         return Ok(());
     }
-    if raw_arg.trim().is_empty() {
+    let (tone, rest) = if raw_arg.trim().is_empty() {
+        (CampaignTone::Classic, "")
+    } else {
+        CampaignTone::parse_prefix_ru(&raw_arg)
+    };
+    let theme_arg = rest.trim().to_owned();
+    if theme_arg.is_empty() {
         if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
             && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
         {
@@ -1299,8 +1305,8 @@ async fn cmd_new_oneshot(
                 bot,
                 &ctx.metrics,
                 target,
-                "<b>Выберите формат приключения:</b>\n• <b>Вылазка</b>: 1 акт, быстрая игра на час.\n• <b>Вечер</b>: 2 акта, прокачка до 2 уровня.\n• <b>Сага</b>: 3 акта, боссы и прокачка до 3 уровня.\n\n<i>Или сразу с темой: /new_oneshot детектив на дирижабле\nГотовый стартовый ваншот без генерации: /new_oneshot старт</i>",
-                Some(crate::v012::adventure_format_keyboard("")),
+                crate::v012::format_picker_text(),
+                Some(crate::v012::adventure_format_keyboard_with_tone("", tone)),
             )
             .await?;
         }
@@ -1308,7 +1314,7 @@ async fn cmd_new_oneshot(
         return Ok(());
     }
     let now = now_ms();
-    let mode_preview = parse_oneshot_mode(&raw_arg);
+    let mode_preview = parse_oneshot_mode(&theme_arg);
     if let Ok(Some(prev)) = storage.get_campaign_by_chat(chat_id).await
         && let Ok(Some(open_window)) = storage.get_open_window(&prev.id).await
     {
@@ -1341,13 +1347,15 @@ async fn cmd_new_oneshot(
                 let _gen_guard = gen_guard;
                 let progress =
                     GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now).await;
-                let mode = parse_oneshot_mode(&raw_arg);
-                let result = Box::pin(bg_ctx.coordinator.start_oneshot_with_mode(
+                let mode = parse_oneshot_mode(&theme_arg);
+                let result = Box::pin(bg_ctx.coordinator.start_oneshot_with_length_and_tone(
                     chat_id,
                     target.thread_id_i32(),
                     user,
                     WindowPreset::Standard12h,
                     mode,
+                    dnd_domain::model::CampaignMode::Oneshot,
+                    tone,
                     now_ms(),
                 ))
                 .await;
@@ -2841,17 +2849,32 @@ async fn handle_v012_callback(
         }
         return Ok(());
     }
+    if let Some(tone_arg) = data.strip_prefix(CB_PREFIX_TONE) {
+        use teloxide::payloads::EditMessageReplyMarkupSetters as _;
+        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        if let Some(msg) = q.message.as_ref() {
+            let (tone, theme_opt) = crate::v012::parse_tone_callback(tone_arg);
+            let kb =
+                crate::v012::adventure_format_keyboard_with_tone(theme_opt.unwrap_or(""), tone);
+            if let Err(err) = observe_tg(
+                &ctx.metrics,
+                "editMessageReplyMarkup",
+                bot.edit_message_reply_markup(msg.chat().id, msg.id())
+                    .reply_markup(kb)
+                    .send(),
+            )
+            .await
+                && !err.to_string().contains("message is not modified")
+            {
+                tracing::warn!(error = %err, "tone picker edit failed");
+            }
+        }
+        return Ok(());
+    }
     if let Some(fmt_arg) = data.strip_prefix(CB_PREFIX_FORMAT) {
         let _ = bot.answer_callback_query(q.id.clone()).send().await;
         if let Some(msg) = q.message.as_ref() {
-            let (code, theme_opt) = fmt_arg
-                .split_once(':')
-                .map_or((fmt_arg, None), |(c, t)| (c, (!t.is_empty()).then_some(t)));
-            let c_mode = match code {
-                "2" => dnd_domain::model::CampaignMode::Evening,
-                "3" => dnd_domain::model::CampaignMode::Saga,
-                _ => dnd_domain::model::CampaignMode::Oneshot,
-            };
+            let (c_mode, tone, theme_opt) = crate::v012::parse_format_callback(fmt_arg);
             let chat_id = msg.chat().id.0;
             let thread_id = msg
                 .regular_message()
@@ -2889,7 +2912,7 @@ async fn handle_v012_callback(
                 let progress =
                     GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now_ms())
                         .await;
-                let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_length(
+                let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_length_and_tone(
                     chat_id,
                     thread_id,
                     user,
@@ -2898,6 +2921,7 @@ async fn handle_v012_callback(
                         theme: owned_theme.as_deref(),
                     },
                     c_mode,
+                    tone,
                     now_ms(),
                 ))
                 .await;
@@ -3107,6 +3131,7 @@ async fn handle_callback_inner(
     if data.starts_with(CB_PREFIX_SECRET)
         || data.starts_with(CB_PREFIX_PAY)
         || data.starts_with(CB_PREFIX_FORMAT)
+        || data.starts_with(CB_PREFIX_TONE)
         || data.starts_with(CB_PREFIX_ABILITY)
         || data.starts_with(CB_PREFIX_AID)
         || data.starts_with(CB_PREFIX_REVIVE)
@@ -3318,17 +3343,20 @@ async fn handle_ui_token_callback(
                         let progress =
                             GenerationProgress::start(&bg_bot, bg_ctx.metrics.clone(), target, now)
                                 .await;
-                        let mode = parse_oneshot_mode(&requested_arg);
-                        let replace_res = Box::pin(bg_ctx.coordinator.replace_oneshot_with_mode(
-                            chat.0,
-                            target.thread_id_i32(),
-                            user,
-                            &prev_campaign_id,
-                            &window_id,
-                            mode,
-                            now_ms(),
-                        ))
-                        .await;
+                        let (tone, theme_rest) = CampaignTone::parse_prefix_ru(&requested_arg);
+                        let mode = parse_oneshot_mode(theme_rest);
+                        let replace_res =
+                            Box::pin(bg_ctx.coordinator.replace_oneshot_with_mode_and_tone(
+                                chat.0,
+                                target.thread_id_i32(),
+                                user,
+                                &prev_campaign_id,
+                                &window_id,
+                                mode,
+                                tone,
+                                now_ms(),
+                            ))
+                            .await;
                         if let Some(p) = progress {
                             p.finish(&bg_ctx).await;
                         }
@@ -3381,15 +3409,17 @@ async fn handle_ui_token_callback(
                 );
                 return Ok(());
             }
-            let mode = parse_oneshot_mode(&requested_arg);
+            let (tone, theme_rest) = CampaignTone::parse_prefix_ru(&requested_arg);
+            let mode = parse_oneshot_mode(theme_rest);
             let (campaign, window) = try_or_report!(
-                Box::pin(ctx.coordinator.replace_oneshot_with_mode(
+                Box::pin(ctx.coordinator.replace_oneshot_with_mode_and_tone(
                     chat.0,
                     target.thread_id_i32(),
                     user,
                     &cb.campaign_id,
                     &window_id,
                     mode,
+                    tone,
                     now,
                 ))
                 .await,

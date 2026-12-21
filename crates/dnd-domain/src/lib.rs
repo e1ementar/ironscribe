@@ -16,8 +16,8 @@ pub use event::{GameEvent, RecordedEvent, TurnSnapshot};
 pub use memory::{EpisodeSummary, EpistemicEntry, EpistemicStatus};
 pub use model::{
     Ability, AbilityScores, Advantage, Campaign, CampaignId, CampaignRole, CampaignSettings,
-    CharacterId, CharacterSheet, CombatMode, Condition, Item, Locale, PendingRoll, RollId,
-    RollPurpose, RulesetKind, Skill, SpellSlotTier, TurnNumber, TurnTriggerMode, UserId,
+    CampaignTone, CharacterId, CharacterSheet, CombatMode, Condition, Item, Locale, PendingRoll,
+    RollId, RollPurpose, RulesetKind, Skill, SpellSlotTier, TurnNumber, TurnTriggerMode, UserId,
 };
 pub use scenario::{
     FrontClock, ScenarioError, ScenarioGraph, SceneEdge, SceneId, SceneNode,

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use dnd_domain::model::UserId;
+use dnd_domain::model::{CampaignTone, UserId};
 use dnd_domain::window::{ActionWindow, TieBreaker, WindowKind};
 use dnd_engine::WindowResolution;
 use dnd_storage::{PublicTurnRecord, Storage};
@@ -436,7 +436,7 @@ fn assemble_html(
     parts.join("\n")
 }
 
-/// Render a compact opening post for `/new_oneshot` (`Start`, prose `<= 35` words, `<= 520` chars).
+/// Render a compact opening post for `/new_oneshot` (Classic tone, no badge).
 #[must_use]
 pub fn render_short_start(
     campaign_name: &str,
@@ -444,11 +444,35 @@ pub fn render_short_start(
     deadline_ms: u64,
     is_private: bool,
 ) -> RenderedShortPost {
+    render_short_start_with_tone(
+        campaign_name,
+        player_intro,
+        deadline_ms,
+        is_private,
+        CampaignTone::Classic,
+    )
+}
+
+/// Opening post with an optional tone badge (`Режим: <i>Мрачный</i>`) for non-Classic tones.
+/// Prose shrinks first, so `visible_char_budget` is respected with the badge present.
+#[must_use]
+pub fn render_short_start_with_tone(
+    campaign_name: &str,
+    player_intro: &str,
+    deadline_ms: u64,
+    is_private: bool,
+    tone: CampaignTone,
+) -> RenderedShortPost {
     let kind = ShortPostKind::Start;
     let heading = format!(
         "<b>Приключение «{}»</b>",
         escape_html(&normalize_ru_text(campaign_name))
     );
+    let badge: Vec<String> = if tone == CampaignTone::Classic {
+        Vec::new()
+    } else {
+        vec![format!("Режим: <i>{}</i>", escape_html(tone.label_ru()))]
+    };
     let mut sentences = split_sentences(player_intro);
     while sentences.last().is_some_and(|s| s.contains('?')) {
         sentences.pop();
@@ -468,18 +492,35 @@ pub fn render_short_start(
     ];
     let char_budget = kind.visible_char_budget();
     while picked.len() > 1 {
-        let candidate = assemble_html(&heading, &picked.join(" "), &[], &footer);
+        let candidate = assemble_html(&heading, &picked.join(" "), &badge, &footer);
         if count_visible_chars(&candidate) <= char_budget {
             break;
         }
         picked.pop();
     }
     let mut prose = picked.join(" ");
-    let mut main_html = assemble_html(&heading, &prose, &[], &footer);
+    let mut main_html = assemble_html(&heading, &prose, &badge, &footer);
     if count_visible_chars(&main_html) > char_budget {
         prose.clear();
         prose.push_str("История началась, отряд готов действовать.");
+        main_html = assemble_html(&heading, &prose, &badge, &footer);
+    }
+    if count_visible_chars(&main_html) > char_budget {
         main_html = assemble_html(&heading, &prose, &[], &footer);
+    }
+    if count_visible_chars(&main_html) > char_budget {
+        let name: Vec<char> = normalize_ru_text(campaign_name).chars().collect();
+        let mut keep = name.len();
+        while keep > 1 {
+            keep -= 1;
+            let short: String = name[..keep].iter().collect();
+            let clamped = format!("<b>Приключение «{}»</b>", escape_html(short.trim_end()));
+            let candidate = assemble_html(&clamped, &prose, &[], &footer);
+            if count_visible_chars(&candidate) <= char_budget {
+                main_html = candidate;
+                break;
+            }
+        }
     }
     let visible_chars = count_visible_chars(&main_html);
     let prose_words = count_prose_words(&prose);
@@ -597,7 +638,11 @@ fn deadline_line(counter: Option<&str>, window: &ActionWindow) -> String {
 #[allow(clippy::too_many_lines)]
 pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> RenderedShortPost {
     let kind = classify_resolution(res);
-    let heading = kind.heading_html();
+    let heading = if kind == ShortPostKind::Finale {
+        crate::render::finale_heading_html(res.finish_outcome.as_deref())
+    } else {
+        kind.heading_html()
+    };
     let word_budget = kind.prose_word_budget();
     let char_budget = kind.visible_char_budget();
 
@@ -756,6 +801,25 @@ pub fn render_short_resolution(res: &WindowResolution, is_private: bool) -> Rend
     if count_visible_chars(&main_html) > char_budget {
         prose_sentences.clear();
         main_html = assemble_html(heading, "", &chosen_details, &footer);
+    }
+    // Optional discovery line: appended only if it fits; never shrinks the epilogue prose.
+    if kind == ShortPostKind::Finale
+        && crate::render::should_show_tone_discovery(
+            res.campaign_tone,
+            res.finish_outcome.as_deref(),
+        )
+    {
+        let mut with_hint = footer.clone();
+        with_hint.push("Жестче: «Мрачный» / «Без пощады» в /new_oneshot.".to_owned());
+        let candidate = assemble_html(
+            heading,
+            &prose_sentences.join(" "),
+            &chosen_details,
+            &with_hint,
+        );
+        if count_visible_chars(&candidate) <= char_budget {
+            main_html = candidate;
+        }
     }
 
     let journal_html = overflow.then(|| build_journal_html(&clean_rolls, &prioritized_changes));
@@ -1259,6 +1323,8 @@ mod tests {
             nearest_counter: Some("Часы «Обвал» 2/3".into()),
             post_decision: None,
             card_version: 0,
+            finish_outcome: None,
+            campaign_tone: CampaignTone::Classic,
         }
     }
 
@@ -1656,6 +1722,104 @@ mod tests {
                     assert!(data.len() <= 64, "callback_data too long: {}", data.len());
                 }
             }
+        }
+    }
+
+    fn finale_res(outcome: Option<&str>, tone: CampaignTone) -> WindowResolution {
+        let mut res = base_resolution();
+        res.next_window = None;
+        res.is_campaign_finished = true;
+        res.narration = "Отряд дошел до последнего зала. Все решилось одним броском.".into();
+        res.finish_outcome = outcome.map(str::to_owned);
+        res.campaign_tone = tone;
+        res
+    }
+
+    #[test]
+    fn finale_headings_follow_outcome() {
+        for (outcome, expected) in [
+            ("pyrrhic", "<b>Пиррова победа</b>"),
+            ("dark_twist", "<b>Мрачная развязка</b>"),
+            ("defeat", "<b>Поражение</b>"),
+            ("tpk", "<b>Гибель отряда</b>"),
+            ("victory", "<b>Приключение завершено</b>"),
+        ] {
+            assert_eq!(crate::render::finale_heading_html(Some(outcome)), expected);
+            let out =
+                render_short_resolution(&finale_res(Some(outcome), CampaignTone::Grim), false);
+            assert!(out.main_html.starts_with(expected), "{}", out.main_html);
+            assert_clean_ru_typography(&out.main_html);
+        }
+        assert_eq!(
+            crate::render::finale_heading_html(None),
+            "<b>Приключение завершено</b>"
+        );
+    }
+
+    #[test]
+    fn classic_finale_discovery_line_fits_budget_and_is_absent_in_dark_tones() {
+        let hint = "Жестче: «Мрачный» / «Без пощады» в /new_oneshot.";
+        let classic = render_short_resolution(&finale_res(None, CampaignTone::Classic), false);
+        assert!(classic.main_html.contains(hint));
+        assert!(classic.main_html.contains("/export"));
+        assert!(classic.visible_chars <= 700);
+        assert_clean_ru_typography(&classic.main_html);
+
+        for tone in [CampaignTone::Grim, CampaignTone::Brutal] {
+            let out = render_short_resolution(&finale_res(Some("dark_twist"), tone), false);
+            assert!(!out.main_html.contains("Жестче"));
+            assert!(out.main_html.contains("/export"));
+        }
+        for outcome in ["defeat", "tpk", "retreat", "pyrrhic", "dark_twist"] {
+            let out =
+                render_short_resolution(&finale_res(Some(outcome), CampaignTone::Classic), false);
+            assert!(!out.main_html.contains("Жестче"), "{outcome}");
+            assert!(out.main_html.contains("/export"));
+        }
+
+        let mut long = finale_res(Some("victory"), CampaignTone::Classic);
+        long.narration =
+            "Ветер свистит между холодными арками старого моста и поднимает пыль. ".repeat(30);
+        long.state_changes = vec!["Бран потерял 4 HP.".into(), "Тревога 3/4.".into()];
+        long.roll_summaries = (0..6)
+            .map(|i| format!("Герой{i}: 1d20+3 [12] = 15 vs DC 14 (Успех)"))
+            .collect();
+        let out = render_short_resolution(&long, false);
+        assert!(out.visible_chars <= 700, "{}", out.visible_chars);
+        assert!(out.prose_words <= 60);
+    }
+
+    #[test]
+    fn start_card_tone_badge_only_for_non_classic_and_within_budget() {
+        let intro =
+            "На пристани туман. У причала скрипит старая баржа с чужой печатью. Куда двинетесь?";
+        let classic = render_short_start_with_tone(
+            "Пепельный рассвет",
+            intro,
+            1_766_258_400_000,
+            false,
+            CampaignTone::Classic,
+        );
+        assert!(!classic.main_html.contains("Режим:"));
+        let grim = render_short_start_with_tone(
+            "Пепельный рассвет",
+            intro,
+            1_766_258_400_000,
+            false,
+            CampaignTone::Grim,
+        );
+        assert!(grim.main_html.contains("Режим: <i>Мрачный</i>"));
+        let brutal = render_short_start_with_tone(
+            "Пепельный рассвет",
+            intro,
+            1_766_258_400_000,
+            true,
+            CampaignTone::Brutal,
+        );
+        assert!(brutal.main_html.contains("Режим: <i>Без пощады</i>"));
+        for post in [&classic, &grim, &brutal] {
+            assert!(post.visible_chars <= 520);
+            assert_clean_ru_typography(&post.main_html);
         }
     }
 }

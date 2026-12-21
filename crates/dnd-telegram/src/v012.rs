@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use dnd_ai::crypto::KeyCipher;
 use dnd_ai::openai::validate_base_url;
-use dnd_domain::model::{CampaignMode, CharacterSheet, PartySecret, UserId};
+use dnd_domain::model::{CampaignMode, CampaignTone, CharacterSheet, PartySecret, UserId};
 use dnd_rules::combat::{class_abilities_for, level_up_perks};
 use dnd_storage::{ChatByokRecord, ChatMemberTagRecord, StarPaymentRecord, Storage};
 use dnd_telemetry::Metrics;
@@ -33,7 +33,8 @@ use crate::private_delivery::{
 use crate::target::{ChatTarget, send_plain, send_text_html};
 use crate::{
     CB_PREFIX_ABILITY, CB_PREFIX_AID, CB_PREFIX_FORMAT, CB_PREFIX_PAY, CB_PREFIX_PERK,
-    CB_PREFIX_REST, CB_PREFIX_REVIVE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, TgBot, observe_tg,
+    CB_PREFIX_REST, CB_PREFIX_REVIVE, CB_PREFIX_SECRET, CB_PREFIX_SHARE_HERO, CB_PREFIX_TONE,
+    TgBot, observe_tg,
 };
 
 /// Monetization & BYOK feature flags (ALL fail-closed / disabled by default).
@@ -215,20 +216,131 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Build 3-button adventure format selector (`Вылазка` / `Вечер` / `Сага`).
+/// Telegram hard limit for `callback_data`.
+const CALLBACK_DATA_MAX_BYTES: usize = 64;
+
+const ALL_TONES: [CampaignTone; 3] = [
+    CampaignTone::Classic,
+    CampaignTone::Grim,
+    CampaignTone::Brutal,
+];
+
+/// Build `head[:theme]` so the WHOLE string is at most 64 UTF-8 bytes (theme cut on a char boundary).
+fn callback_with_theme(head: &str, theme: &str) -> String {
+    let theme = theme.trim();
+    let room = CALLBACK_DATA_MAX_BYTES.saturating_sub(head.len() + 1);
+    let short = truncate_utf8_bytes(theme, room).trim_end();
+    if short.is_empty() {
+        head.to_owned()
+    } else {
+        format!("{head}:{short}")
+    }
+}
+
+fn tone_from_code(code: &str) -> Option<CampaignTone> {
+    if code.len() == 1 {
+        CampaignTone::from_code(code)
+    } else {
+        None
+    }
+}
+
+/// Build the adventure format selector (Classic tone preselected).
 #[must_use]
 pub fn adventure_format_keyboard(theme: &str) -> InlineKeyboardMarkup {
-    let short_theme = truncate_utf8_bytes(theme.trim(), 48);
-    let suffix = if short_theme.is_empty() {
-        String::new()
-    } else {
-        format!(":{short_theme}")
+    adventure_format_keyboard_with_tone(theme, CampaignTone::Classic)
+}
+
+/// Build the 2-row picker: tone row (`tone:<c|g|b>[:theme]`) and format row
+/// (`fmt:<1|2|3>:<c|g|b>[:theme]`). Every `callback_data` is at most 64 bytes.
+#[must_use]
+pub fn adventure_format_keyboard_with_tone(
+    theme: &str,
+    selected_tone: CampaignTone,
+) -> InlineKeyboardMarkup {
+    let tone_row: Vec<InlineKeyboardButton> = ALL_TONES
+        .iter()
+        .map(|&tone| {
+            let label = if tone == selected_tone {
+                format!("✓ {}", tone.label_ru())
+            } else {
+                tone.label_ru().to_owned()
+            };
+            InlineKeyboardButton::callback(
+                label,
+                callback_with_theme(&format!("{CB_PREFIX_TONE}{}", tone.code()), theme),
+            )
+        })
+        .collect();
+    let code = selected_tone.code();
+    let fmt_button = |label: &str, n: u8| {
+        InlineKeyboardButton::callback(
+            label.to_owned(),
+            callback_with_theme(&format!("{CB_PREFIX_FORMAT}{n}:{code}"), theme),
+        )
     };
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("Вылазка · 1 акт", format!("{CB_PREFIX_FORMAT}1{suffix}")),
-        InlineKeyboardButton::callback("Вечер · 2 акта", format!("{CB_PREFIX_FORMAT}2{suffix}")),
-        InlineKeyboardButton::callback("Сага · 3 акта", format!("{CB_PREFIX_FORMAT}3{suffix}")),
-    ]])
+    InlineKeyboardMarkup::new(vec![
+        tone_row,
+        vec![
+            fmt_button("Вылазка · 1 акт", 1),
+            fmt_button("Вечер · 2 акта", 2),
+            fmt_button("Сага · 3 акта", 3),
+        ],
+    ])
+}
+
+/// Parse the payload after `fmt:`: `<n>`, `<n>:<theme>` (legacy, Classic) or `<n>:<c|g|b>[:<theme>]`.
+#[must_use]
+pub fn parse_format_callback(fmt_arg: &str) -> (CampaignMode, CampaignTone, Option<&str>) {
+    let (code, rest) = fmt_arg
+        .split_once(':')
+        .map_or((fmt_arg, None), |(c, r)| (c, Some(r)));
+    let mode = match code {
+        "2" => CampaignMode::Evening,
+        "3" => CampaignMode::Saga,
+        _ => CampaignMode::Oneshot,
+    };
+    let Some(rest) = rest else {
+        return (mode, CampaignTone::Classic, None);
+    };
+    let (head, tail) = rest
+        .split_once(':')
+        .map_or((rest, None), |(h, t)| (h, Some(t)));
+    match tone_from_code(head) {
+        Some(tone) => (mode, tone, tail.filter(|t| !t.is_empty())),
+        None => (
+            mode,
+            CampaignTone::Classic,
+            (!rest.is_empty()).then_some(rest),
+        ),
+    }
+}
+
+/// Parse the payload after `tone:`: `<c|g|b>` or `<c|g|b>:<theme>`.
+#[must_use]
+pub fn parse_tone_callback(tone_arg: &str) -> (CampaignTone, Option<&str>) {
+    let (code, theme) = tone_arg
+        .split_once(':')
+        .map_or((tone_arg, None), |(c, t)| (c, Some(t)));
+    let tone = tone_from_code(code).unwrap_or(CampaignTone::Classic);
+    (tone, theme.filter(|t| !t.is_empty()))
+}
+
+/// HTML text of the `/new_oneshot` picker (formats + consequence tones).
+#[must_use]
+pub const fn format_picker_text() -> &'static str {
+    concat!(
+        "<b>Выберите формат приключения:</b>\n",
+        "• <b>Вылазка</b>: 1 акт, быстрая игра на час.\n",
+        "• <b>Вечер</b>: 2 акта, прокачка до 2 уровня.\n",
+        "• <b>Сага</b>: 3 акта, боссы и прокачка до 3 уровня.\n\n",
+        "<b>Тон последствий:</b>\n",
+        "• <b>Классика</b>: привычный героический тон, финал чаще светлый.\n",
+        "• <b>Мрачный</b>: победы стоят дороже, финал может быть горьким.\n",
+        "• <b>Без пощады</b>: провалы бьют всерьез, возможна гибель отряда.\n\n",
+        "<i>Сразу с темой и тоном: /new_oneshot мрачный детектив на дирижабле\n",
+        "Готовый стартовый ваншот без генерации: /new_oneshot старт</i>",
+    )
 }
 
 /// Build `/rest` short vs long rest keyboard.
@@ -1122,5 +1234,135 @@ mod tests {
         assert!(parse_stars_payload("v1:evening_1:notint:42").is_none());
         assert!(parse_stars_payload("v2:evening_1:-100123:42").is_none());
         assert!(parse_stars_payload("v1:evening_1:-100123:42:extra").is_none());
+    }
+
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    fn buttons(kb: &InlineKeyboardMarkup) -> Vec<(String, String)> {
+        kb.inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(d) => Some((b.text.clone(), d.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assert_clean_ru(text: &str) {
+        assert!(!text.contains('ё') && !text.contains('Ё'), "yo in: {text}");
+        assert!(!text.contains('—'), "em dash in: {text}");
+        assert!(!text.contains('\u{202f}'), "U+202F in: {text}");
+    }
+
+    #[test]
+    fn format_keyboard_callbacks_fit_64_bytes_with_multibyte_themes() {
+        let themes = [
+            String::new(),
+            "детектив".to_owned(),
+            "ночной детектив про пропавший дирижабль ".repeat(8),
+            "я".repeat(100),
+            "🐉".repeat(30),
+        ];
+        for tone in [
+            CampaignTone::Classic,
+            CampaignTone::Grim,
+            CampaignTone::Brutal,
+        ] {
+            for theme in &themes {
+                let kb = adventure_format_keyboard_with_tone(theme, tone);
+                assert_eq!(kb.inline_keyboard.len(), 2);
+                assert_eq!(kb.inline_keyboard[0].len(), 3);
+                assert_eq!(kb.inline_keyboard[1].len(), 3);
+                for (text, data) in buttons(&kb) {
+                    assert!(data.len() <= 64, "{} bytes: {data}", data.len());
+                    assert_clean_ru(&text);
+                }
+                let checked = kb.inline_keyboard[0]
+                    .iter()
+                    .filter(|b| b.text.starts_with("✓ "))
+                    .count();
+                assert_eq!(checked, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn format_keyboard_roundtrips_through_parsers() {
+        let kb = adventure_format_keyboard_with_tone("ночной детектив", CampaignTone::Grim);
+        let all = buttons(&kb);
+        let (_, fmt2) = &all[4];
+        let (mode, tone, theme) = parse_format_callback(fmt2.strip_prefix("fmt:").unwrap());
+        assert!(matches!(mode, CampaignMode::Evening));
+        assert_eq!(tone, CampaignTone::Grim);
+        assert_eq!(theme, Some("ночной детектив"));
+        let (_, tone_btn) = &all[2];
+        let (t, th) = parse_tone_callback(tone_btn.strip_prefix("tone:").unwrap());
+        assert_eq!(t, CampaignTone::Brutal);
+        assert_eq!(th, Some("ночной детектив"));
+    }
+
+    #[test]
+    fn parse_format_callback_new_and_legacy() {
+        let (m, t, th) = parse_format_callback("1:g:тема");
+        assert!(matches!(m, CampaignMode::Oneshot));
+        assert_eq!((t, th), (CampaignTone::Grim, Some("тема")));
+        let (m, t, th) = parse_format_callback("2:b");
+        assert!(matches!(m, CampaignMode::Evening));
+        assert_eq!((t, th), (CampaignTone::Brutal, None));
+        let (m, t, th) = parse_format_callback("3:c:тема: с двоеточием");
+        assert!(matches!(m, CampaignMode::Saga));
+        assert_eq!((t, th), (CampaignTone::Classic, Some("тема: с двоеточием")));
+        let (m, t, th) = parse_format_callback("1");
+        assert!(matches!(m, CampaignMode::Oneshot));
+        assert_eq!((t, th), (CampaignTone::Classic, None));
+        let (m, t, th) = parse_format_callback("2:тема");
+        assert!(matches!(m, CampaignMode::Evening));
+        assert_eq!((t, th), (CampaignTone::Classic, Some("тема")));
+        let (_, t, th) = parse_format_callback("1:детектив: ночь");
+        assert_eq!((t, th), (CampaignTone::Classic, Some("детектив: ночь")));
+    }
+
+    #[test]
+    fn parse_format_callback_documents_single_letter_theme_collision() {
+        // Known and accepted rare collision: a bare one-letter legacy theme equal to a tone code
+        // is read as a tone code.
+        let (m, t, th) = parse_format_callback("1:c");
+        assert!(matches!(m, CampaignMode::Oneshot));
+        assert_eq!((t, th), (CampaignTone::Classic, None));
+        let (m, t, th) = parse_format_callback("1:кот");
+        assert!(matches!(m, CampaignMode::Oneshot));
+        assert_eq!((t, th), (CampaignTone::Classic, Some("кот")));
+    }
+
+    #[test]
+    fn parse_tone_callback_codes_with_and_without_theme() {
+        assert_eq!(parse_tone_callback("c"), (CampaignTone::Classic, None));
+        assert_eq!(parse_tone_callback("g"), (CampaignTone::Grim, None));
+        assert_eq!(parse_tone_callback("b"), (CampaignTone::Brutal, None));
+        assert_eq!(
+            parse_tone_callback("g:тема"),
+            (CampaignTone::Grim, Some("тема"))
+        );
+        assert_eq!(
+            parse_tone_callback("b:а:б"),
+            (CampaignTone::Brutal, Some("а:б"))
+        );
+        assert_eq!(parse_tone_callback("zzz"), (CampaignTone::Classic, None));
+    }
+
+    #[test]
+    fn picker_text_is_clean_and_mentions_tones() {
+        let text = format_picker_text();
+        assert_clean_ru(text);
+        for needle in [
+            "Классика",
+            "Мрачный",
+            "Без пощады",
+            "/new_oneshot мрачный детектив на дирижабле",
+            "/new_oneshot старт",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
     }
 }

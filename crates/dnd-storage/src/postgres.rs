@@ -2915,6 +2915,7 @@ mod tests {
                 show_en_terms_hint: false,
                 window_preset: dnd_domain::window::WindowPreset::Standard12h,
                 campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
+                tone: dnd_domain::model::CampaignTone::Classic,
             },
             owner: UserId(10),
             members: BTreeMap::from([(UserId(10), CampaignRole::Owner)]),

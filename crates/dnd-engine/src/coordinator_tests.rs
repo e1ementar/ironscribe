@@ -952,6 +952,7 @@ async fn oneshot_at_route_vote(
             show_en_terms_hint: false,
             window_preset: WindowPreset::Standard12h,
             campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
+            tone: dnd_domain::model::CampaignTone::Classic,
         },
         owner,
         members,
@@ -1927,6 +1928,8 @@ async fn multiplayer_three_heroes_prompt_and_digest_include_hero_names() {
 fn valid_scenario_payload(title: &str, start_id: &str, start_intro: &str) -> Value {
     json!({
         "title": title,
+        "hidden_truth": "Настоящий заказчик тайно подменил цель ради чужой гибели.",
+        "catastrophe_outcome": "Если герои пощадят врага, квартал падет к рассвету.",
         "front_clock": {
             "name": "Тревога",
             "max": 4,
@@ -2388,6 +2391,7 @@ async fn live_llm_generate_scenario_smoke() {
                 10_000 + idx * 1_000,
                 prev.as_ref(),
                 prev_win.as_ref(),
+                dnd_domain::model::CampaignTone::Classic,
             )
             .await
             .expect("persist generated scenario");

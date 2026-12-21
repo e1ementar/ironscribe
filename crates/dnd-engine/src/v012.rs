@@ -10,8 +10,8 @@ use dnd_ai::provider::ToolDefinition;
 use dnd_domain::dice::DiceExpression;
 use dnd_domain::event::GameEvent;
 use dnd_domain::model::{
-    Ability, Campaign, CampaignId, CampaignMode, CampaignProjection, CharacterSheet, Condition,
-    PartySecret, TurnNumber, UserId,
+    Ability, Campaign, CampaignId, CampaignMode, CampaignProjection, CampaignTone, CharacterSheet,
+    Condition, PartySecret, TurnNumber, UserId,
 };
 use dnd_domain::scenario::{
     CombatEnemy, ScenarioGraph, SceneEdge, SceneId, SceneKind, SceneNode, SceneTrack,
@@ -684,8 +684,34 @@ impl TurnCoordinator {
         campaign_mode: CampaignMode,
         now_ms: u64,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
+        self.start_oneshot_with_length_and_tone(
+            chat_id,
+            thread_id,
+            owner,
+            preset,
+            mode,
+            campaign_mode,
+            CampaignTone::Classic,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Start an adventure with an explicit [`CampaignMode`] and [`CampaignTone`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_oneshot_with_length_and_tone(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        owner: UserId,
+        preset: WindowPreset,
+        mode: OneshotMode<'_>,
+        campaign_mode: CampaignMode,
+        tone: CampaignTone,
+        now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
         let (mut campaign, window) = self
-            .start_oneshot_with_mode(chat_id, thread_id, owner, preset, mode, now_ms)
+            .start_oneshot_with_mode_and_tone(chat_id, thread_id, owner, preset, mode, tone, now_ms)
             .await?;
         if campaign_mode != CampaignMode::Oneshot {
             campaign.settings.campaign_mode = campaign_mode;
