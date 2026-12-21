@@ -123,7 +123,7 @@ CONTENT = {
                 "Check: Dexterity (Thieves' Tools), Formula: 1d20+3, DC 14. Failure cost: the pick snaps loudly and alerts the tavern watch.",
             ),
             (
-                "Ironscribe · Deterministic roll & resolution",
+                "Ironscribe · Dice roll and outcome",
                 "Roll: 1d20 [15] + 3 = 18. You slip the latch open silently and spot a servant with a seven-feathered raven tattoo. Episode #1 summary saved (/summary).",
             ),
         ],

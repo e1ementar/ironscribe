@@ -10,7 +10,7 @@ version:
 
 positioning: >-
   Open-source Rust AI Dungeon Master bot for Telegram group chats and Forum Topics:
-  deterministic 5e dice engine, async turn windows, 2D PNG battlemaps, Privacy Mode ON,
+  Rust dice roller and 5e rules engine, async turn windows, 2D PNG battlemaps, Privacy Mode ON,
   no admin rights required, dual SQLite and PostgreSQL 19 storage.
 
 surfaces:

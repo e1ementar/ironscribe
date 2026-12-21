@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md) | [Project page](https://websanya.github.io/ironscribe/)
 
-Ironscribe is an open-source AI Dungeon Master bot for async D&D 5e games in Telegram chats, written in Rust. The language model narrates scenes and builds oneshot graphs, while a deterministic Rust engine owns dice rolls, turn windows, character sheets, and 2D tactical maps.
+Ironscribe is an open-source Telegram bot for asynchronous D&D 5e games. An AI Dungeon Master narrates scenes and plans adventures. The Rust engine rolls the dice, applies the rules, tracks turns and character sheets, and draws tactical maps.
 
 ## Why it exists
 
@@ -85,7 +85,7 @@ set -a && source .env && set +a
 - `crates/dnd-rules` implements SRD 2014, SRD 2024, Rules-Lite, pregens, combat rules, SRD bestiary, and JSON importers.
 - `crates/dnd-storage` provides SQLite and PostgreSQL 19 repositories with migrations, atomic turn commits, outbox claims, and full-text search.
 - `crates/dnd-ai` wraps OpenAI-compatible providers, DNS/host SSRF guards, thinking-model `extra_content` passthrough, and `XChaCha20-Poly1305` key encryption.
-- `crates/dnd-engine` coordinates turn windows, procedural scenario generation, stakes proposals, deterministic rolls, and strict tool-calling loops.
+- `crates/dnd-engine` coordinates turn windows, procedural scenario generation, stakes proposals, dice rolls, and strict tool-calling loops.
 - `crates/dnd-map` handles 2D grids, line of sight, cover, AoE templates, and pure-Rust PNG rendering.
 - `crates/dnd-telemetry` serves OpenMetrics `/metrics`, `/healthz`, fail-closed `/admin/stats`, structured Loki JSON logs with `trace_id`, OTel traces, and Sentry reporting.
 - `crates/dnd-telegram` runs the throttled `teloxide` + `tg-raw` bot adapter, outbox delivery, deadline reminders, and sweeper.
