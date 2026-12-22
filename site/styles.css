@@ -430,7 +430,7 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .js .log { overflow-y: auto; }
   .js .msg:has(button:enabled) { order: 1; }
 }
-@media (min-width: 600px) and (max-width: 1060px) and (max-height: 560px) {
+@media (orientation: landscape) and (max-width: 1060px) and (max-height: 560px) {
   .journey { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }
   .hero { grid-area: 1 / 1 / 2 / 3; }
   .pitch { max-width: 52%; padding-top: 70px; }
@@ -438,7 +438,11 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .hero p { margin: 8px 0 14px; font-size: 17px; }
   .chat { grid-area: 1 / 2 / 3 / 3; top: 4svh; height: 92svh; }
   .js .chat:not(.is-forged) { transform: rotate(-4deg) scale(.6); }
-  .note { top: 40px; }
+  .note { top: 40px; padding: 26px 24px 24px; font-size: 15px; }
+  .note h2 { font-size: 21px; }
+  .msg { max-width: 100%; font-size: 15px; }
+  .msg dl div { flex-wrap: wrap; gap: 0 14px; }
+  .keys { flex-wrap: wrap; }
 }
 
 /* without scripts the whole chat is simply readable */
