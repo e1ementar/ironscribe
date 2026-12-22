@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
   <meta name="color-scheme" content="dark light">
   <meta id="meta-theme-color" name="theme-color" content="#0b1017">
-  <title>Ironscribe, Telegram-бот для партий в D&amp;D 5e с ИИ-мастером</title>
+  <title>Ironscribe, Telegram-бот для D&amp;D 5e с ИИ-мастером</title>
   <meta name="description" content="Играйте в D&amp;D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.">
   <link rel="canonical" href="https://websanya.github.io/ironscribe/ru/">
   <link rel="alternate" hreflang="en" href="https://websanya.github.io/ironscribe/">
@@ -23,7 +23,7 @@
   <link rel="preload" as="font" type="font/woff2" href="../fonts/alegreya-cyrillic.woff2" crossorigin>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ironscribe">
-  <meta property="og:title" content="Ironscribe, Telegram-бот для партий в D&amp;D 5e с ИИ-мастером">
+  <meta property="og:title" content="Ironscribe, Telegram-бот для D&amp;D 5e с ИИ-мастером">
   <meta property="og:description" content="Играйте в D&amp;D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.">
   <meta property="og:url" content="https://websanya.github.io/ironscribe/ru/">
   <meta property="og:locale" content="ru_RU">
@@ -32,12 +32,12 @@
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Ironscribe открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <meta property="og:image:alt" content="Ironscribe. На страницах раскрытой книги под дождем стоит городок. D&amp;D 5e в группе Telegram.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Ironscribe, Telegram-бот для партий в D&amp;D 5e с ИИ-мастером">
+  <meta name="twitter:title" content="Ironscribe, Telegram-бот для D&amp;D 5e с ИИ-мастером">
   <meta name="twitter:description" content="Играйте в D&amp;D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.">
   <meta name="twitter:image" content="https://websanya.github.io/ironscribe/og-image-ru.png">
-  <meta name="twitter:image:alt" content="Ironscribe открытый ИИ-мастер для D&amp;D 5e в Telegram на Rust">
+  <meta name="twitter:image:alt" content="Ironscribe. На страницах раскрытой книги под дождем стоит городок. D&amp;D 5e в группе Telegram.">
   <script src="../theme-init.js"></script>
   <link rel="stylesheet" href="../styles.css">
   <script type="application/ld+json">
@@ -88,12 +88,12 @@
       ],
       "featureList": [
         "Броски кубиков и правила 5e на Rust",
-        "Ставки до каждого броска",
-        "Ходы со сроком, паузой и пересказом",
+        "Сложность проверки и цена провала до броска",
+        "Время на ход, пауза и краткая сводка",
         "Голосования отряда",
-        "Карты боя в чате",
+        "План таверны из стартового приключения по команде /map",
         "Тоны кампании: «Классика», «Мрачный», «Без пощады»",
-        "Импорт персонажей из Foundry VTT и D&D Beyond"
+        "Готовые персонажи четырех классов по команде /join"
       ],
       "author": {
         "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -108,7 +108,7 @@
       "@type": "WebPage",
       "@id": "https://websanya.github.io/ironscribe/ru/#webpage",
       "url": "https://websanya.github.io/ironscribe/ru/",
-      "name": "Ironscribe, Telegram-бот для партий в D&D 5e с ИИ-мастером",
+      "name": "Ironscribe, Telegram-бот для D&D 5e с ИИ-мастером",
       "description": "Играйте в D&D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.",
       "inLanguage": "ru-RU",
       "isPartOf": {
@@ -134,6 +134,8 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Перейти к содержимому</a>
+  <div class="desk"></div>
+  <div class="dark"></div>
   <canvas id="world" aria-hidden="true"></canvas>
   <header class="top">
     <a class="brand" href="./">
@@ -154,88 +156,95 @@
   </header>
 
   <main id="main">
-    <section class="hero" id="hero">
-      <h1>D&amp;D 5e прямо в группе Telegram</h1>
-      <p>ИИ-мастер ведет историю. Кубики бросает код. Собираться в чате одновременно не нужно.</p>
-      <a class="plate" href="#install">Запустить своего бота</a>
-      <a class="hint" href="#tavern">Листайте, чтобы пройти с отрядом одно приключение</a>
-    </section>
-
     <div class="journey">
+      <section class="hero" id="hero">
+        <div class="pitch">
+          <h1>D&amp;D 5e в группе Telegram</h1>
+          <p>ИИ-мастер ведет историю, а кубики бросает код. Каждый ходит, когда есть время.</p>
+          <a class="plate" href="#install">Запустить своего бота</a>
+          <a class="hint" href="#tavern">Листайте, чтобы попасть в город</a>
+        </div>
+      </section>
       <div class="stops">
           <section class="stop" id="tavern">
             <div class="note">
               <h2>Болтайте сколько угодно. Бот подождет.</h2>
-              <p>Спорьте, стройте планы, шлите мемы. Ironscribe видит только команды, кнопки и ответы на свои сообщения. Когда герой готов действовать, ответьте на сцену.</p>
+              <p>Обсуждайте план прямо в чате. Когда решите сходить, ответьте реплаем на сцену и напишите, что делает персонаж.</p>
             </div>
           </section>
           <section class="stop" id="stakes">
             <div class="note">
               <h2>Риск виден до броска</h2>
-              <p>Сначала вы видите проверку, сложность и цену провала. Потом код бросает кубик и показывает расчет. ИИ на результат не влияет.</p>
+              <p>Сначала вы видите проверку, сложность DC и цену провала. Нажмите «Рискнуть», чтобы движок бросил кубик, или «Безопасно», если можно обойтись без броска.</p>
             </div>
           </section>
           <section class="stop" id="fork">
             <div class="note">
               <h2>На развилке отряд голосует</h2>
-              <p>Решают те, кто на связи, поэтому молчун никого не задержит. Сейчас голоса разделились. Ваш голос в чате решит спор.</p>
+              <p>Решают те, кто на связи, так что игра не встает. Торин за темный ход, Бран за мост. Решите спор в чате.</p>
             </div>
           </section>
           <section class="stop" id="road">
             <div class="note">
               <h2>Занятой друг не остановит игру</h2>
-              <p>Ход открыт 12 часов и закрывается раньше, если все уже сходили. Пропустили? Героя за это не накажут. Команда /resume коротко расскажет, что было.</p>
+              <p>Обычно на ход дают 12 часов, а если все сходили, он закрывается раньше. За пропуск штрафа нет. Команда /summary покажет, что вы пропустили.</p>
             </div>
           </section>
           <section class="stop" id="attic">
             <div class="note">
-              <h2>Бой идет по клеткам</h2>
-              <p>Дистанция, укрытия и линия видимости считаются по правилам 5e. Отправьте /map, и бот нарисует поле боя прямо в чате.</p>
+              <h2>Враги бьют по вашему AC</h2>
+              <p>Атаки врагов против вашего AC и урон считает движок на Rust. Бросок на пару очков ниже сложности все равно проходит, но с ценой.</p>
             </div>
           </section>
           <section class="stop" id="ending">
             <div class="note">
               <h2>Не каждый финал добрый</h2>
-              <p>Тон выбирают на старте: «Классика», «Мрачный» или «Без пощады». Чем он темнее, тем чаще в истории спрятана неприятная правда.</p>
+              <p>Для нового приключения выберите тон: «Классика», «Мрачный» или «Без пощады». Чем он жестче, тем чаще в сюжете темный поворот, а «Без пощады» грозит гибелью при 0 HP.</p>
             </div>
           </section>
       </div>
-      <aside class="chat" aria-label="Запись группового чата">
+      <aside class="chat" aria-label="Пример игры в чате">
+        <p class="status" aria-hidden="true">19:42</p>
         <header>
           <img src="../favicon.svg" alt="" width="36" height="36">
           <p><b>Пепельный рассвет</b><span>4 игрока и Ironscribe</span></p>
         </header>
         <div class="log">
           <ol>
+            <li class="msg lyra" data-at="0"><p class="who">Лира</p><p>кто сегодня в днд?</p></li>
+            <li class="msg torin" data-at="0"><p class="who">Торин</p><p>я с вами, только смена до ночи</p></li>
+            <li class="msg elara" data-at="0"><p class="who">Элара</p><p>я в метро, давайте</p></li>
+            <li class="msg bran" data-at="0"><p class="who">Бран</p><p><code>/new_oneshot</code></p></li>
             <li class="msg bot" data-at="1.02"><p class="who">Ironscribe</p><p class="scene">Таверна «Сломанное весло»</p><p>За окном ливень. У камина спорят о пропавших учениках гильдии.</p><p class="ask">Что делаете?</p></li>
-            <li class="msg torin" data-at="1.16"><p class="who">Торин</p><p>слуга все время прячет запястье, видели?</p></li>
-            <li class="msg elara" data-at="1.3"><p class="who">Элара</p><p>минуту, моя остановка</p></li>
-            <li class="msg lyra" data-at="1.46"><p class="who">Лира</p><p class="quote">Таверна «Сломанное весло»</p><p>Угощаю слугу и пытаюсь разглядеть запястье</p></li>
-            <li class="msg bot" data-at="2.0"><p class="who">Ironscribe</p><p class="scene">Ставки · Лира</p><p>Понял так: отвлечь слугу выпивкой и увидеть, что он прячет.</p><dl><div><dt>Проверка</dt><dd>Ловкость рук</dd></div><div><dt>Формула</dt><dd>1d20+5</dd></div><div><dt>Цель</dt><dd>DC 13</dd></div><div><dt>Цена провала</dt><dd>слуга уйдет через черный ход</dd></div></dl><div class="keys" aria-hidden="true"><span class="key is-pressed">🎲 Рискнуть</span><span class="key">🛡 Безопасно</span></div></li>
-            <li class="msg bot" data-at="2.42"><p class="who">Ironscribe</p><p class="roll">Лира · 1d20+5 [14] = 19 против 13 · успех</p><p>Ворон с семью перьями. Слуга замечает ваш взгляд и бледнеет.</p></li>
-            <li class="msg bot" data-at="3.0"><p class="who">Ironscribe</p><p class="scene">Западная арка</p><p>Под аркой развилка. Слева темный ход, справа мост.</p><div class="keys keys-stacked"><button class="key" type="button" data-vote="passage" aria-pressed="false">Свернуть в темный ход</button><button class="key" type="button" data-vote="bridge" aria-pressed="false">Выйти к дозорному у моста</button></div></li>
-            <li class="msg torin" data-at="3.14"><p class="who">Торин</p><p>в ход, конечно</p></li>
-            <li class="msg bran" data-at="3.26"><p class="who">Бран</p><p>мост. в ходах мы обычно умираем</p></li>
-            <li class="msg bot" data-at="3.3" data-when="voted-passage"><p class="who">Ironscribe</p><p>Отряд решил: темный ход.</p></li>
-            <li class="msg bot" data-at="3.3" data-when="voted-bridge"><p class="who">Ironscribe</p><p>Отряд решил: мост.</p></li>
-            <li class="msg bot" data-at="3.66" data-when="tie"><p class="who">Ironscribe</p><p>Время вышло, голоса поровну. Решает выбор капитана: мост.</p></li>
-            <li class="msg bot" data-at="4.02" data-when="bridge"><p class="who">Ironscribe</p><p class="scene">Переговоры у моста</p><p>Дозорный поворачивается к вам. Он даст проводника к чердаку в обмен на услугу.</p></li>
+            <li class="msg torin" data-at="1.16"><p class="who">Торин</p><p>видели, как слуга рукав одергивает?</p></li>
+            <li class="msg elara" data-at="1.3"><p class="who">Элара</p><p>сек, моя остановка</p></li>
+            <li class="msg lyra" data-at="1.46"><p class="who">Лира</p><p class="quote">Таверна «Сломанное весло»</p><p>Ставлю слуге кружку и незаметно сдвигаю ему рукав</p></li>
+            <li class="msg bot" data-at="2.0"><p class="who">Ironscribe</p><p class="scene">Ставки · Лира</p><p>Понял так: незаметно сдвинуть рукав слуги, пока он берет кружку.</p><dl><div><dt>Проверка</dt><dd>Ловкость рук</dd></div><div><dt>Формула</dt><dd>1d20+5</dd></div><div><dt>Цель</dt><dd>DC 13</dd></div><div><dt>Цена провала</dt><dd>слуга уйдет через черный ход</dd></div></dl><div class="keys" aria-hidden="true"><span class="key is-pressed">🎲 Рискнуть</span><span class="key">🛡 Безопасно</span></div></li>
+            <li class="msg bot" data-at="2.42"><p class="who">Ironscribe</p><p class="roll">Лира · 1d20+5 [14] = 19 против 13 · критический успех</p><p>На запястье татуировка ворона с семью перьями. Слуга так ничего и не заметил.</p></li>
+            <li class="msg bot" data-at="3.0"><p class="who">Ironscribe</p><p class="scene">Западная арка</p><p>Под аркой развилка. Слева темный ход, справа у моста стоит дозорный.</p><div class="keys keys-stacked"><button class="key" type="button" data-vote="passage" aria-pressed="false">Свернуть в темный ход</button><button class="key" type="button" data-vote="bridge" aria-pressed="false">Выйти к дозорному у моста</button></div></li>
+            <li class="msg torin" data-at="3.14"><p class="who">Торин</p><p>в темный ход, конечно</p></li>
+            <li class="msg bran" data-at="3.26"><p class="who">Бран</p><p>я за мост. в таких проходах нас обычно убивают</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-passage"><p class="who">Ironscribe</p><p>Выбран маршрут «Свернуть в темный ход».</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-bridge"><p class="who">Ironscribe</p><p>Выбран маршрут «Выйти к дозорному у моста».</p></li>
+            <li class="msg bot" data-at="3.66" data-when="tie"><p class="who">Ironscribe</p><p>Время вышло, голоса поровну. Решает капитан: мост.</p></li>
+            <li class="msg bot" data-at="4.02" data-when="bridge"><p class="who">Ironscribe</p><p class="scene">Переговоры у моста</p><p>Дозорный обещает найти проводника на чердак. Взамен просит об услуге.</p></li>
             <li class="msg bot" data-at="4.02" data-when="passage"><p class="who">Ironscribe</p><p class="scene">Засада в нише</p><p>Ход сужается. Из темноты выходят бандиты с веревками и крючьями.</p></li>
             <li class="msg bran" data-at="4.18" data-when="bridge"><p class="who">Бран</p><p>Спрашиваю, что за услуга</p></li>
             <li class="msg lyra" data-at="4.18" data-when="passage"><p class="who">Лира</p><p>Бросаю песок в глаза главарю</p></li>
-            <li class="msg bot" data-at="4.32"><p class="who">Ironscribe</p><p>Сходили: Лира, Бран, Элара · Ждем: Торин</p></li>
-            <li class="msg bot" data-at="4.5"><p class="who">Ironscribe</p><p>Срок вышел. История идет дальше, Торин цел.</p></li>
-            <li class="msg torin" data-at="4.64"><p class="who">Торин</p><p><code>/resume</code> простите, двойная смена</p></li>
-            <li class="msg bot" data-at="5.02"><p class="who">Ironscribe</p><p class="scene">Финал: чердак «Кривого ключа»</p><p>Алтарь «Пепельного рассвета». Пропавшие ученики заперты в меловом круге.</p></li>
-            <li class="msg torin" data-at="5.18"><p class="who">Торин</p><p><code>/map</code></p></li>
-            <li class="msg bot" data-at="5.28"><p class="who">Ironscribe</p><svg class="battle-map" viewBox="-2 -2 144 144" role="img" aria-label="Карта боя: отряд на чердаке, хранитель алтаря и двое учеников в меловом круге"><path class="grid" d="M0 0V140M0 0H140M20 0V140M0 20H140M40 0V140M0 40H140M60 0V140M0 60H140M80 0V140M0 80H140M100 0V140M0 100H140M120 0V140M0 120H140M140 0V140M0 140H140"/><rect class="altar" x="50" y="4" width="40" height="13"/><circle class="chalk" cx="110" cy="60" r="21"/><circle class="torin" cx="30" cy="110" r="7"/><circle class="lyra" cx="70" cy="110" r="7"/><circle class="bran" cx="110" cy="90" r="7"/><circle class="elara" cx="30" cy="70" r="7"/><circle class="foe" cx="70" cy="50" r="7"/><circle class="foe" cx="30" cy="50" r="7"/><circle class="ally" cx="110" cy="50" r="7"/><circle class="ally" cx="110" cy="70" r="7"/></svg></li>
+            <li class="msg bot" data-at="4.32"><p class="who">Ironscribe</p><p>Готовы: Лира, Бран, Элара · Ждем: Торин</p></li>
+            <li class="msg bot" data-at="4.5"><p class="who">Ironscribe</p><p>Время вышло. Торин пропускает ход без штрафа.</p></li>
+            <li class="msg torin" data-at="4.64"><p class="who">Торин</p><p><code>/summary</code></p></li>
+            <li class="msg bot" data-at="5.02"><p class="who">Ironscribe</p><p class="scene">Финал: чердак «Кривого ключа»</p><p>Пропавшие ученики заперты в меловом круге. На алтаре тот же ворон, что и на запястье слуги.</p></li>
+            <li class="msg torin" data-at="5.18"><p class="who">Торин</p><p>Встаю между хранителем и учениками, поднимаю щит</p></li>
+            <li class="msg bot" data-at="5.28"><p class="who">Ironscribe</p><p>Хранитель алтаря атакует Торина (AC 16): d20(10)+5 = 15 -&gt; МИМО</p></li>
             <li class="msg bran" data-at="5.44"><p class="who">Бран</p><p>Вытаскиваю учеников из круга</p></li>
-            <li class="msg bot" data-at="5.58"><p class="who">Ironscribe</p><p class="roll">Бран · 1d20+2 [12] = 14 против 15 · успех с ценой</p><p>Ученики на свободе. Но посох хранителя находит вас первым.</p></li>
-            <li class="msg bot" data-at="6.02"><p class="who">Ironscribe</p><p class="scene">Пиррова победа</p><p>Ученики живы. Рассвет за окном серый от пепла.</p></li>
+            <li class="msg bot" data-at="5.58"><p class="who">Ironscribe</p><p class="roll">Бран · 1d20+2 [12] = 14 против 15 · успех с ценой</p><p>Вы вытаскиваете учеников из круга. Хранитель бьет вас посохом по ребрам.</p></li>
+            <li class="msg bot" data-at="6.02"><p class="who">Ironscribe</p><p class="scene">Пиррова победа</p><p>Ученики спасены. Из окна чердака видно, как горят причалы.</p></li>
             <li class="msg elara" data-at="6.2"><p class="who">Элара</p><p>через неделю в то же время?</p></li>
-            <li class="msg torin" data-at="6.34"><p class="who">Торин</p><p>нет никакого времени, в этом и смысл</p></li>
+            <li class="msg torin" data-at="6.34"><p class="who">Торин</p><p>запускай следующий, я утром подтянусь</p></li>
           </ol>
         </div>
+        <p class="composer" aria-hidden="true">Сообщение</p>
       </aside>
     </div>
 
@@ -243,9 +252,9 @@
       <section class="leaf" id="install">
         <h2>Соберите свой стол</h2>
         <ol>
-          <li>Создайте бота в @BotFather. Group Privacy оставьте включенным.</li>
-          <li>Получите ключ API для модели с tool calling: OpenRouter, Google AI Studio, OpenAI или своя Ollama.</li>
-          <li>Запустите сервер, вписав токен и ключ в <code>.env</code>.
+          <li>Создайте бота через @BotFather. Оставьте режим Group Privacy включенным.</li>
+          <li>Выберите модель с поддержкой tool calling. Получите API-ключ в OpenRouter, Google AI Studio или OpenAI.</li>
+          <li>Скопируйте <code>.env.example</code> в <code>.env</code>. Укажите токен бота, адрес API, ключ и название модели. Затем запустите бота.
             <div class="tabs" role="tablist" aria-label="Запуск">
               <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">SQLite</button>
               <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Postgres 19</button>
@@ -274,19 +283,19 @@ set -a &amp;&amp; source .env &amp;&amp; set +a
 ./target/release/ironscribe</code></pre>
             </div>
           </li>
-          <li>Добавьте бота в группу и отправьте <code>/new_oneshot</code>.</li>
+          <li>Добавьте бота в группу. Чтобы сыграть в это приключение, отправьте <code>/new_oneshot старт</code>.</li>
         </ol>
       </section>
       <section class="leaf" id="faq">
         <h2>Перед первым броском</h2>
-          <h3>Бот читает всю нашу переписку?</h3>
-          <p>Нет. При включенном Group Privacy Telegram передает боту только команды, нажатия кнопок и ответы на его сообщения.</p>
-          <h3>Может ли ИИ подкрутить бросок или здоровье героя?</h3>
-          <p>Нет. Кубики бросает код на Rust, а изменения здоровья и предметов проверяет движок.</p>
+          <h3>Бот примет обычное сообщение за заявку?</h3>
+          <p>Нет. Оставьте Group Privacy включенным и общайтесь как обычно. Чтобы заявить действие, ответьте на сообщение мастера с текущей сценой.</p>
+          <h3>Может ли ИИ подкрутить бросок?</h3>
+          <p>Нет. Кубики бросает движок на Rust. В чате видно, что выпало на кубике и какие модификаторы сработали.</p>
           <h3>Можно играть своим персонажем?</h3>
-          <p>Да, загрузите JSON из Foundry VTT или D&amp;D Beyond. Или отправьте /join и выберите готового воина, плута, жреца или мага.</p>
+          <p>Загрузить свой лист персонажа через бота пока нельзя. Отправьте /join, чтобы выбрать воина, плута, жреца или мага, а имя можно сменить через /rename.</p>
           <h3>Сколько это стоит?</h3>
-          <p>Бот бесплатный, код открыт. Платите только провайдеру модели за токены, а с локальной моделью ничего.</p>
+          <p>Бот бесплатный, исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели.</p>
       </section>
     </div>
   </main>

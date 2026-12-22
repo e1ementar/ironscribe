@@ -22,7 +22,16 @@
   --plate: url(assets/plate-night.webp);
   --medal: url(assets/medal-night.webp);
   --still: url(assets/world-night.webp);
+  --desk: url(assets/desk-night.webp);
+  --desk-edge: rgba(6, 5, 8, .82);
+  --phone-glow: rgba(224, 138, 48, .5);
+  --phone-screen: #0e1621;
+  --phone-bar: #17212b;
+  --phone-bubble: #1d2a38;
+  --phone-mine: #2b5278;
+  --phone-ink: #f2f5f8;
   --page: #e7d2a3;
+  --page-veil: rgba(222, 192, 134, .3);
   --on-world: #f6e6c4;
   --on-world-shadow: 0 2px 3px #000, 0 0 22px rgba(5, 8, 14, .95), 0 0 60px rgba(5, 8, 14, .8);
   --gilt: linear-gradient(#fff6d8 8%, #f3cd7f 42%, #b57a30 60%, #f0c778 88%);
@@ -44,7 +53,16 @@
   --plate: url(assets/plate-dawn.webp);
   --medal: url(assets/medal-dawn.webp);
   --still: url(assets/world-dawn.webp);
+  --desk: url(assets/desk-dawn.webp);
+  --desk-edge: rgba(255, 248, 236, .8);
+  --phone-glow: rgba(255, 196, 92, .75);
+  --phone-screen: #c6d9e8;
+  --phone-bar: #ffffff;
+  --phone-bubble: #ffffff;
+  --phone-mine: #e3fbcf;
+  --phone-ink: #14181d;
   --page: #fbf4e0;
+  --page-veil: rgba(251, 244, 224, .3);
   --on-world: #33304f;
   --on-world-shadow: 0 0 14px #fff, 0 0 34px #fff, 0 0 60px rgba(255, 255, 255, .9);
   --gilt: linear-gradient(#6d5a9c 5%, #3a3768 45%, #8a5a2a 92%);
@@ -63,6 +81,7 @@ body {
   background: #0b1017;
   color: var(--on-world);
   font: 500 19px/1.42 var(--text);
+  font-variant-numeric: lining-nums;
 }
 h1, h2, h3, p, ol, dl, dd { margin: 0; padding: 0; }
 ol { list-style: none; }
@@ -128,7 +147,16 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
 
 /* ---------- hero ---------- */
 
-.hero { min-height: 100svh; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 110px clamp(20px, 5vw, 84px) 60px; }
+.hero { grid-area: 1 / 1 / 2 / 4; min-height: 230svh; pointer-events: none; }
+.pitch { position: sticky; top: 0; z-index: 3; min-height: 100svh; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 110px clamp(4px, 2.6vw, 44px) 60px; }
+.pitch > a { pointer-events: auto; }
+
+/* The desk is the ordinary world. The dark covers it and the phone, but not the town. */
+.desk { position: fixed; inset: 0; z-index: -1; display: none; background: radial-gradient(75vmax 60vmax at 70% 45%, transparent, var(--desk-edge) 85%), var(--desk) 0 0 / 760px; }
+.is-portal .desk { display: block; }
+.dark { position: fixed; inset: 0; z-index: -1; opacity: 0; background: #0b1017; pointer-events: none; will-change: opacity; }
+.is-portal .dark, .is-portal #world { z-index: 2; pointer-events: none; }
+.is-portal.no-world #world { display: none; }
 .hero h1 {
   max-width: 6.6em;
   font: 900 clamp(46px, 6.5vw, 104px)/.9 var(--display);
@@ -160,6 +188,7 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
 
 /* ---------- the journey ---------- */
 
+.stops { grid-area: 2 / 1; }
 .journey { display: grid; grid-template-columns: minmax(290px, 380px) 1fr minmax(330px, 410px); padding: 0 clamp(16px, 2.6vw, 44px); }
 .stop { min-height: 185svh; }
 .stop:last-child { min-height: 150svh; }
@@ -169,6 +198,7 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
   padding: 46px 42px 48px;
   color: var(--ink);
   transform: rotate(-1.3deg);
+  will-change: transform;
 }
 /* The sheet is its own layer: Chromium can drop text when one element has both a filter and a rotation. */
 .note::after {
@@ -197,7 +227,8 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
 .note p { margin-top: 12px; text-wrap: pretty; }
 
 .chat {
-  grid-column: 3;
+  grid-area: 1 / 3 / 3 / 4;
+  align-self: start;
   position: sticky;
   top: calc(50svh - min(330px, 39svh));
   display: flex;
@@ -206,14 +237,15 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
   color: var(--chat-ink);
   border: 38px solid transparent;
   border-image: var(--frame) 112 fill / 58px;
-  filter: drop-shadow(0 18px 22px rgba(0, 0, 0, .5));
+  box-shadow: 0 18px 24px rgba(0, 0, 0, .45);
+  will-change: transform, opacity;
 }
 .chat header { display: flex; align-items: center; gap: 11px; padding: 0 6px 11px; border-bottom: 2px groove var(--bubble-edge); }
 .chat header img { border-radius: 50%; }
 .chat header b { display: block; font: 900 21px/1.05 var(--display); }
 .chat header span { font-size: 15px; opacity: .8; }
-.log { flex: 1; min-height: 0; display: flex; overflow: hidden; margin: 0 -8px; padding: 0 8px; -webkit-mask: linear-gradient(transparent, #000 34px); mask: linear-gradient(transparent, #000 34px); }
-.log ol { width: 100%; margin-top: auto; display: flex; flex-direction: column; gap: 9px; padding: 36px 0 2px; }
+.log { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0 -8px; padding: 0 8px; -webkit-mask: linear-gradient(transparent, #000 34px); mask: linear-gradient(transparent, #000 34px); }
+.log ol { flex: none; display: flex; flex-direction: column; gap: 9px; padding: 36px 0 2px; }
 
 .msg { max-width: 91%; font-size: 17px; line-height: 1.3; }
 .js .msg { animation: arrive .38s cubic-bezier(.2, 1.25, .4, 1); }
@@ -267,17 +299,39 @@ button.key { cursor: pointer; }
 button.key:hover:enabled { filter: brightness(1.09); }
 button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transform: translateY(3px); color: #fff0d2; background: linear-gradient(#7e2018, #a93628); box-shadow: inset 0 2px 5px rgba(0, 0, 0, .55); }
 .keys span.key:not(.is-pressed), .key:disabled:not([aria-pressed="true"]) { opacity: .5; cursor: default; }
-.battle-map { display: block; width: 210px; max-width: 100%; margin: 5px 0 2px; background: #d9bd84; border: 3px solid #4a2c12; border-radius: 3px; }
-.battle-map .grid { stroke: #7a5a30; stroke-width: .6; opacity: .75; }
-.battle-map .altar { fill: #8a8276; stroke: #3f3a33; }
-.battle-map .chalk { fill: none; stroke: #fffdf2; stroke-width: 2; stroke-dasharray: 5 2; }
-.battle-map circle:not(.chalk) { stroke: #22140a; stroke-width: 1.4; }
-.battle-map .torin { fill: #c0483a; }
-.battle-map .lyra { fill: #5f8f5a; }
-.battle-map .bran { fill: #e0b64f; }
-.battle-map .elara { fill: #4f77c2; }
-.battle-map .foe { fill: #2b1d26; }
-.battle-map .ally { fill: #fff8e6; }
+
+.status, .composer { display: none; }
+
+/* Before the dark the same chat is a plain phone. */
+.js .chat:not(.is-forged) {
+  --chat-ink: #f2f5f8;
+  width: 318px;
+  height: min(660px, 82svh);
+  justify-self: center;
+  padding: 0 0 8px;
+  overflow: hidden;
+  font-family: system-ui, sans-serif;
+  background: var(--phone-screen);
+  color: var(--phone-ink);
+  border: 11px solid #0a0b0d;
+  border-image: none;
+  border-radius: 50px;
+  box-shadow: 0 0 0 2px #51565e, 0 0 0 4px #17191c, 0 30px 34px rgba(0, 0, 0, .55), 0 0 64px var(--phone-glow);
+  transform: translateX(-9vw) rotate(-5deg);
+}
+.js .chat:not(.is-forged) .status { display: block; padding: 9px 26px 5px; font: 600 14px/1.3 system-ui, sans-serif; background: var(--phone-bar); position: relative; }
+.js .chat:not(.is-forged) .status::after { content: ""; position: absolute; left: 50%; top: 8px; width: 82px; height: 22px; margin-left: -41px; border-radius: 11px; background: #000; }
+.js .chat:not(.is-forged) header { padding: 7px 16px 9px; background: var(--phone-bar); border: 0; }
+.js .chat:not(.is-forged) header b { font: 600 16px/1.25 system-ui, sans-serif; }
+.js .chat:not(.is-forged) header span { font-size: 13px; }
+.js .chat:not(.is-forged) .log { margin: 0; padding: 0 9px; }
+.js .chat:not(.is-forged) .log ol { gap: 5px; }
+.js .chat:not(.is-forged) .msg { align-self: flex-start; padding: 5px 11px 7px; font-size: 15px; color: var(--phone-ink); background: var(--phone-bubble); border: 0; border-radius: 15px 15px 15px 5px; box-shadow: 0 1px 1px rgba(0, 0, 0, .2); }
+.js .chat:not(.is-forged) .msg.bran { align-self: flex-end; background: var(--phone-mine); border-radius: 15px 15px 5px 15px; }
+.js .chat:not(.is-forged) .who { font-size: 13px; font-weight: 600; }
+.js .chat:not(.is-forged) .bran .who { display: none; }
+.js .chat:not(.is-forged) .composer { display: block; margin: 9px 10px 6px; padding: 8px 15px 9px; font-size: 15px; opacity: .85; background: var(--phone-bubble); border-radius: 20px; }
+.no-world .chat:not(.is-forged) .log { background: var(--still) 60% 40% / cover; }
 
 /* ---------- the open book at the end ---------- */
 
@@ -289,17 +343,16 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   margin: 12svh auto 0;
   border: 50px solid transparent;
   border-image: var(--frame) 112 fill / 66px;
-  filter: drop-shadow(0 30px 34px rgba(0, 0, 0, .55));
+  box-shadow: 0 30px 40px rgba(0, 0, 0, .5);
 }
 .leaf {
   position: relative;
   padding: 50px clamp(26px, 4vw, 62px) 58px;
   color: var(--ink);
-  background: var(--page);
+  background: linear-gradient(var(--page-veil), var(--page-veil)), var(--paper) center / 122% 118%, var(--page);
   scroll-margin-top: 90px;
   box-shadow: 0 2px 0 #b59561, 0 4px 0 #e3cf9f, 0 6px 0 #a88752, 0 8px 0 #dcc592;
 }
-.leaf::before { content: ""; position: absolute; inset: 0; background: var(--paper) center / 122% 118%; mix-blend-mode: multiply; opacity: .5; pointer-events: none; }
 .leaf > * { position: relative; }
 .leaf:first-child { border-radius: 9px 2px 2px 9px; }
 .leaf:last-child { border-radius: 2px 9px 9px 2px; }
@@ -334,7 +387,10 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .top { position: absolute; }
   .ribbons a:nth-child(1), .ribbons a:nth-child(3) { display: none; }
   .journey { grid-template-columns: 1fr; padding: 0 10px; }
-  .stops, .chat { grid-area: 1 / 1; }
+  .hero { grid-area: 1 / 1; }
+  .stops { grid-area: 2 / 1; }
+  .chat { grid-area: 1 / 1 / 3 / 2; justify-self: center; }
+  .js .chat:not(.is-forged) { width: 290px; height: 560px; margin: 0; transform: rotate(-4deg) scale(.68); transform-origin: 50% 0; }
   .stops { pointer-events: none; }
   .note { top: 78px; max-width: 520px; margin: 0 auto; padding: 32px 30px 30px; font-size: 17px; line-height: 1.32; }
   .note h2 { font-size: 24px; }
@@ -345,7 +401,8 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .chat header img { width: 28px; height: 28px; }
   .chat header span { display: none; }
   .msg { font-size: 16px; }
-  .hero { justify-content: flex-start; padding-top: 104px; }
+  .pitch { justify-content: flex-start; padding: 100px 10px 0; }
+  .hint { display: none; }
   .hero h1 { font-size: clamp(42px, 11.6vw, 84px); }
   .tome { grid-template-columns: minmax(0, 1fr); margin-inline: 6px; border-width: 26px; border-image-width: 44px; }
   .leaf { padding: 34px 20px 38px; }
@@ -364,7 +421,8 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
 }
 
 /* without scripts the whole chat is simply readable */
-html:not(.js) .chat { position: static; height: auto; }
+html:not(.js) .hero { min-height: 0; }
+html:not(.js) .chat { position: static; height: auto; grid-area: 2 / 3; }
 html:not(.js) .stop { min-height: 60svh; }
 html:not(.js) .medal { display: none; }
 

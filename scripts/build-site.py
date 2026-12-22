@@ -53,13 +53,10 @@ CONTENT = {
         "alt_url": f"{BASE_URL}/ru/",
         "md_url": f"{BASE_URL}/index.md",
         "og_image": f"{BASE_URL}/og-image.png",
-        "og_alt": "Ironscribe open-source Rust AI Dungeon Master for D&D 5e in Telegram",
+        "og_alt": "Ironscribe. A miniature town stands on an open book in the rain. Play D&D 5e in your Telegram group.",
         "title": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
         "title_clean": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
-        "description": (
-            "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI "
-            "and uses Rust to roll dice, apply the rules and track turns."
-        ),
+        "description": "Self-hosted Telegram bot for D&D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.",
         "skip": "Skip to content",
         "nav_story": "How it plays",
         "nav_install": "Install",
@@ -67,105 +64,94 @@ CONTENT = {
         "nav_github": "GitHub",
         "theme_label": "Switch between night and dawn",
         "h1": "Play D&D\u00a05e in your Telegram group",
-        "lead": (
-            "An AI Dungeon Master tells the story. Code rolls the dice. "
-            "Nobody has to be online at the same time."
-        ),
+        "lead": "An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.",
         "cta_primary": "Run your own bot",
-        "hero_hint": "Scroll to follow a party through one adventure",
-        "chat_label": "Group chat replay",
+        "hero_hint": "Scroll to enter the town",
+        "chat_label": "Example game translated from Russian",
         "chat_title": "Ashen Dawn",
         "chat_members": "4 players and Ironscribe",
         "stops": [
             (
                 "tavern",
                 "Talk all you like. The bot waits.",
-                "Plan, argue, send memes. Ironscribe only hears commands, button taps and replies to its own messages. "
-                "When your hero is ready to act, reply to the scene.",
+                "Chat and plan as usual. When you're ready to act, reply to the DM's latest scene with what your character does.",
             ),
             (
                 "stakes",
                 "Know the risk before you roll",
-                "First you see the check, the difficulty and the price of failure. Then code rolls the die and shows "
-                "the math. The AI never touches the result.",
+                "You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.",
             ),
             (
                 "fork",
                 "At a fork, the party votes",
-                "Whoever is around decides, so a quiet friend can't block the road. This party is split. "
-                "Break the tie in the chat.",
+                "Whoever is around decides, so nobody holds up the party. Torin wants the passage, Bran wants the bridge. Break the tie in the chat.",
             ),
             (
                 "road",
                 "Busy friends don't stop the story",
-                "A turn stays open for 12 hours by default and closes early once everyone has acted. Miss one and your "
-                "hero is not punished. Send /resume for a short recap.",
+                "A turn usually stays open for 12 hours and closes early if everyone acts. Miss one and there's no penalty. Send /summary to catch up.",
             ),
             (
                 "attic",
-                "Fights happen on a grid",
-                "Distance, cover and line of sight follow the 5e rules. Send /map and the bot draws the battlefield "
-                "in the chat.",
+                "Enemies roll against your AC",
+                "The Rust engine rolls every enemy attack against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.",
             ),
             (
                 "ending",
                 "Not every ending is kind",
-                "Choose a tone at the start: Classic, Grim or Brutal. The darker it is, the more often the story hides "
-                "an ugly truth.",
+                "When you generate an adventure, choose Classic, Grim or Brutal. Darker modes raise the chance of a grim twist, and Brutal makes 0 HP deadly.",
             ),
         ],
+        "chat_composer": "Message",
         "chat": [
-            {"at": 1.02, "who": "bot", "title": "The Broken Oar tavern", "text": "It is pouring outside. By the fire, people argue about the guild's missing apprentices.", "ask": "What do you do?"},
-            {"at": 1.16, "who": "torin", "text": "that servant keeps hiding his wrist, no?"},
-            {"at": 1.30, "who": "elara", "text": "wait, this is my stop"},
-            {"at": 1.46, "who": "lyra", "reply": "The Broken Oar tavern", "text": "I buy the servant a drink and get a look at his wrist"},
-            {
-                "at": 2.0,
-                "who": "bot",
-                "title": "Stakes · Lyra",
-                "text": "Understood: distract the servant with a drink and see what he is hiding.",
-                "facts": [("Check", "Sleight of Hand"), ("Formula", "1d20+5"), ("Target", "DC 13"), ("If it fails", "he slips out the back door")],
-                "keys": [("🎲 Risk it", True), ("🛡 Play it safe", False)],
-            },
-            {"at": 2.42, "who": "bot", "roll": "Lyra · 1d20+5 [14] = 19 against 13 · success", "text": "A raven with seven feathers. He sees you looking and goes pale."},
-            {"at": 3.0, "who": "bot", "title": "The west arch", "text": "The road forks under the arch. A dark passage on the left, a bridge on the right.", "vote": [("passage", "Take the dark passage"), ("bridge", "Go to the lookout on the bridge")]},
+            {"at": 0, "who": "lyra", "text": "anyone up for D&D tonight?"},
+            {"at": 0, "who": "torin", "text": "in, but I'm working late"},
+            {"at": 0, "who": "elara", "text": "on the train, let's go"},
+            {"at": 0, "who": "bran", "text": "`/new_oneshot`"},
+            {"at": 1.02, "who": "bot", "title": "The Broken Oar tavern", "text": "Rain pours outside. By the fire, locals argue over the guild's missing apprentices.", "ask": "What do you do?"},
+            {"at": 1.16, "who": "torin", "text": "anyone else see the servant tugging his sleeve down?"},
+            {"at": 1.3, "who": "elara", "text": "brb this is my stop"},
+            {"at": 1.46, "who": "lyra", "reply": "The Broken Oar tavern", "text": "I buy the servant an ale and nudge his cuff back as I hand it over"},
+            {"at": 2.0, "who": "bot", "title": "Stakes · Lyra", "text": "Understood: nudge the servant's cuff back unnoticed while handing him the ale.", "facts": [("Check", "Sleight of Hand"), ("Formula", "1d20+5"), ("Target", "DC 13"), ("If it fails", "he slips out the back door")], "keys": [("🎲 Risk it", True), ("🛡 Play it safe", False)]},
+            {"at": 2.42, "who": "bot", "roll": "Lyra · 1d20+5 [14] = 19 against 13 · critical success", "text": "A raven tattoo with seven feathers sits on his wrist. He never notices you looking."},
+            {"at": 3.0, "who": "bot", "title": "The west arch", "text": "A dark passage leads left under the arch. To the right, a lookout stands by the bridge.", "vote": [("passage", "Take the dark passage"), ("bridge", "Approach the lookout by the bridge")]},
             {"at": 3.14, "who": "torin", "text": "passage, obviously"},
             {"at": 3.26, "who": "bran", "text": "bridge. passages are where we die"},
-            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "The party has decided: the dark passage."},
-            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "The party has decided: the bridge."},
-            {"at": 3.66, "who": "bot", "when": "tie", "text": "Time is up and the vote is tied. The captain's choice decides: the bridge."},
-            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Talks at the bridge", "text": "The lookout turns to you. He knows a guide who can take you to the attic, in exchange for a favour."},
-            {"at": 4.02, "who": "bot", "when": "passage", "title": "Ambush in the niche", "text": "The passage narrows. Bandits with ropes and hooks step out of the dark."},
-            {"at": 4.18, "who": "bran", "when": "bridge", "text": "I ask what the favour is"},
+            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "Route chosen: Take the dark passage."},
+            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "Route chosen: Approach the lookout by the bridge."},
+            {"at": 3.66, "who": "bot", "when": "tie", "text": "Time's up. The captain's vote breaks the tie in favor of the bridge."},
+            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Parley at the bridge", "text": "The lookout offers to find you a guide to the attic. He wants a favor in return."},
+            {"at": 4.02, "who": "bot", "when": "passage", "title": "Ambush in the alcove", "text": "The passage narrows. Bandits with ropes and hooks step out of the dark."},
+            {"at": 4.18, "who": "bran", "when": "bridge", "text": "I ask what the favor is"},
             {"at": 4.18, "who": "lyra", "when": "passage", "text": "I throw sand in the leader's eyes"},
-            {"at": 4.32, "who": "bot", "text": "Acted: Lyra, Bran, Elara · Waiting for: Torin"},
-            {"at": 4.5, "who": "bot", "text": "The deadline has passed. The story moves on, and Torin stays unharmed."},
-            {"at": 4.64, "who": "torin", "text": "`/resume` sorry, double shift"},
-            {"at": 5.02, "who": "bot", "title": "Finale: the attic of the Crooked Key", "text": "An altar of the Ashen Dawn. The missing apprentices are locked inside a chalk circle."},
-            {"at": 5.18, "who": "torin", "text": "`/map`"},
-            {"at": 5.28, "who": "bot", "map": "Battle map: the party in the attic, the altar guardian and two apprentices in a chalk circle"},
+            {"at": 4.32, "who": "bot", "text": "Ready: Lyra, Bran, Elara · Waiting for: Torin"},
+            {"at": 4.5, "who": "bot", "text": "Time's up. Torin misses this turn without penalty."},
+            {"at": 4.64, "who": "torin", "text": "`/summary`"},
+            {"at": 5.02, "who": "bot", "title": "Finale: the attic of the Crooked Key", "text": "The missing apprentices are trapped in a chalk circle. The altar bears the same raven you saw on the servant's wrist."},
+            {"at": 5.18, "who": "torin", "text": "I get between the guardian and the apprentices and raise my shield"},
+            {"at": 5.28, "who": "bot", "text": "Altar guardian attacks Torin (AC 16): d20(10)+5 = 15 -> MISS"},
             {"at": 5.44, "who": "bran", "text": "I drag the apprentices out of the circle"},
-            {"at": 5.58, "who": "bot", "roll": "Bran · 1d20+2 [12] = 14 against 15 · success with a cost", "text": "They are out. The guardian's staff finds you first."},
-            {"at": 6.02, "who": "bot", "title": "Pyrrhic victory", "text": "The apprentices are alive. Outside, the dawn is grey with ash."},
+            {"at": 5.58, "who": "bot", "roll": "Bran · 1d20+2 [12] = 14 against 15 · success with a cost", "text": "You haul them clear, but the guardian's staff catches you in the ribs."},
+            {"at": 6.02, "who": "bot", "title": "Pyrrhic victory", "text": "The apprentices are safe. From the attic window you watch the docks burn."},
             {"at": 6.2, "who": "elara", "text": "same time next week?"},
-            {"at": 6.34, "who": "torin", "text": "there is no time. that's the point"},
+            {"at": 6.34, "who": "torin", "text": "start without me, I'll catch up in the morning"},
         ],
         "heroes": {"torin": "Torin", "lyra": "Lyra", "bran": "Bran", "elara": "Elara"},
         "features": [
             "Dice rolls and 5e rules in Rust",
-            "Stakes shown before every roll",
+            "Checks and consequences shown before you commit",
             "Turns with deadlines, pause and recap",
             "Party votes",
-            "Battle maps in the chat",
+            "The starter tavern's floor plan via /map",
             "Classic, Grim and Brutal campaign tones",
-            "Character import from Foundry VTT and D&D Beyond",
+            "Ready-made characters in four classes via /join",
         ],
         "install_h2": "Set up your table",
         "install_steps": [
             "Create a bot with @BotFather. Leave Group Privacy on.",
-            "Get an API key for a model with tool calling: OpenRouter, Google AI Studio, OpenAI, or your own Ollama.",
-            "Start the server and fill in `.env` with the token and the key.",
-            "Add the bot to your group and send `/new_oneshot`.",
+            "Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.",
+            "Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name, then start the bot.",
+            "Add the bot to your group. Send `/new_oneshot starter` to play this adventure.",
         ],
         "tab_sqlite": "SQLite",
         "tab_postgres": "Postgres 19",
@@ -194,24 +180,24 @@ CONTENT = {
         "faq_h2": "Before the first roll",
         "faqs": [
             (
-                "Which language does it play in?",
-                "Russian. The Dungeon Master and the menus speak Russian for now, so the chat on this page is a translation.",
+                "Can we play in English?",
+                "Games and menus are in Russian only. The chat here is translated into English.",
             ),
             (
-                "Does it read every message in our group?",
-                "No. With Group Privacy on, Telegram only sends the bot commands, button taps and replies to its own messages.",
+                "Will the bot treat normal chat as actions?",
+                "No. Leave Group Privacy on and talk as usual. To take your turn, reply to the DM's latest scene.",
             ),
             (
-                "Can the AI fudge a roll or a hero's health?",
-                "No. Dice are rolled in Rust, and changes to health and items are checked by the engine.",
+                "Can the AI fudge a roll?",
+                "No. The Rust engine rolls the dice and shows the result with your modifiers in the chat.",
             ),
             (
                 "Can I bring my own character?",
-                "Yes, as JSON from Foundry VTT or D&D Beyond. Or send /join and pick a ready fighter, rogue, cleric or wizard.",
+                "You can't upload a character sheet in Telegram. Send /join to pick a fighter, rogue, cleric or wizard. Use /rename to change your character's name.",
             ),
             (
                 "What does it cost?",
-                "The bot is free and open source. You pay your model provider for the tokens, or nothing if you run a local model.",
+                "Ironscribe is free and open source. You cover hosting and any fees your model provider charges.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION} by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.",
@@ -233,119 +219,105 @@ CONTENT = {
         "alt_url": f"{BASE_URL}/",
         "md_url": f"{BASE_URL}/ru/index.md",
         "og_image": f"{BASE_URL}/og-image-ru.png",
-        "og_alt": "Ironscribe открытый ИИ-мастер для D&D 5e в Telegram на Rust",
-        "title": "Ironscribe, Telegram-бот для партий в D&D 5e с ИИ-мастером",
-        "title_clean": "Ironscribe, Telegram-бот для партий в D&D 5e с ИИ-мастером",
-        "description": (
-            "Играйте в D&D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, "
-            "а движок на Rust бросает кубики, применяет правила и следит за ходами."
-        ),
+        "og_alt": "Ironscribe. На страницах раскрытой книги под дождем стоит городок. D&D 5e в группе Telegram.",
+        "title": "Ironscribe, Telegram-бот для D&D 5e с ИИ-мастером",
+        "title_clean": "Ironscribe, Telegram-бот для D&D 5e с ИИ-мастером",
+        "description": "Играйте в D&D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.",
         "skip": "Перейти к содержимому",
         "nav_story": "Как играть",
         "nav_install": "Запуск",
         "nav_faq": "Вопросы",
         "nav_github": "GitHub",
         "theme_label": "Переключить ночь и рассвет",
-        "h1": "D&D\u00a05e прямо в\u00a0группе Telegram",
-        "lead": (
-            "ИИ-мастер ведет историю. Кубики бросает код. "
-            "Собираться в чате одновременно не нужно."
-        ),
+        "h1": "D&D\u00a05e в\u00a0группе Telegram",
+        "lead": "ИИ-мастер ведет историю, а кубики бросает код. Каждый ходит, когда есть время.",
         "cta_primary": "Запустить своего бота",
-        "hero_hint": "Листайте, чтобы пройти с отрядом одно приключение",
-        "chat_label": "Запись группового чата",
+        "hero_hint": "Листайте, чтобы попасть в город",
+        "chat_label": "Пример игры в чате",
         "chat_title": "Пепельный рассвет",
         "chat_members": "4 игрока и Ironscribe",
         "stops": [
             (
                 "tavern",
                 "Болтайте сколько угодно. Бот подождет.",
-                "Спорьте, стройте планы, шлите мемы. Ironscribe видит только команды, кнопки и ответы на свои сообщения. "
-                "Когда герой готов действовать, ответьте на сцену.",
+                "Обсуждайте план прямо в чате. Когда решите сходить, ответьте реплаем на сцену и напишите, что делает персонаж.",
             ),
             (
                 "stakes",
                 "Риск виден до броска",
-                "Сначала вы видите проверку, сложность и цену провала. Потом код бросает кубик и показывает расчет. "
-                "ИИ на результат не влияет.",
+                "Сначала вы видите проверку, сложность DC и цену провала. Нажмите «Рискнуть», чтобы движок бросил кубик, или «Безопасно», если можно обойтись без броска.",
             ),
             (
                 "fork",
                 "На развилке отряд голосует",
-                "Решают те, кто на связи, поэтому молчун никого не задержит. Сейчас голоса разделились. "
-                "Ваш голос в чате решит спор.",
+                "Решают те, кто на связи, так что игра не встает. Торин за темный ход, Бран за мост. Решите спор в чате.",
             ),
             (
                 "road",
                 "Занятой друг не остановит игру",
-                "Ход открыт 12 часов и закрывается раньше, если все уже сходили. Пропустили? Героя за это не накажут. "
-                "Команда /resume коротко расскажет, что было.",
+                "Обычно на ход дают 12 часов, а если все сходили, он закрывается раньше. За пропуск штрафа нет. Команда /summary покажет, что вы пропустили.",
             ),
             (
                 "attic",
-                "Бой идет по клеткам",
-                "Дистанция, укрытия и линия видимости считаются по правилам 5e. Отправьте /map, и бот нарисует поле боя "
-                "прямо в чате.",
+                "Враги бьют по вашему AC",
+                "Атаки врагов против вашего AC и урон считает движок на Rust. Бросок на пару очков ниже сложности все равно проходит, но с ценой.",
             ),
             (
                 "ending",
                 "Не каждый финал добрый",
-                "Тон выбирают на старте: «Классика», «Мрачный» или «Без пощады». Чем он темнее, тем чаще в истории "
-                "спрятана неприятная правда.",
+                "Для нового приключения выберите тон: «Классика», «Мрачный» или «Без пощады». Чем он жестче, тем чаще в сюжете темный поворот, а «Без пощады» грозит гибелью при 0 HP.",
             ),
         ],
+        "chat_composer": "Сообщение",
         "chat": [
+            {"at": 0, "who": "lyra", "text": "кто сегодня в днд?"},
+            {"at": 0, "who": "torin", "text": "я с вами, только смена до ночи"},
+            {"at": 0, "who": "elara", "text": "я в метро, давайте"},
+            {"at": 0, "who": "bran", "text": "`/new_oneshot`"},
             {"at": 1.02, "who": "bot", "title": "Таверна «Сломанное весло»", "text": "За окном ливень. У камина спорят о пропавших учениках гильдии.", "ask": "Что делаете?"},
-            {"at": 1.16, "who": "torin", "text": "слуга все время прячет запястье, видели?"},
-            {"at": 1.30, "who": "elara", "text": "минуту, моя остановка"},
-            {"at": 1.46, "who": "lyra", "reply": "Таверна «Сломанное весло»", "text": "Угощаю слугу и пытаюсь разглядеть запястье"},
-            {
-                "at": 2.0,
-                "who": "bot",
-                "title": "Ставки · Лира",
-                "text": "Понял так: отвлечь слугу выпивкой и увидеть, что он прячет.",
-                "facts": [("Проверка", "Ловкость рук"), ("Формула", "1d20+5"), ("Цель", "DC 13"), ("Цена провала", "слуга уйдет через черный ход")],
-                "keys": [("🎲 Рискнуть", True), ("🛡 Безопасно", False)],
-            },
-            {"at": 2.42, "who": "bot", "roll": "Лира · 1d20+5 [14] = 19 против 13 · успех", "text": "Ворон с семью перьями. Слуга замечает ваш взгляд и бледнеет."},
-            {"at": 3.0, "who": "bot", "title": "Западная арка", "text": "Под аркой развилка. Слева темный ход, справа мост.", "vote": [("passage", "Свернуть в темный ход"), ("bridge", "Выйти к дозорному у моста")]},
-            {"at": 3.14, "who": "torin", "text": "в ход, конечно"},
-            {"at": 3.26, "who": "bran", "text": "мост. в ходах мы обычно умираем"},
-            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "Отряд решил: темный ход."},
-            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "Отряд решил: мост."},
-            {"at": 3.66, "who": "bot", "when": "tie", "text": "Время вышло, голоса поровну. Решает выбор капитана: мост."},
-            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Переговоры у моста", "text": "Дозорный поворачивается к вам. Он даст проводника к чердаку в обмен на услугу."},
+            {"at": 1.16, "who": "torin", "text": "видели, как слуга рукав одергивает?"},
+            {"at": 1.3, "who": "elara", "text": "сек, моя остановка"},
+            {"at": 1.46, "who": "lyra", "reply": "Таверна «Сломанное весло»", "text": "Ставлю слуге кружку и незаметно сдвигаю ему рукав"},
+            {"at": 2.0, "who": "bot", "title": "Ставки · Лира", "text": "Понял так: незаметно сдвинуть рукав слуги, пока он берет кружку.", "facts": [("Проверка", "Ловкость рук"), ("Формула", "1d20+5"), ("Цель", "DC 13"), ("Цена провала", "слуга уйдет через черный ход")], "keys": [("🎲 Рискнуть", True), ("🛡 Безопасно", False)]},
+            {"at": 2.42, "who": "bot", "roll": "Лира · 1d20+5 [14] = 19 против 13 · критический успех", "text": "На запястье татуировка ворона с семью перьями. Слуга так ничего и не заметил."},
+            {"at": 3.0, "who": "bot", "title": "Западная арка", "text": "Под аркой развилка. Слева темный ход, справа у моста стоит дозорный.", "vote": [("passage", "Свернуть в темный ход"), ("bridge", "Выйти к дозорному у моста")]},
+            {"at": 3.14, "who": "torin", "text": "в темный ход, конечно"},
+            {"at": 3.26, "who": "bran", "text": "я за мост. в таких проходах нас обычно убивают"},
+            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "Выбран маршрут «Свернуть в темный ход»."},
+            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "Выбран маршрут «Выйти к дозорному у моста»."},
+            {"at": 3.66, "who": "bot", "when": "tie", "text": "Время вышло, голоса поровну. Решает капитан: мост."},
+            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Переговоры у моста", "text": "Дозорный обещает найти проводника на чердак. Взамен просит об услуге."},
             {"at": 4.02, "who": "bot", "when": "passage", "title": "Засада в нише", "text": "Ход сужается. Из темноты выходят бандиты с веревками и крючьями."},
             {"at": 4.18, "who": "bran", "when": "bridge", "text": "Спрашиваю, что за услуга"},
             {"at": 4.18, "who": "lyra", "when": "passage", "text": "Бросаю песок в глаза главарю"},
-            {"at": 4.32, "who": "bot", "text": "Сходили: Лира, Бран, Элара · Ждем: Торин"},
-            {"at": 4.5, "who": "bot", "text": "Срок вышел. История идет дальше, Торин цел."},
-            {"at": 4.64, "who": "torin", "text": "`/resume` простите, двойная смена"},
-            {"at": 5.02, "who": "bot", "title": "Финал: чердак «Кривого ключа»", "text": "Алтарь «Пепельного рассвета». Пропавшие ученики заперты в меловом круге."},
-            {"at": 5.18, "who": "torin", "text": "`/map`"},
-            {"at": 5.28, "who": "bot", "map": "Карта боя: отряд на чердаке, хранитель алтаря и двое учеников в меловом круге"},
+            {"at": 4.32, "who": "bot", "text": "Готовы: Лира, Бран, Элара · Ждем: Торин"},
+            {"at": 4.5, "who": "bot", "text": "Время вышло. Торин пропускает ход без штрафа."},
+            {"at": 4.64, "who": "torin", "text": "`/summary`"},
+            {"at": 5.02, "who": "bot", "title": "Финал: чердак «Кривого ключа»", "text": "Пропавшие ученики заперты в меловом круге. На алтаре тот же ворон, что и на запястье слуги."},
+            {"at": 5.18, "who": "torin", "text": "Встаю между хранителем и учениками, поднимаю щит"},
+            {"at": 5.28, "who": "bot", "text": "Хранитель алтаря атакует Торина (AC 16): d20(10)+5 = 15 -> МИМО"},
             {"at": 5.44, "who": "bran", "text": "Вытаскиваю учеников из круга"},
-            {"at": 5.58, "who": "bot", "roll": "Бран · 1d20+2 [12] = 14 против 15 · успех с ценой", "text": "Ученики на свободе. Но посох хранителя находит вас первым."},
-            {"at": 6.02, "who": "bot", "title": "Пиррова победа", "text": "Ученики живы. Рассвет за окном серый от пепла."},
+            {"at": 5.58, "who": "bot", "roll": "Бран · 1d20+2 [12] = 14 против 15 · успех с ценой", "text": "Вы вытаскиваете учеников из круга. Хранитель бьет вас посохом по ребрам."},
+            {"at": 6.02, "who": "bot", "title": "Пиррова победа", "text": "Ученики спасены. Из окна чердака видно, как горят причалы."},
             {"at": 6.2, "who": "elara", "text": "через неделю в то же время?"},
-            {"at": 6.34, "who": "torin", "text": "нет никакого времени, в этом и смысл"},
+            {"at": 6.34, "who": "torin", "text": "запускай следующий, я утром подтянусь"},
         ],
         "heroes": {"torin": "Торин", "lyra": "Лира", "bran": "Бран", "elara": "Элара"},
         "features": [
             "Броски кубиков и правила 5e на Rust",
-            "Ставки до каждого броска",
-            "Ходы со сроком, паузой и пересказом",
+            "Сложность проверки и цена провала до броска",
+            "Время на ход, пауза и краткая сводка",
             "Голосования отряда",
-            "Карты боя в чате",
+            "План таверны из стартового приключения по команде /map",
             "Тоны кампании: «Классика», «Мрачный», «Без пощады»",
-            "Импорт персонажей из Foundry VTT и D&D Beyond",
+            "Готовые персонажи четырех классов по команде /join",
         ],
         "install_h2": "Соберите свой стол",
         "install_steps": [
-            "Создайте бота в @BotFather. Group Privacy оставьте включенным.",
-            "Получите ключ API для модели с tool calling: OpenRouter, Google AI Studio, OpenAI или своя Ollama.",
-            "Запустите сервер, вписав токен и ключ в `.env`.",
-            "Добавьте бота в группу и отправьте `/new_oneshot`.",
+            "Создайте бота через @BotFather. Оставьте режим Group Privacy включенным.",
+            "Выберите модель с поддержкой tool calling. Получите API-ключ в OpenRouter, Google AI Studio или OpenAI.",
+            "Скопируйте `.env.example` в `.env`. Укажите токен бота, адрес API, ключ и название модели. Затем запустите бота.",
+            "Добавьте бота в группу. Чтобы сыграть в это приключение, отправьте `/new_oneshot старт`.",
         ],
         "tab_sqlite": "SQLite",
         "tab_postgres": "Postgres 19",
@@ -374,20 +346,20 @@ CONTENT = {
         "faq_h2": "Перед первым броском",
         "faqs": [
             (
-                "Бот читает всю нашу переписку?",
-                "Нет. При включенном Group Privacy Telegram передает боту только команды, нажатия кнопок и ответы на его сообщения.",
+                "Бот примет обычное сообщение за заявку?",
+                "Нет. Оставьте Group Privacy включенным и общайтесь как обычно. Чтобы заявить действие, ответьте на сообщение мастера с текущей сценой.",
             ),
             (
-                "Может ли ИИ подкрутить бросок или здоровье героя?",
-                "Нет. Кубики бросает код на Rust, а изменения здоровья и предметов проверяет движок.",
+                "Может ли ИИ подкрутить бросок?",
+                "Нет. Кубики бросает движок на Rust. В чате видно, что выпало на кубике и какие модификаторы сработали.",
             ),
             (
                 "Можно играть своим персонажем?",
-                "Да, загрузите JSON из Foundry VTT или D&D Beyond. Или отправьте /join и выберите готового воина, плута, жреца или мага.",
+                "Загрузить свой лист персонажа через бота пока нельзя. Отправьте /join, чтобы выбрать воина, плута, жреца или мага, а имя можно сменить через /rename.",
             ),
             (
                 "Сколько это стоит?",
-                "Бот бесплатный, код открыт. Платите только провайдеру модели за токены, а с локальной моделью ничего.",
+                "Бот бесплатный, исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION}, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.",
@@ -469,25 +441,6 @@ def rich(text: str) -> str:
     return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text))
 
 
-# The attic from the starter adventure on a 7x7 grid: (column, row, class).
-MAP_TOKENS = [
-    (1, 5, "torin"), (3, 5, "lyra"), (5, 4, "bran"), (1, 3, "elara"),
-    (3, 2, "foe"), (1, 2, "foe"), (5, 2, "ally"), (5, 3, "ally"),
-]
-
-
-def render_map(label: str) -> str:
-    lines = "".join(f"M{i * 20} 0V140M0 {i * 20}H140" for i in range(8))
-    tokens = "".join(
-        f'<circle class="{kind}" cx="{x * 20 + 10}" cy="{y * 20 + 10}" r="7"/>' for x, y, kind in MAP_TOKENS
-    )
-    return (
-        f'<svg class="battle-map" viewBox="-2 -2 144 144" role="img" aria-label="{html.escape(label)}">'
-        f'<path class="grid" d="{lines}"/><rect class="altar" x="50" y="4" width="40" height="13"/>'
-        f'<circle class="chalk" cx="110" cy="60" r="21"/>{tokens}</svg>'
-    )
-
-
 def render_message(c: dict, m: dict) -> str:
     who = m["who"]
     name = "Ironscribe" if who == "bot" else c["heroes"][who]
@@ -503,8 +456,6 @@ def render_message(c: dict, m: dict) -> str:
         parts.append(f'<p>{rich(m["text"])}</p>')
     if "ask" in m:
         parts.append(f'<p class="ask">{html.escape(m["ask"])}</p>')
-    if "map" in m:
-        parts.append(render_map(m["map"]))
     if "facts" in m:
         rows = "".join(f"<div><dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd></div>" for k, v in m["facts"])
         parts.append(f"<dl>{rows}</dl>")
@@ -619,6 +570,8 @@ def render_page(lang: str) -> str:
 </head>
 <body>
   <a class="skip-link" href="#main">{html.escape(c['skip'])}</a>
+  <div class="desk"></div>
+  <div class="dark"></div>
   <canvas id="world" aria-hidden="true"></canvas>
   <header class="top">
     <a class="brand" href="{en_href if lang == 'en' else ru_href}">
@@ -639,18 +592,20 @@ def render_page(lang: str) -> str:
   </header>
 
   <main id="main">
-    <section class="hero" id="hero">
-      <h1>{html.escape(c['h1'])}</h1>
-      <p>{html.escape(c['lead'])}</p>
-      <a class="plate" href="#install">{html.escape(c['cta_primary'])}</a>
-      <a class="hint" href="#tavern">{html.escape(c['hero_hint'])}</a>
-    </section>
-
     <div class="journey">
+      <section class="hero" id="hero">
+        <div class="pitch">
+          <h1>{html.escape(c['h1'])}</h1>
+          <p>{html.escape(c['lead'])}</p>
+          <a class="plate" href="#install">{html.escape(c['cta_primary'])}</a>
+          <a class="hint" href="#tavern">{html.escape(c['hero_hint'])}</a>
+        </div>
+      </section>
       <div class="stops">
 {stops_html}
       </div>
       <aside class="chat" aria-label="{html.escape(c['chat_label'])}">
+        <p class="status" aria-hidden="true">19:42</p>
         <header>
           <img src="{ab}favicon.svg" alt="" width="36" height="36">
           <p><b>{html.escape(c['chat_title'])}</b><span>{html.escape(c['chat_members'])}</span></p>
@@ -660,6 +615,7 @@ def render_page(lang: str) -> str:
 {chat_html}
           </ol>
         </div>
+        <p class="composer" aria-hidden="true">{html.escape(c['chat_composer'])}</p>
       </aside>
     </div>
 
@@ -709,7 +665,7 @@ def render_404() -> str:
   <main class="lost">
     <div class="note">
       <h1>This page is torn out</h1>
-      <p>There is nothing at this address. На этой странице ничего нет.</p>
+      <p>There is nothing at this address. По этому адресу ничего нет.</p>
       <p><a href="/ironscribe/">Ironscribe in English</a><br><a href="/ironscribe/ru/" lang="ru">Ironscribe на русском</a></p>
     </div>
   </main>

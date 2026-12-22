@@ -7,7 +7,7 @@
   <meta name="color-scheme" content="dark light">
   <meta id="meta-theme-color" name="theme-color" content="#0b1017">
   <title>Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master</title>
-  <meta name="description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
+  <meta name="description" content="Self-hosted Telegram bot for D&amp;D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.">
   <link rel="canonical" href="https://websanya.github.io/ironscribe/">
   <link rel="alternate" hreflang="en" href="https://websanya.github.io/ironscribe/">
   <link rel="alternate" hreflang="ru" href="https://websanya.github.io/ironscribe/ru/">
@@ -24,7 +24,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ironscribe">
   <meta property="og:title" content="Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master">
-  <meta property="og:description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
+  <meta property="og:description" content="Self-hosted Telegram bot for D&amp;D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.">
   <meta property="og:url" content="https://websanya.github.io/ironscribe/">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="ru_RU">
@@ -32,12 +32,12 @@
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
+  <meta property="og:image:alt" content="Ironscribe. A miniature town stands on an open book in the rain. Play D&amp;D 5e in your Telegram group.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Ironscribe, a Telegram bot for D&amp;D 5e with an AI Dungeon Master">
-  <meta name="twitter:description" content="Play D&amp;D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.">
+  <meta name="twitter:description" content="Self-hosted Telegram bot for D&amp;D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.">
   <meta name="twitter:image" content="https://websanya.github.io/ironscribe/og-image.png">
-  <meta name="twitter:image:alt" content="Ironscribe open-source Rust AI Dungeon Master for D&amp;D 5e in Telegram">
+  <meta name="twitter:image:alt" content="Ironscribe. A miniature town stands on an open book in the rain. Play D&amp;D 5e in your Telegram group.">
   <script src="theme-init.js"></script>
   <link rel="stylesheet" href="styles.css">
   <script type="application/ld+json">
@@ -68,7 +68,7 @@
       ],
       "@id": "https://websanya.github.io/ironscribe/#software",
       "name": "Ironscribe",
-      "description": "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.",
+      "description": "Self-hosted Telegram bot for D&D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.",
       "url": "https://websanya.github.io/ironscribe/",
       "codeRepository": "https://github.com/websanya/ironscribe",
       "programmingLanguage": "Rust",
@@ -88,12 +88,12 @@
       ],
       "featureList": [
         "Dice rolls and 5e rules in Rust",
-        "Stakes shown before every roll",
+        "Checks and consequences shown before you commit",
         "Turns with deadlines, pause and recap",
         "Party votes",
-        "Battle maps in the chat",
+        "The starter tavern's floor plan via /map",
         "Classic, Grim and Brutal campaign tones",
-        "Character import from Foundry VTT and D&D Beyond"
+        "Ready-made characters in four classes via /join"
       ],
       "author": {
         "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -109,7 +109,7 @@
       "@id": "https://websanya.github.io/ironscribe/#webpage",
       "url": "https://websanya.github.io/ironscribe/",
       "name": "Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master",
-      "description": "Play D&D 5e in a Telegram group on your own schedule. Ironscribe narrates scenes with AI and uses Rust to roll dice, apply the rules and track turns.",
+      "description": "Self-hosted Telegram bot for D&D 5e in Russian. An AI Dungeon Master narrates, Rust rolls the dice and enforces rules, and everyone plays on their own schedule.",
       "inLanguage": "en-US",
       "isPartOf": {
         "@id": "https://websanya.github.io/#website"
@@ -134,6 +134,8 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
+  <div class="desk"></div>
+  <div class="dark"></div>
   <canvas id="world" aria-hidden="true"></canvas>
   <header class="top">
     <a class="brand" href="./">
@@ -154,88 +156,95 @@
   </header>
 
   <main id="main">
-    <section class="hero" id="hero">
-      <h1>Play D&amp;D 5e in your Telegram group</h1>
-      <p>An AI Dungeon Master tells the story. Code rolls the dice. Nobody has to be online at the same time.</p>
-      <a class="plate" href="#install">Run your own bot</a>
-      <a class="hint" href="#tavern">Scroll to follow a party through one adventure</a>
-    </section>
-
     <div class="journey">
+      <section class="hero" id="hero">
+        <div class="pitch">
+          <h1>Play D&amp;D 5e in your Telegram group</h1>
+          <p>An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.</p>
+          <a class="plate" href="#install">Run your own bot</a>
+          <a class="hint" href="#tavern">Scroll to enter the town</a>
+        </div>
+      </section>
       <div class="stops">
           <section class="stop" id="tavern">
             <div class="note">
               <h2>Talk all you like. The bot waits.</h2>
-              <p>Plan, argue, send memes. Ironscribe only hears commands, button taps and replies to its own messages. When your hero is ready to act, reply to the scene.</p>
+              <p>Chat and plan as usual. When you&#x27;re ready to act, reply to the DM&#x27;s latest scene with what your character does.</p>
             </div>
           </section>
           <section class="stop" id="stakes">
             <div class="note">
               <h2>Know the risk before you roll</h2>
-              <p>First you see the check, the difficulty and the price of failure. Then code rolls the die and shows the math. The AI never touches the result.</p>
+              <p>You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.</p>
             </div>
           </section>
           <section class="stop" id="fork">
             <div class="note">
               <h2>At a fork, the party votes</h2>
-              <p>Whoever is around decides, so a quiet friend can&#x27;t block the road. This party is split. Break the tie in the chat.</p>
+              <p>Whoever is around decides, so nobody holds up the party. Torin wants the passage, Bran wants the bridge. Break the tie in the chat.</p>
             </div>
           </section>
           <section class="stop" id="road">
             <div class="note">
               <h2>Busy friends don&#x27;t stop the story</h2>
-              <p>A turn stays open for 12 hours by default and closes early once everyone has acted. Miss one and your hero is not punished. Send /resume for a short recap.</p>
+              <p>A turn usually stays open for 12 hours and closes early if everyone acts. Miss one and there&#x27;s no penalty. Send /summary to catch up.</p>
             </div>
           </section>
           <section class="stop" id="attic">
             <div class="note">
-              <h2>Fights happen on a grid</h2>
-              <p>Distance, cover and line of sight follow the 5e rules. Send /map and the bot draws the battlefield in the chat.</p>
+              <h2>Enemies roll against your AC</h2>
+              <p>The Rust engine rolls every enemy attack against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.</p>
             </div>
           </section>
           <section class="stop" id="ending">
             <div class="note">
               <h2>Not every ending is kind</h2>
-              <p>Choose a tone at the start: Classic, Grim or Brutal. The darker it is, the more often the story hides an ugly truth.</p>
+              <p>When you generate an adventure, choose Classic, Grim or Brutal. Darker modes raise the chance of a grim twist, and Brutal makes 0 HP deadly.</p>
             </div>
           </section>
       </div>
-      <aside class="chat" aria-label="Group chat replay">
+      <aside class="chat" aria-label="Example game translated from Russian">
+        <p class="status" aria-hidden="true">19:42</p>
         <header>
           <img src="favicon.svg" alt="" width="36" height="36">
           <p><b>Ashen Dawn</b><span>4 players and Ironscribe</span></p>
         </header>
         <div class="log">
           <ol>
-            <li class="msg bot" data-at="1.02"><p class="who">Ironscribe</p><p class="scene">The Broken Oar tavern</p><p>It is pouring outside. By the fire, people argue about the guild&#x27;s missing apprentices.</p><p class="ask">What do you do?</p></li>
-            <li class="msg torin" data-at="1.16"><p class="who">Torin</p><p>that servant keeps hiding his wrist, no?</p></li>
-            <li class="msg elara" data-at="1.3"><p class="who">Elara</p><p>wait, this is my stop</p></li>
-            <li class="msg lyra" data-at="1.46"><p class="who">Lyra</p><p class="quote">The Broken Oar tavern</p><p>I buy the servant a drink and get a look at his wrist</p></li>
-            <li class="msg bot" data-at="2.0"><p class="who">Ironscribe</p><p class="scene">Stakes · Lyra</p><p>Understood: distract the servant with a drink and see what he is hiding.</p><dl><div><dt>Check</dt><dd>Sleight of Hand</dd></div><div><dt>Formula</dt><dd>1d20+5</dd></div><div><dt>Target</dt><dd>DC 13</dd></div><div><dt>If it fails</dt><dd>he slips out the back door</dd></div></dl><div class="keys" aria-hidden="true"><span class="key is-pressed">🎲 Risk it</span><span class="key">🛡 Play it safe</span></div></li>
-            <li class="msg bot" data-at="2.42"><p class="who">Ironscribe</p><p class="roll">Lyra · 1d20+5 [14] = 19 against 13 · success</p><p>A raven with seven feathers. He sees you looking and goes pale.</p></li>
-            <li class="msg bot" data-at="3.0"><p class="who">Ironscribe</p><p class="scene">The west arch</p><p>The road forks under the arch. A dark passage on the left, a bridge on the right.</p><div class="keys keys-stacked"><button class="key" type="button" data-vote="passage" aria-pressed="false">Take the dark passage</button><button class="key" type="button" data-vote="bridge" aria-pressed="false">Go to the lookout on the bridge</button></div></li>
+            <li class="msg lyra" data-at="0"><p class="who">Lyra</p><p>anyone up for D&amp;D tonight?</p></li>
+            <li class="msg torin" data-at="0"><p class="who">Torin</p><p>in, but I&#x27;m working late</p></li>
+            <li class="msg elara" data-at="0"><p class="who">Elara</p><p>on the train, let&#x27;s go</p></li>
+            <li class="msg bran" data-at="0"><p class="who">Bran</p><p><code>/new_oneshot</code></p></li>
+            <li class="msg bot" data-at="1.02"><p class="who">Ironscribe</p><p class="scene">The Broken Oar tavern</p><p>Rain pours outside. By the fire, locals argue over the guild&#x27;s missing apprentices.</p><p class="ask">What do you do?</p></li>
+            <li class="msg torin" data-at="1.16"><p class="who">Torin</p><p>anyone else see the servant tugging his sleeve down?</p></li>
+            <li class="msg elara" data-at="1.3"><p class="who">Elara</p><p>brb this is my stop</p></li>
+            <li class="msg lyra" data-at="1.46"><p class="who">Lyra</p><p class="quote">The Broken Oar tavern</p><p>I buy the servant an ale and nudge his cuff back as I hand it over</p></li>
+            <li class="msg bot" data-at="2.0"><p class="who">Ironscribe</p><p class="scene">Stakes · Lyra</p><p>Understood: nudge the servant&#x27;s cuff back unnoticed while handing him the ale.</p><dl><div><dt>Check</dt><dd>Sleight of Hand</dd></div><div><dt>Formula</dt><dd>1d20+5</dd></div><div><dt>Target</dt><dd>DC 13</dd></div><div><dt>If it fails</dt><dd>he slips out the back door</dd></div></dl><div class="keys" aria-hidden="true"><span class="key is-pressed">🎲 Risk it</span><span class="key">🛡 Play it safe</span></div></li>
+            <li class="msg bot" data-at="2.42"><p class="who">Ironscribe</p><p class="roll">Lyra · 1d20+5 [14] = 19 against 13 · critical success</p><p>A raven tattoo with seven feathers sits on his wrist. He never notices you looking.</p></li>
+            <li class="msg bot" data-at="3.0"><p class="who">Ironscribe</p><p class="scene">The west arch</p><p>A dark passage leads left under the arch. To the right, a lookout stands by the bridge.</p><div class="keys keys-stacked"><button class="key" type="button" data-vote="passage" aria-pressed="false">Take the dark passage</button><button class="key" type="button" data-vote="bridge" aria-pressed="false">Approach the lookout by the bridge</button></div></li>
             <li class="msg torin" data-at="3.14"><p class="who">Torin</p><p>passage, obviously</p></li>
             <li class="msg bran" data-at="3.26"><p class="who">Bran</p><p>bridge. passages are where we die</p></li>
-            <li class="msg bot" data-at="3.3" data-when="voted-passage"><p class="who">Ironscribe</p><p>The party has decided: the dark passage.</p></li>
-            <li class="msg bot" data-at="3.3" data-when="voted-bridge"><p class="who">Ironscribe</p><p>The party has decided: the bridge.</p></li>
-            <li class="msg bot" data-at="3.66" data-when="tie"><p class="who">Ironscribe</p><p>Time is up and the vote is tied. The captain&#x27;s choice decides: the bridge.</p></li>
-            <li class="msg bot" data-at="4.02" data-when="bridge"><p class="who">Ironscribe</p><p class="scene">Talks at the bridge</p><p>The lookout turns to you. He knows a guide who can take you to the attic, in exchange for a favour.</p></li>
-            <li class="msg bot" data-at="4.02" data-when="passage"><p class="who">Ironscribe</p><p class="scene">Ambush in the niche</p><p>The passage narrows. Bandits with ropes and hooks step out of the dark.</p></li>
-            <li class="msg bran" data-at="4.18" data-when="bridge"><p class="who">Bran</p><p>I ask what the favour is</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-passage"><p class="who">Ironscribe</p><p>Route chosen: Take the dark passage.</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-bridge"><p class="who">Ironscribe</p><p>Route chosen: Approach the lookout by the bridge.</p></li>
+            <li class="msg bot" data-at="3.66" data-when="tie"><p class="who">Ironscribe</p><p>Time&#x27;s up. The captain&#x27;s vote breaks the tie in favor of the bridge.</p></li>
+            <li class="msg bot" data-at="4.02" data-when="bridge"><p class="who">Ironscribe</p><p class="scene">Parley at the bridge</p><p>The lookout offers to find you a guide to the attic. He wants a favor in return.</p></li>
+            <li class="msg bot" data-at="4.02" data-when="passage"><p class="who">Ironscribe</p><p class="scene">Ambush in the alcove</p><p>The passage narrows. Bandits with ropes and hooks step out of the dark.</p></li>
+            <li class="msg bran" data-at="4.18" data-when="bridge"><p class="who">Bran</p><p>I ask what the favor is</p></li>
             <li class="msg lyra" data-at="4.18" data-when="passage"><p class="who">Lyra</p><p>I throw sand in the leader&#x27;s eyes</p></li>
-            <li class="msg bot" data-at="4.32"><p class="who">Ironscribe</p><p>Acted: Lyra, Bran, Elara · Waiting for: Torin</p></li>
-            <li class="msg bot" data-at="4.5"><p class="who">Ironscribe</p><p>The deadline has passed. The story moves on, and Torin stays unharmed.</p></li>
-            <li class="msg torin" data-at="4.64"><p class="who">Torin</p><p><code>/resume</code> sorry, double shift</p></li>
-            <li class="msg bot" data-at="5.02"><p class="who">Ironscribe</p><p class="scene">Finale: the attic of the Crooked Key</p><p>An altar of the Ashen Dawn. The missing apprentices are locked inside a chalk circle.</p></li>
-            <li class="msg torin" data-at="5.18"><p class="who">Torin</p><p><code>/map</code></p></li>
-            <li class="msg bot" data-at="5.28"><p class="who">Ironscribe</p><svg class="battle-map" viewBox="-2 -2 144 144" role="img" aria-label="Battle map: the party in the attic, the altar guardian and two apprentices in a chalk circle"><path class="grid" d="M0 0V140M0 0H140M20 0V140M0 20H140M40 0V140M0 40H140M60 0V140M0 60H140M80 0V140M0 80H140M100 0V140M0 100H140M120 0V140M0 120H140M140 0V140M0 140H140"/><rect class="altar" x="50" y="4" width="40" height="13"/><circle class="chalk" cx="110" cy="60" r="21"/><circle class="torin" cx="30" cy="110" r="7"/><circle class="lyra" cx="70" cy="110" r="7"/><circle class="bran" cx="110" cy="90" r="7"/><circle class="elara" cx="30" cy="70" r="7"/><circle class="foe" cx="70" cy="50" r="7"/><circle class="foe" cx="30" cy="50" r="7"/><circle class="ally" cx="110" cy="50" r="7"/><circle class="ally" cx="110" cy="70" r="7"/></svg></li>
+            <li class="msg bot" data-at="4.32"><p class="who">Ironscribe</p><p>Ready: Lyra, Bran, Elara · Waiting for: Torin</p></li>
+            <li class="msg bot" data-at="4.5"><p class="who">Ironscribe</p><p>Time&#x27;s up. Torin misses this turn without penalty.</p></li>
+            <li class="msg torin" data-at="4.64"><p class="who">Torin</p><p><code>/summary</code></p></li>
+            <li class="msg bot" data-at="5.02"><p class="who">Ironscribe</p><p class="scene">Finale: the attic of the Crooked Key</p><p>The missing apprentices are trapped in a chalk circle. The altar bears the same raven you saw on the servant&#x27;s wrist.</p></li>
+            <li class="msg torin" data-at="5.18"><p class="who">Torin</p><p>I get between the guardian and the apprentices and raise my shield</p></li>
+            <li class="msg bot" data-at="5.28"><p class="who">Ironscribe</p><p>Altar guardian attacks Torin (AC 16): d20(10)+5 = 15 -&gt; MISS</p></li>
             <li class="msg bran" data-at="5.44"><p class="who">Bran</p><p>I drag the apprentices out of the circle</p></li>
-            <li class="msg bot" data-at="5.58"><p class="who">Ironscribe</p><p class="roll">Bran · 1d20+2 [12] = 14 against 15 · success with a cost</p><p>They are out. The guardian&#x27;s staff finds you first.</p></li>
-            <li class="msg bot" data-at="6.02"><p class="who">Ironscribe</p><p class="scene">Pyrrhic victory</p><p>The apprentices are alive. Outside, the dawn is grey with ash.</p></li>
+            <li class="msg bot" data-at="5.58"><p class="who">Ironscribe</p><p class="roll">Bran · 1d20+2 [12] = 14 against 15 · success with a cost</p><p>You haul them clear, but the guardian&#x27;s staff catches you in the ribs.</p></li>
+            <li class="msg bot" data-at="6.02"><p class="who">Ironscribe</p><p class="scene">Pyrrhic victory</p><p>The apprentices are safe. From the attic window you watch the docks burn.</p></li>
             <li class="msg elara" data-at="6.2"><p class="who">Elara</p><p>same time next week?</p></li>
-            <li class="msg torin" data-at="6.34"><p class="who">Torin</p><p>there is no time. that&#x27;s the point</p></li>
+            <li class="msg torin" data-at="6.34"><p class="who">Torin</p><p>start without me, I&#x27;ll catch up in the morning</p></li>
           </ol>
         </div>
+        <p class="composer" aria-hidden="true">Message</p>
       </aside>
     </div>
 
@@ -244,8 +253,8 @@
         <h2>Set up your table</h2>
         <ol>
           <li>Create a bot with @BotFather. Leave Group Privacy on.</li>
-          <li>Get an API key for a model with tool calling: OpenRouter, Google AI Studio, OpenAI, or your own Ollama.</li>
-          <li>Start the server and fill in <code>.env</code> with the token and the key.
+          <li>Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.</li>
+          <li>Copy <code>.env.example</code> to <code>.env</code>. Set the bot token, API URL, API key and model name, then start the bot.
             <div class="tabs" role="tablist" aria-label="Install">
               <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">SQLite</button>
               <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Postgres 19</button>
@@ -274,21 +283,21 @@ set -a &amp;&amp; source .env &amp;&amp; set +a
 ./target/release/ironscribe</code></pre>
             </div>
           </li>
-          <li>Add the bot to your group and send <code>/new_oneshot</code>.</li>
+          <li>Add the bot to your group. Send <code>/new_oneshot starter</code> to play this adventure.</li>
         </ol>
       </section>
       <section class="leaf" id="faq">
         <h2>Before the first roll</h2>
-          <h3>Which language does it play in?</h3>
-          <p>Russian. The Dungeon Master and the menus speak Russian for now, so the chat on this page is a translation.</p>
-          <h3>Does it read every message in our group?</h3>
-          <p>No. With Group Privacy on, Telegram only sends the bot commands, button taps and replies to its own messages.</p>
-          <h3>Can the AI fudge a roll or a hero&#x27;s health?</h3>
-          <p>No. Dice are rolled in Rust, and changes to health and items are checked by the engine.</p>
+          <h3>Can we play in English?</h3>
+          <p>Games and menus are in Russian only. The chat here is translated into English.</p>
+          <h3>Will the bot treat normal chat as actions?</h3>
+          <p>No. Leave Group Privacy on and talk as usual. To take your turn, reply to the DM&#x27;s latest scene.</p>
+          <h3>Can the AI fudge a roll?</h3>
+          <p>No. The Rust engine rolls the dice and shows the result with your modifiers in the chat.</p>
           <h3>Can I bring my own character?</h3>
-          <p>Yes, as JSON from Foundry VTT or D&amp;D Beyond. Or send /join and pick a ready fighter, rogue, cleric or wizard.</p>
+          <p>You can&#x27;t upload a character sheet in Telegram. Send /join to pick a fighter, rogue, cleric or wizard. Use /rename to change your character&#x27;s name.</p>
           <h3>What does it cost?</h3>
-          <p>The bot is free and open source. You pay your model provider for the tokens, or nothing if you run a local model.</p>
+          <p>Ironscribe is free and open source. You cover hosting and any fees your model provider charges.</p>
       </section>
     </div>
   </main>

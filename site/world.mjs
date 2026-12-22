@@ -1,5 +1,5 @@
 // The tabletop behind the page: an open book with a harbour town standing on it.
-// createWorld(canvas) returns { go, branch, theme, roll }. app.js owns scrolling and text.
+// createWorld(canvas) returns { ready, stage, go, branch, theme, roll, unroll }. app.js owns scrolling and text.
 import * as T from "./vendor/three.min.js";
 
 const { PI, sin, cos, abs, min, max, hypot, exp, floor } = Math;
@@ -59,7 +59,7 @@ const landY = (x, z) => {
 
 const TOWER = [5.9, landY(5.9, -1.9) - 0.1, -1.9];
 const ATTIC_Y = TOWER[1] + 4.02;
-const ROUTE = [[-5.2, 4.3], [-4.2, 1.6], [-3.2, 0.2], [-3.0, -1.0], [-1.9, -0.6], [2, -0.6], [3.6, 0.3], [5.2, 0.4]];
+const ROUTE = [[-5.6, 4.3], [-4.6, 4.3], [-3.8, 3.8], [-3.68, 1.4], [-3.3, 0.2], [-3.0, -0.8], [-1.9, -0.6], [2, -0.6], [3.6, 0.3], [6.8, 0.35]];
 const routeDistance = (x, z) => {
   let best = 9;
   for (let i = 1; i < ROUTE.length; i++) {
@@ -256,7 +256,7 @@ function town(k) {
     k.box("wood", 0.07, 0.62, 0.72, 1.2, 0.82, 1.32);
     k.box("bone", 0.1, 0.44, 0.06, 1.2, 0.9, 1.2, 0.7, 0, 0);
     k.box("bone", 0.1, 0.24, 0.16, 1.2, 1.16, 1.5, 0.7, 0, 0);
-    for (const [x, z] of [[-0.55, 1.2], [-0.2, 1.3], [1.5, 0.9]]) {
+    for (const [x, z] of [[-0.6, 1.12], [-0.98, 1.2]]) {
       k.tube("wood", 0.17, 0.36, x, 0.05, z, { top: 0.9 });
       k.tube("iron", 0.178, 0.05, x, 0.18, z);
     }
@@ -307,8 +307,8 @@ function town(k) {
     k.box("dark", 1.2, 1.5, 0.1, 0, 0, -0.42);
     for (let i = 0; i < 9; i++) k.rock("stoneDark", rnd(0.32, 0.16), (i % 2 ? 1 : -1) * rnd(1.25, 0.8), rnd(0.25), rnd(0.8, 0.3));
     for (const x of [-0.72, 0.72]) torch(k, x, 0.75, 0.52);
-    k.box("wood", 0.36, 0.34, 0.36, 1.35, 0.08, 1.15, 0, 0.5, 0);
-    k.box("wood", 0.3, 0.28, 0.3, 1.0, 0.08, 1.45, 0, 0.2, 0);
+    k.box("wood", 0.36, 0.34, 0.36, 1.45, 0.08, 0.72, 0, 0.5, 0);
+    k.box("wood", 0.3, 0.28, 0.3, 1.9, 0.08, 0.85, 0, 0.2, 0);
   });
 
   // Bridge over the gutter of the book
@@ -373,7 +373,7 @@ function town(k) {
   // Filler houses
   const roofs = ["roofRed", "roofBlue", "roofRed", "roofBlue"];
   const plots = [
-    [-8.5, 1.5, 0.5], [-8.0, 3.7, 0.35], [-3.0, 3.0, -0.35],
+    [-8.5, 1.5, 0.5], [-8.0, 3.7, 0.35], [-2.45, 2.15, -0.35],
     [-5.2, -4.0, 0.1], [-7.6, -4.3, -0.2], [-3.1, -4.3, 0.3], [3.3, 3.6, 0.4], [5.0, 2.6, 0.1],
     [6.8, 2.6, -0.3], [8.4, 0.7, -0.5], [3.0, -2.7, 0.4], [4.0, -4.6, -0.1], [8.2, -3.8, 0.35], [6.4, 4.6, 0.2],
   ];
@@ -388,7 +388,9 @@ function town(k) {
     if (mask(x, z) < 0.07 || routeDistance(x, z) < 0.85) continue;
     if (hypot(x - TOWER[0], z - TOWER[2]) < 2 || (abs(z - wallZ) < 0.75 && x < -1.6)) continue;
     if ((abs(x) < 4 && z > -0.5 && z < 3.4) || (x < -2.2 && z > -1.9 && z < 0.9)) continue;
+    if (x > -7.6 && x < -3.6 && z > 3.2) continue; // keep the square in front of the tavern open
     if (hypot(x + 6.75, z + 0.4) < 1.7 || hypot(x + 5.4, z - 3) < 2.5) continue;
+    if (hypot(x - DIE[0], z - DIE[1]) < 1.5 || (z > 4.6 && x > DIE[0] && x < 0)) continue;
     if (plots.some(([px, pz]) => hypot(x - px, z - pz) < 1.15)) continue;
     tree(k, x, z, rnd(1.15, 0.65));
     placed++;
@@ -633,9 +635,9 @@ function d20Up(g, n) {
 /* ---------- camera stops: target, azimuth, elevation, visible width, screen shift ---------- */
 
 const SHOTS = {
-  hero: { t: [0, 0.2, 0], az: 0.16, el: 0.5, w: 43, dx: -0.2, dy: -0.05 },
-  tavern: { t: [-5.2, 1.35, 2.9], az: -0.22, el: 0.3, w: 12.5 },
-  stakes: { t: [-4.6, 0.9, 4.0], az: 0.12, el: 0.6, w: 10 },
+  hero: { t: [0, 0.2, 0], az: 0.16, el: 0.5, w: 41, dx: 0.13 },
+  tavern: { t: [-5.7, 1.3, 3.1], az: 0.16, el: 0.36, w: 13 },
+  stakes: { t: [-4.9, 0.9, 4.1], az: 0.12, el: 0.6, w: 10.5 },
   fork: { t: [-3.9, 1.0, -1.3], az: 0.36, el: 0.74, w: 14 },
   bridge: { t: [-0.3, 1.2, -0.6], az: 0.3, el: 0.34, w: 10 },
   passage: { t: [-6.2, 0.9, -1.0], az: 0.62, el: 0.86, w: 10.5 },
@@ -643,19 +645,103 @@ const SHOTS = {
   epilogue: { t: [0, 0.4, 0], az: -0.45, el: 0.4, w: 32 },
 };
 
+// Where Torin, Lyra, Bran and Elara stand at each stop.
 const PARTY = {
-  hero: [[-5.6, 4.4], [-5.0, 4.6], [-4.4, 4.4], [-3.9, 4.1]],
-  tavern: [[-5.6, 4.4], [-5.0, 4.6], [-4.4, 4.4], [-3.9, 4.1]],
-  stakes: [[-6.0, 4.2], [-5.2, 3.95], [-6.6, 4.4], [-5.7, 4.8]],
-  fork: [[-4.3, 0.0], [-3.75, 0.2], [-3.2, -0.1], [-4.7, 0.5]],
-  bridge: [[-0.75, -0.75], [-1.2, -0.4], [-1.6, -0.8], [-2.1, -0.5]],
-  passage: [[-6.7, -0.75], [-6.05, -0.7], [-5.5, -0.9], [-5.9, -0.2]],
-  attic: [[5.25, -1.0], [6.0, -0.9], [6.75, -1.2], [5.1, -1.7]],
+  tavern: [[-5.75, 4.3], [-5.2, 4.65], [-6.3, 4.5], [-5.8, 4.85]],
+  stakes: [[-5.75, 4.3], [-5.15, 4.15], [-6.3, 4.5], [-5.8, 4.85]],
+  fork: [[-3.55, 0.3], [-3.2, -0.15], [-4.2, 0], [-4.45, 0.6]],
+  bridge: [[-1.15, -0.72], [-0.65, -0.45], [-1.62, -0.45], [-2.15, -0.62]],
+  passage: [[-5.95, -0.15], [-5.45, -0.45], [-6.25, -0.75], [-6.7, -0.15]],
+  attic: [[6.05, -0.95], [6.8, -1.15], [5.4, -0.95], [4.84, -1.7]],
 };
+PARTY.hero = PARTY.tavern;
 PARTY.epilogue = PARTY.attic;
 
+// Waypoints between stops. They follow the road, clear of walls, barrels and people.
+const OVER_BRIDGE = [[-2.4, -0.6], [-1.5, -0.45], [-0.3, -0.38], [0.7, -0.38], [1.4, -0.45], [2.4, -0.6], [3.6, 0.3]];
+const PATHS = {
+  "stakes>fork": [[-4.65, 4.3], [-3.95, 3.95], [-3.68, 3.4], [-3.68, 1.3]],
+  "fork>bridge": [[-2.75, -0.6], [-2.2, -0.6]],
+  "fork>passage": [[-4.7, -0.35]],
+  "bridge>attic": OVER_BRIDGE.slice(2),
+  "passage>attic": [[-4.7, -0.35], [-3.3, -0.4], ...OVER_BRIDGE],
+};
+const GAP = 0.62; // distance between heroes walking in file
+const LEAP = 5; // the jump into the attic, counted as this much walking
+
 const deckY = (x) => 0.92 + cos((clamp(x, -2.2, 2.2) / 2.2) * (PI / 2)) * 0.52;
-const groundY = (x, z, stop) => (stop === "attic" || stop === "epilogue" ? ATTIC_Y : stop === "bridge" ? deckY(x) : landY(x, z) + 0.02);
+const surfaceY = (x, z) => max(landY(x, z) + 0.02, abs(x) < 2.2 && abs(z + 0.6) < 0.5 ? deckY(x) : -9);
+const restY = (x, z, stop) => (stop === "attic" || stop === "epilogue" ? ATTIC_Y : surfaceY(x, z));
+
+// Position of hero n when the party is a fraction f of the way between two stops.
+function heroAt(n, from, to, f) {
+  const a = PARTY[from][n];
+  const b = PARTY[to][n];
+  if (f <= 0 || a === b) return { x: a[0], y: restY(...a, from), z: a[1], stop: from };
+  const leap = to === "attic";
+  const way = PATHS[`${from}>${to}`] ?? [b];
+  const far = (p, q) => hypot(p[0] - q[0], p[1] - q[1]);
+  const goal = (h) => (leap ? [mix(5.9, PARTY[to][h][0], 0.85), 0.35] : PARTY[to][h]);
+  const road = way.slice(1).reduce((sum, q, i) => sum + far(q, way[i]), 0);
+  const reach = (h) => far(PARTY[from][h], way[0]);
+  // Whoever stands closest to the road leaves first, and all keep one pace.
+  const order = [0, 1, 2, 3].sort((i, j) => reach(i) - reach(j));
+  const start = (h) => order.indexOf(h) * GAP - reach(h);
+  const length = (h) => reach(h) + road + far(way.at(-1), goal(h)) + (leap ? LEAP : 0);
+  const first = min(...order.map(start));
+  const span = max(...order.map((h) => start(h) - first + length(h)));
+  const points = [a, ...way, goal(n)];
+  const lengths = points.slice(1).map((q, i) => far(q, points[i]));
+  const total = length(n);
+  const walk = total - (leap ? LEAP : 0);
+  const gone = ease(clamp(f * 1.3)) * span - (start(n) - first);
+  if (gone <= 0) return { x: a[0], y: restY(...a, from), z: a[1], stop: from };
+  if (gone >= total) return { x: b[0], y: restY(...b, to), z: b[1], stop: to };
+  if (gone > walk) {
+    // Up first, then across, so nobody goes through the attic floor.
+    const u = (gone - walk) / LEAP;
+    const [x0, z0] = points.at(-1);
+    const across = ease(clamp((u - 0.4) / 0.6));
+    const top = ATTIC_Y + 1.1;
+    const y = u < 0.5 ? mix(surfaceY(x0, z0), top, ease(u / 0.5)) : mix(top, ATTIC_Y, ease((u - 0.5) / 0.5));
+    return { x: mix(x0, b[0], across), y, z: mix(z0, b[1], across), heading: PI };
+  }
+  let i = 0;
+  let left = gone;
+  while (left > lengths[i] && i < lengths.length - 1) left -= lengths[i++];
+  const [p, q] = [points[i], points[i + 1]];
+  const x = mix(p[0], q[0], left / lengths[i]);
+  const z = mix(p[1], q[1], left / lengths[i]);
+  const hops = max(1, Math.round(walk / 0.8));
+  return { x, y: surfaceY(x, z) + abs(sin((gone / walk) * PI * hops)) * 0.26, z, heading: Math.atan2(q[0] - p[0], q[1] - p[1]) };
+}
+const restHeading = (n, stop) =>
+  stop === "bridge" ? PI / 2 : ["attic", "epilogue", "passage", "fork"].includes(stop) ? PI + 0.2 : 0.2 - n * 0.2;
+
+const DIE = [-3.45, 5.1];
+function dieAt(t) {
+  const bounce = t < 0.45 ? mix(7, 0, (t / 0.45) ** 2) : t < 0.72 ? sin(((t - 0.45) / 0.27) * PI) * 1.05 : t < 0.88 ? sin(((t - 0.72) / 0.16) * PI) * 0.28 : 0;
+  const slide = 1 - (1 - t) ** 2;
+  return [mix(-0.6, DIE[0], slide), max(landY(...DIE), pageY(DIE[0])) + 0.74 + bounce, mix(6.7, DIE[1], slide)];
+}
+
+// Everyone who is not in the party.
+function cast(k) {
+  k.at(TOWER[0] + 0.1, ATTIC_Y, TOWER[2], 0, () => {
+    k.box("stoneDark", 0.9, 0.3, 0.42, 0, 0, -0.98);
+    k.box("cloth", 0.34, 0.32, 0.44, 0, 0.01, -0.98);
+    for (const s of [-1, 1]) {
+      k.tube("wax", 0.05, 0.2, s * 0.32, 0.3, -0.98, { seg: 6 });
+      k.at(0.85 + s * 0.17, 0, -0.35 + (s + 1) * 0.12, -0.5, () => figure(k, "bone", "none"), 0.72);
+    }
+    k.at(0, 0, -0.5, 0, () => figure(k, "cloth", "warden"), 1.25);
+    k.at(-0.8, 0, -0.55, 0.4, () => figure(k, "stoneDark", "rogue"));
+  });
+  const stand = (x, z, ry, colour, kind) => k.at(x, surfaceY(x, z), z, ry, () => figure(k, colour, kind), 1.08);
+  stand(0.2, -0.83, -PI / 2, "stoneDark", "guard");
+  stand(-6.95, -1.4, 0.1, "stoneDark", "guard");
+  stand(-6.5, -1.3, -0.2, "wood", "rogue");
+}
 
 /* ---------- world ---------- */
 
@@ -664,6 +750,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   renderer.toneMapping = T.ACESFilmicToneMapping;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = T.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false; // redrawn only when something that casts a shadow moves
 
   const scene = new T.Scene();
   scene.fog = new T.Fog("#0b1017", 34, 78);
@@ -671,10 +758,13 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
 
   const materials = {};
   for (const name of Object.keys(PALETTE)) {
-    materials[name] = new T.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: name === "iron" ? 0.45 : 0.9, metalness: name === "iron" ? 0.35 : 0 });
+    materials[name] =
+      name === "iron"
+        ? new T.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.45, metalness: 0.35 })
+        : new T.MeshLambertMaterial({ vertexColors: true, flatShading: true });
   }
   materials.window = new T.MeshBasicMaterial({ vertexColors: true });
-  HEROES.forEach(([c], i) => (materials[`hero${i}`] = new T.MeshStandardMaterial({ color: c, vertexColors: true, flatShading: true, roughness: 0.8 })));
+  HEROES.forEach(([c], i) => (materials[`hero${i}`] = new T.MeshLambertMaterial({ color: c, vertexColors: true, flatShading: true })));
 
   const static_ = new Kit();
   town(static_);
@@ -700,7 +790,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   book.box("cloth", 0.4, 2.15, 0.03, 1.9, pageY(1.9) - 2.13, 7.6, -0.03);
   scene.add(book.build(materials));
 
-  const pageMat = new T.MeshStandardMaterial({ map: pageTexture(story), roughness: 0.95 });
+  const pageMat = new T.MeshLambertMaterial({ map: pageTexture(story) });
   const pageGeo = new T.PlaneGeometry(22, 15, 90, 1).rotateX(-PI / 2);
   const pp = pageGeo.attributes.position;
   for (let i = 0; i < pp.count; i++) pp.setY(i, pageY(pp.getX(i)));
@@ -756,7 +846,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   landGeo.setAttribute("position", new T.Float32BufferAttribute(landPos, 3));
   landGeo.setAttribute("color", new T.Float32BufferAttribute(night.slice(), 3));
   landGeo.computeVertexNormals();
-  const land = new T.Mesh(landGeo, new T.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 1 }));
+  const land = new T.Mesh(landGeo, new T.MeshLambertMaterial({ vertexColors: true, flatShading: true }));
   land.receiveShadow = true;
   land.castShadow = true;
   scene.add(land);
@@ -778,7 +868,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   });
   fallTex.wrapS = fallTex.wrapT = 1000;
   const fallMat = new T.MeshBasicMaterial({ map: fallTex, transparent: true, opacity: 0.5, side: T.DoubleSide, depthWrite: false });
-  const fallBack = new T.MeshStandardMaterial({ side: T.DoubleSide, roughness: 0.3, transparent: true, opacity: 0.85 });
+  const fallBack = new T.MeshLambertMaterial({ side: T.DoubleSide, transparent: true, opacity: 0.85 });
   for (const [mat, off] of [[fallBack, 0], [fallMat, 0.03]]) {
     const g = new T.PlaneGeometry(2.3, 2.1, 6, 6);
     const p = g.attributes.position;
@@ -811,20 +901,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   scene.add(atticRoof);
 
   const attic = new Kit();
-  attic.at(TOWER[0] + 0.1, ATTIC_Y, TOWER[2], 0, () => {
-    attic.box("stoneDark", 0.9, 0.3, 0.42, 0, 0, -0.98);
-    attic.box("cloth", 0.34, 0.32, 0.44, 0, 0.01, -0.98);
-    for (const s of [-1, 1]) {
-      attic.tube("wax", 0.05, 0.2, s * 0.32, 0.3, -0.98, { seg: 6 });
-      attic.at(0.85 + s * 0.17, 0, -0.35 + (s + 1) * 0.12, -0.5, () => figure(attic, "bone", "none"), 0.72);
-    }
-    attic.at(0, 0, -0.5, 0, () => figure(attic, "cloth", "warden"), 1.25);
-    attic.at(-0.8, 0, -0.55, 0.4, () => figure(attic, "stoneDark", "rogue"));
-  });
-  // lookout and ambushers
-  attic.at(0.15, deckY(0.15) - 0.01, -0.62, -PI / 2, () => figure(attic, "stoneDark", "guard"), 1.1);
-  attic.at(-6.95, landY(-6.95, -1.35) + 0.02, -1.35, 0.1, () => figure(attic, "stoneDark", "guard"), 1.1);
-  attic.at(-6.4, landY(-6.4, -1.45) + 0.02, -1.45, -0.2, () => figure(attic, "wood", "rogue"), 1.05);
+  cast(attic);
   scene.add(attic.build(materials));
 
   const chalk = [];
@@ -887,8 +964,11 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
       for (const s of [-1, 1]) tableKit.box("bone", 0.32, len, 0.05, 0.3 + y * 0.43 - 0.5, y, 0, 0, 0, -0.42 - s * 0.95);
     }
   });
-  const table = tableKit.build(materials);
-  const boards = new T.Mesh(new T.PlaneGeometry(190, 130).rotateX(-PI / 2), new T.MeshStandardMaterial({ map: woodTexture(), roughness: 0.72 }));
+  // Own copies of the materials, because the table fades in while the town is already lit.
+  const props = {};
+  for (const name of Object.keys(tableKit.buckets)) props[name] = materials[name].clone();
+  const table = tableKit.build(props);
+  const boards = new T.Mesh(new T.PlaneGeometry(190, 130).rotateX(-PI / 2), new T.MeshLambertMaterial({ map: woodTexture(), transparent: true }));
   boards.position.y = -1.73;
   boards.receiveShadow = true;
   table.add(boards);
@@ -914,15 +994,15 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     sprite.position.set(x, y, z);
     sprite.scale.setScalar(size);
     parent.add(sprite);
-    const f = { mat, size, sprite, phase: rnd(9), light: null, power: light };
+    const f = { mat, size, sprite, phase: rnd(9), light: null, power: light, onTable: parent === table };
     if (light) {
       f.light = new T.PointLight(colour, light, dist, 1.6);
       f.light.position.set(x, y + 0.2, z + 0.25);
-      parent.add(f.light);
+      scene.add(f.light); // never inside a group that gets hidden: a changed light count recompiles every shader
     }
     flames.push(f);
   };
-  const core = new T.MeshBasicMaterial({ color: "#fff0c0" });
+  const core = new T.MeshBasicMaterial({ color: "#fff0c0", transparent: true });
   const tongue = new T.IcosahedronGeometry(1, 3);
   const tp = tongue.attributes.position;
   for (let i = 0; i < tp.count; i++) {
@@ -944,7 +1024,8 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   const passY = landY(-6.75, -2.1);
   flame(scene, -7.47, passY + 1.1, -1.4, 1.5, "#ff7a2c", 10, 6);
   flame(scene, -6.03, passY + 1.1, -1.4, 1.5, "#ff7a2c");
-  for (const x of [-1.9, 1.9]) flame(scene, x, 1.82, -0.06, 1.4, "#ff8c35", 8, 5);
+  flame(scene, -1.9, 1.82, -0.06, 1.4, "#ff8c35", 10, 6);
+  flame(scene, 1.9, 1.82, -0.06, 1.4, "#ff8c35");
   flame(scene, cx, ATTIC_Y + 0.75, TOWER[2] - 0.9, 2.4, "#ff6a3a", 9, 5);
   flame(scene, 2.4, 1.6, 3.2, 1.4, "#ffb45a");
 
@@ -973,8 +1054,8 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   scene.add(motes);
 
   /* clouds */
-  const puff = new T.IcosahedronGeometry(1, 3);
-  const cloudMat = new T.MeshStandardMaterial({ color: "#f4f7ff", emissive: "#eab6c8", emissiveIntensity: 0.24, roughness: 1 });
+  const puff = new T.IcosahedronGeometry(1, 2);
+  const cloudMat = new T.MeshLambertMaterial({ color: "#f4f7ff", emissive: "#eab6c8", emissiveIntensity: 0.24 });
   const puffs = [];
   const cumulus = (x, y, z, s, n) => {
     for (let q = 0; q < n; q++) {
@@ -1014,7 +1095,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     g.computeVertexNormals();
     return g;
   })();
-  const featherMat = new T.MeshStandardMaterial({ color: "#ffffff", emissive: "#ffe6c8", emissiveIntensity: 0.34, roughness: 0.8, flatShading: true, side: T.DoubleSide });
+  const featherMat = new T.MeshLambertMaterial({ color: "#ffffff", emissive: "#ffe6c8", emissiveIntensity: 0.34, flatShading: true, side: T.DoubleSide });
   // count, length, width, layer, colour: from flight feathers down to the small coverts on top
   const ROWS = [[17, 8.4, 5.4, 0, "#c3d4f6"], [15, 5.9, 4.9, 1, "#e8eefc"], [14, 3.9, 4.2, 2, "#fff0cd"], [13, 2.3, 3.6, 3, "#ffd27d"]];
   const featherCount = ROWS.reduce((n, r) => n + r[0], 0);
@@ -1089,6 +1170,14 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   let dawnAt = 0;
   let painted = -1;
   let rolling = -1;
+  // enter: 0 the book stands on the phone at x, y (pixels), 1 it fills the scene.
+  // lit: how much of the world around the book has come out of the dark.
+  const stage = { x: 0, y: 0, width: 300, enter: 1, lit: 1 };
+  let enter = 1;
+  let lit = 1;
+  let staged = false;
+  let quiet = false; // the page covers the world, so a few frames a second are enough
+  let shadowsStale = true;
   let intro = calm ? 1 : 0;
   const pointer = { x: 0, y: 0, sx: 0, sy: 0 };
 
@@ -1118,30 +1207,30 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     moteMat.color.lerpColors(...pairs.mote, t);
     rainMat.opacity = 0.34 * (1 - t);
     rain.visible = t < 0.98 && !calm;
-    rayMat.opacity = 0.2 * t;
-    rays.visible = clouds.visible = t > 0.02;
     wings.forEach((w) => (w.visible = t > 0.02));
-    clouds.position.y = mix(-34, 0, ease(t));
     table.position.y = mix(0, -46, t * t);
-    table.visible = t < 0.98;
     renderer.toneMappingExposure = mix(1.15, 0.92, t);
     dieMat.map = dieMap(t > 0.5);
     dieMat.needsUpdate = painted < 0;
     const c = landGeo.attributes.color;
     for (let i = 0; i < c.array.length; i++) c.array[i] = night[i] + (dawn[i] - night[i]) * t;
     c.needsUpdate = true;
+    shadowsStale = true;
     painted = t;
   }
 
+  let detail = 1; // lowered when the device cannot keep up
   let W = 0;
   let H = 0;
+  let sized = 0;
   function resize() {
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
-    if (w === W && h === H) return;
+    if (w === W && h === H && detail === sized) return;
+    sized = detail;
     W = w;
     H = h;
-    renderer.setPixelRatio(min(window.devicePixelRatio || 1, w < 700 ? 2 : 1.75));
+    renderer.setPixelRatio(min(window.devicePixelRatio || 1, 1.75) * detail);
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
   }
@@ -1172,53 +1261,49 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     const az = L("az") + pointer.sx * 0.07 + (calm ? 0 : sin(secs * 0.22) * 0.025) + (1 - open) * 0.7;
     const dawnHero = ease(dawnAt) * (1 - min(1, at)); // look along the book so the wings stand against the sky
     const el = L("el") - dawnHero * 0.2 + pointer.sy * 0.035 + (1 - open) * 0.25;
-    const wide = (L("w") + dawnHero * 5) * mix(1, L("w") > 20 ? 0.8 : 0.62, portrait) * mix(0.62, 1, open);
+    enter += (stage.enter - enter) * k;
+    // Ease in, but never lag on the way back, or the clouds and candles would cover the phone.
+    lit = min(stage.lit, lit + (stage.lit - lit) * k);
+    const onPhone = ((22 * W) / (1.7 * stage.width)) * mix(4, 1, open);
+    const inWorld = (L("w") + dawnHero * 5) * mix(1, L("w") > 20 ? 0.8 : 0.62, portrait);
+    const wide = onPhone ** (1 - enter) * inWorld ** enter;
     // Rise over the rooftops while travelling between two stops.
     const hop = i > 0 && i < 5 ? sin(f * PI) : 0;
     const dist = wide / (2 * Math.tan((camera.fov * PI) / 360) * camera.aspect) + hop * 2.6;
     const lift = el + hop * 0.22;
+    // The book floats: gently at dawn and on the phone. Moving the camera keeps the shadows still.
+    const bob = calm ? 0 : sin(secs * 1.1 + 0.6) * 0.14 * max(1 - enter, dawnAt);
+    shot[1] -= bob;
     camera.position.set(shot[0] + sin(az) * cos(lift) * dist, shot[1] + sin(lift) * dist, shot[2] + cos(az) * cos(lift) * dist);
     camera.lookAt(shot[0], shot[1], shot[2]);
     scene.fog.near = dist + mix(14, 26, dawnAt);
     scene.fog.far = dist + mix(48, 95, dawnAt);
-    const dx = mix(L("dx"), 0, portrait);
-    const dy = mix(L("dy"), at < 0.5 ? -0.17 : 0.07, portrait);
+    const dx = mix(0.5 - stage.x / W, L("dx") * (1 - portrait), enter);
+    const dy = mix(0.5 - stage.y / H, 0.07 * portrait, enter);
     camera.setViewOffset(W, H, W * dx, H * dy, W, H);
 
     /* party hops between stops */
     party.forEach((g, n) => {
-      const a = PARTY[from][n];
-      const b = PARTY[to][n];
-      const t = ease(clamp(f * 1.35 - n * 0.09));
-      const x = mix(a[0], b[0], t);
-      const z = mix(a[1], b[1], t);
-      const far = hypot(b[0] - a[0], b[1] - a[1]);
-      const hops = max(1, Math.round(far / 1.1));
-      const y0 = groundY(a[0], a[1], from);
-      const y1 = groundY(b[0], b[1], to);
-      const climbing = abs(y1 - y0) > 2;
-      const ground = climbing ? mix(y0, y1, t) : max(mix(y0, y1, t), t > 0 && t < 1 ? landY(x, z) + 0.02 : -9);
-      const jump = climbing ? sin(t * PI) * 2.4 : abs(sin(t * PI * hops)) * 0.34;
-      g.position.set(x, ground + (t > 0 && t < 1 ? jump : 0), z);
-      if (t > 0 && t < 1 && far > 0.6) g.rotation.y = Math.atan2(b[0] - a[0], b[1] - a[1]);
-      else g.rotation.y = (t < 1 ? from : to) === "bridge" ? PI / 2 : ["attic", "epilogue", "passage", "fork"].includes(t < 1 ? from : to) ? PI + 0.2 : 0.2 - n * 0.2;
+      const h = heroAt(n, from, to, f);
+      if (g.position.x !== h.x || g.position.y !== h.y || g.position.z !== h.z) shadowsStale = true;
+      g.position.set(h.x, h.y, h.z);
+      g.rotation.y = h.heading ?? restHeading(n, h.stop);
     });
 
     /* the attic opens */
-    const lid = ease(clamp(at - 4.35, 0, 0.6) / 0.6) * (1 - ease(clamp(at - 5.3, 0, 0.6) / 0.6));
+    const lid = ease(clamp(at - 4.05, 0, 0.35) / 0.35) * (1 - ease(clamp(at - 5.3, 0, 0.6) / 0.6));
+    if (atticRoof.position.y !== ATTIC_Y + 0.05 + lid * 7) shadowsStale = true;
     atticRoof.position.y = ATTIC_Y + 0.05 + lid * 7;
     atticRoof.rotation.y = lid * 1.4;
     atticRoof.visible = lid < 0.97;
     gridMat.opacity = lid * 0.55;
 
     /* the roll */
-    if (rolling >= 0) {
+    if (rolling >= 0 && (rolling < 1 || !die.visible)) {
+      shadowsStale = true;
       rolling = min(1, rolling + dt / 1.5);
       const t = rolling;
-      const bounce = t < 0.45 ? mix(7, 0, (t / 0.45) ** 2) : t < 0.72 ? sin(((t - 0.45) / 0.27) * PI) * 1.05 : t < 0.88 ? sin(((t - 0.72) / 0.16) * PI) * 0.28 : 0;
-      const x = mix(-0.6, -3.7, 1 - (1 - t) ** 2);
-      const z = mix(6.6, 4.75, 1 - (1 - t) ** 2);
-      die.position.set(x, landY(-3.7, 4.75) + 0.72 + bounce, z);
+      die.position.set(...dieAt(t));
       const spin = (1 - t) ** 1.6;
       die.quaternion.setFromEuler(euler.set(spin * 9, spin * 7, spin * 11)).multiply(landed);
       die.visible = true;
@@ -1256,30 +1341,85 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     const t = ease(dawnAt);
     moteMat.opacity = mix(0.28, 0.85, t);
     if (t > 0.02) poseWings(ease(clamp(dawnAt * 1.5 - 0.5)), calm ? 0 : sin(secs * 1.1) * 0.9);
-    scene.position.y = calm ? 0 : sin(secs * 1.1 + 0.6) * 0.14 * t;
+    table.visible = lit > 0.01 && t < 0.98;
+    boards.material.opacity = core.opacity = lit;
+    for (const name of Object.keys(props)) props[name].color.copy(materials[name].color).multiplyScalar(lit);
+    clouds.visible = rays.visible = lit > 0.01 && t > 0.02;
+    clouds.position.y = mix(-34, 0, ease(t) * ease(lit)) - bob;
+    rayMat.opacity = 0.2 * t * lit;
     for (const fl of flames) {
       const flick = calm ? 1 : 0.86 + 0.1 * sin(secs * 9 + fl.phase) + 0.08 * sin(secs * 23 + fl.phase * 3);
-      fl.mat.opacity = flick * mix(0.85, 0.3, t);
-      if (fl.light) fl.light.intensity = fl.power * flick * mix(1, 0.12, t);
+      const on = fl.onTable ? lit * (1 - t) : 1;
+      fl.mat.opacity = flick * mix(0.85, 0.3, t) * on;
+      if (fl.light) fl.light.intensity = fl.power * flick * mix(1, 0.12, t) * on;
     }
+    renderer.shadowMap.needsUpdate = shadowsStale;
+    shadowsStale = false;
     renderer.render(scene, camera);
   }
 
+  // Draw every object once at a tiny size before showing anything, so no shader or texture is
+  // prepared in the middle of a scroll. One at a time, to leave the page free to respond.
+  async function warmUp() {
+    const parts = [];
+    scene.traverse((o) => {
+      if (o.isMesh || o.isSprite || o.isLine || o.isPoints) parts.push(o);
+    });
+    const groups = scene.children.filter((o) => !o.isLight);
+    const before = new Map([...groups, ...parts].map((o) => [o, o.visible]));
+    const show = (list, on) => list.forEach((o) => (o.visible = on));
+    const pause = () => new Promise((done) => setTimeout(done));
+    [false, true].forEach((d) => renderer.initTexture(dieMap(d)));
+    dieMat.map = dieMap(false);
+    show(groups, true);
+    show(parts, true);
+    await renderer.compileAsync(scene, camera);
+    renderer.setSize(32, 32, false);
+    show(parts, false);
+    for (const part of parts) {
+      part.visible = true;
+      renderer.shadowMap.needsUpdate = part.castShadow;
+      renderer.render(scene, camera);
+      part.visible = false;
+      await pause();
+    }
+    before.forEach((visible, o) => (o.visible = visible));
+    shadowsStale = true;
+    requestAnimationFrame(loop);
+  }
+
   let last = 0;
+  let slow = 0;
+  let counted = 0;
   function loop(now) {
     requestAnimationFrame(loop);
-    if (document.hidden) return;
-    const dt = min(0.05, (now - last) / 1000 || 0.016);
+    if (document.hidden || (quiet && now - last < 60)) return;
+    const gap = now - last;
     last = now;
-    frame(now, dt);
+    frame(now, min(0.05, gap / 1000));
+    // Too many late frames in a row: draw fewer pixels.
+    if (quiet || gap > 250) return;
+    slow += gap > 21 ? 1 : 0;
+    if (++counted === 50) {
+      if (slow > 12 && detail > 0.6) detail *= 0.82;
+      slow = counted = 0;
+    }
   }
   window.addEventListener("pointermove", (e) => {
     pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
     pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
   }, { passive: true });
-  requestAnimationFrame(loop);
-
   return {
+    ready: warmUp(),
+    stage: (next) => {
+      Object.assign(stage, next);
+      if (!staged) {
+        enter = stage.enter;
+        lit = stage.lit;
+        staged = true;
+      }
+    },
+    quiet: (q) => { quiet = q; },
     go: (p) => { goal = p; },
     branch: (b) => { branch = b; },
     theme: (dawnTheme, instant) => {
@@ -1287,6 +1427,6 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
       if (instant) dawnAt = dawnGoal;
     },
     roll: () => { rolling = calm ? 1 : 0; },
-    unroll: () => { rolling = -1; die.visible = false; },
+    unroll: () => { rolling = -1; die.visible = false; shadowsStale = true; },
   };
 }

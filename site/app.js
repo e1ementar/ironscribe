@@ -41,7 +41,7 @@
   var scenes = Array.prototype.slice.call(document.querySelectorAll(".hero, .stop"));
   var messages = Array.prototype.slice.call(document.querySelectorAll(".msg"));
   var voteKeys = Array.prototype.slice.call(document.querySelectorAll("[data-vote]"));
-  var log = document.querySelector(".log");
+  var tome = document.querySelector(".tome");
   var vote = null; // the visitor's choice
   var LEAVE = 0.74; // share of a stop after which the camera moves on
   var TIE = 3.66;
@@ -49,9 +49,42 @@
   var rolled = false;
   var shown = "";
 
+  // The hero is a phone with the town standing on its screen. Scrolling sinks the phone into
+  // darkness, the town stays lit, and the world comes up around it.
+  var pitch = document.querySelector(".pitch");
+  var chat = document.querySelector(".chat");
+  var dark = document.querySelector(".dark");
+  var inside = null;
+  var phoneBox = null;
+  var span = function (v, a, b) { return Math.max(0, Math.min(1, (v - a) / (b - a))); };
+  var ease = function (t) { return t * t * (3 - 2 * t); };
+
+  function enterWorld(p) {
+    var arrived = p >= 0.45;
+    if (arrived !== inside) {
+      inside = arrived;
+      root.classList.toggle("is-portal", !arrived);
+      chat.classList.toggle("is-forged", arrived);
+    }
+    if (p < 1 || pitch.style.visibility !== "hidden") {
+      pitch.style.opacity = 1 - span(p, 0.1, 0.26);
+      pitch.style.visibility = p > 0.26 ? "hidden" : "visible";
+      dark.style.opacity = arrived ? 1 - ease(span(p, 0.5, 0.76)) : ease(span(p, 0.14, 0.4));
+      chat.style.opacity = arrived ? span(p, 0.6, 0.76) : 1;
+    }
+    if (!world) return;
+    if (!arrived || !phoneBox) {
+      var box = chat.getBoundingClientRect();
+      phoneBox = { x: box.left + box.width / 2, y: box.top + box.height * 0.4, width: box.width };
+    }
+    world.stage({ x: phoneBox.x, y: phoneBox.y, width: phoneBox.width, enter: ease(span(p, 0.38, 0.74)), lit: span(p, 0.5, 0.8) });
+  }
+
   function progress() {
     var middle = window.innerHeight / 2;
-    for (var i = scenes.length - 1; i >= 0; i--) {
+    var hero = scenes[0].getBoundingClientRect();
+    if (hero.bottom > middle) return Math.min(0.999, Math.max(0, -hero.top / (hero.height - middle)));
+    for (var i = scenes.length - 1; i > 0; i--) {
       var box = scenes[i].getBoundingClientRect();
       if (box.top <= middle) return i + Math.min(0.999, (middle - box.top) / box.height);
     }
@@ -61,7 +94,7 @@
   function update() {
     var p = progress();
     var i = Math.floor(p);
-    var leaving = i === 0 ? 0.55 : LEAVE;
+    var leaving = i === 0 ? 0.82 : LEAVE;
     var t = Math.max(0, (p - i - leaving) / (1 - leaving));
     var branch = vote || "bridge";
     var visible = messages.filter(function (m) {
@@ -75,13 +108,14 @@
     if (key !== shown) {
       shown = key;
       messages.forEach(function (m) { m.hidden = visible.indexOf(m) < 0; });
-      log.scrollTop = log.scrollHeight;
     }
     voteKeys.forEach(function (b) {
       b.disabled = p >= TIE;
       b.setAttribute("aria-pressed", String(b.getAttribute("data-vote") === (vote || (p >= TIE ? "bridge" : ""))));
     });
+    enterWorld(p);
     if (!world) return;
+    world.quiet(tome.getBoundingClientRect().top < window.innerHeight * 0.3);
     world.branch(branch);
     world.go(Math.min(scenes.length - 1, i + t * t * (3 - 2 * t)));
     if (p >= ROLL && !rolled) world.roll();
@@ -98,8 +132,20 @@
       }, 1100);
     });
   });
-  window.addEventListener("scroll", update, { passive: true });
-  window.addEventListener("resize", update);
+  var queued = false;
+  function schedule() {
+    if (queued) return;
+    queued = true;
+    window.requestAnimationFrame(function () {
+      queued = false;
+      update();
+    });
+  }
+  window.addEventListener("scroll", schedule, { passive: true });
+  window.addEventListener("resize", function () {
+    phoneBox = null;
+    schedule();
+  });
   update();
 
   // The world is decoration: without WebGL the page keeps a painted still of it.
@@ -117,6 +163,18 @@
       world = loaded[0].createWorld(canvas, { calm: calm, story: story });
       world.theme(root.getAttribute("data-theme") === "light", true);
       update();
+      // Decode the iron and paper now, not in the middle of the first scroll.
+      var css = window.getComputedStyle(root);
+      ["--frame", "--paper"].forEach(function (name) {
+        var file = /[\w-]+\.webp/.exec(css.getPropertyValue(name));
+        if (!file) return;
+        var img = new Image();
+        img.src = new URL(base + "assets/" + file[0], document.baseURI).href;
+        img.decode().catch(function () {});
+      });
+      return world.ready;
+    })
+    .then(function () {
       canvas.classList.add("is-ready");
     })
     .catch(function (err) {

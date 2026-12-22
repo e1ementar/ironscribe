@@ -1,39 +1,39 @@
 # Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master
 
-An AI Dungeon Master tells the story. Code rolls the dice. Nobody has to be online at the same time.
+An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
 Version 0.15.0, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
 ## Talk all you like. The bot waits.
 
-Plan, argue, send memes. Ironscribe only hears commands, button taps and replies to its own messages. When your hero is ready to act, reply to the scene.
+Chat and plan as usual. When you're ready to act, reply to the DM's latest scene with what your character does.
 
 ## Know the risk before you roll
 
-First you see the check, the difficulty and the price of failure. Then code rolls the die and shows the math. The AI never touches the result.
+You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.
 
 ## At a fork, the party votes
 
-Whoever is around decides, so a quiet friend can't block the road. This party is split. Break the tie in the chat.
+Whoever is around decides, so nobody holds up the party. Torin wants the passage, Bran wants the bridge. Break the tie in the chat.
 
 ## Busy friends don't stop the story
 
-A turn stays open for 12 hours by default and closes early once everyone has acted. Miss one and your hero is not punished. Send /resume for a short recap.
+A turn usually stays open for 12 hours and closes early if everyone acts. Miss one and there's no penalty. Send /summary to catch up.
 
-## Fights happen on a grid
+## Enemies roll against your AC
 
-Distance, cover and line of sight follow the 5e rules. Send /map and the bot draws the battlefield in the chat.
+The Rust engine rolls every enemy attack against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.
 
 ## Not every ending is kind
 
-Choose a tone at the start: Classic, Grim or Brutal. The darker it is, the more often the story hides an ugly truth.
+When you generate an adventure, choose Classic, Grim or Brutal. Darker modes raise the chance of a grim twist, and Brutal makes 0 HP deadly.
 
 ## Set up your table
 
 1. Create a bot with @BotFather. Leave Group Privacy on.
-2. Get an API key for a model with tool calling: OpenRouter, Google AI Studio, OpenAI, or your own Ollama.
-3. Start the server and fill in `.env` with the token and the key.
-4. Add the bot to your group and send `/new_oneshot`.
+2. Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.
+3. Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name, then start the bot.
+4. Add the bot to your group. Send `/new_oneshot starter` to play this adventure.
 
 ```bash
 git clone https://github.com/websanya/ironscribe.git
@@ -45,22 +45,22 @@ docker compose --profile sqlite up -d
 
 ## Before the first roll
 
-### Which language does it play in?
+### Can we play in English?
 
-Russian. The Dungeon Master and the menus speak Russian for now, so the chat on this page is a translation.
+Games and menus are in Russian only. The chat here is translated into English.
 
-### Does it read every message in our group?
+### Will the bot treat normal chat as actions?
 
-No. With Group Privacy on, Telegram only sends the bot commands, button taps and replies to its own messages.
+No. Leave Group Privacy on and talk as usual. To take your turn, reply to the DM's latest scene.
 
-### Can the AI fudge a roll or a hero's health?
+### Can the AI fudge a roll?
 
-No. Dice are rolled in Rust, and changes to health and items are checked by the engine.
+No. The Rust engine rolls the dice and shows the result with your modifiers in the chat.
 
 ### Can I bring my own character?
 
-Yes, as JSON from Foundry VTT or D&D Beyond. Or send /join and pick a ready fighter, rogue, cleric or wizard.
+You can't upload a character sheet in Telegram. Send /join to pick a fighter, rogue, cleric or wizard. Use /rename to change your character's name.
 
 ### What does it cost?
 
-The bot is free and open source. You pay your model provider for the tokens, or nothing if you run a local model.
+Ironscribe is free and open source. You cover hosting and any fees your model provider charges.
