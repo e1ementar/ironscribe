@@ -61,95 +61,114 @@ CONTENT = {
             "and uses Rust to roll dice, apply the rules and track turns."
         ),
         "skip": "Skip to content",
-        "nav_features": "Features",
-        "nav_turn": "Turn loop",
+        "nav_story": "How it plays",
         "nav_install": "Install",
-        "nav_faq": "FAQ",
+        "nav_faq": "Questions",
         "nav_github": "GitHub",
-        "theme_label": "Theme",
-        "eyebrow": f"v{VERSION} · Rust 2024 · MIT / Apache-2.0",
-        "h1": "Ironscribe, a Telegram bot for D&D 5e",
+        "theme_label": "Switch between night and dawn",
+        "h1": "Play D&D\u00a05e in your Telegram group",
         "lead": (
-            "Your group can play even when everyone is online at different times. An AI Dungeon Master "
-            "narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns."
+            "An AI Dungeon Master tells the story. Code rolls the dice. "
+            "Nobody has to be online at the same time."
         ),
-        "cta_primary": "Deploy with Docker",
-        "cta_secondary": "View source on GitHub",
-        "pills": ["Rust + SQLite / Postgres 19", "Rules-Lite & SRD 2024", "Group Privacy ON"],
-        "hero_alt": "Iron-bound leather grimoire, parchment map, iron d20 dice, and brass quill on a dark oak table",
-        "features_h2": "Built for real group chats, not fragile chat demos",
-        "features_intro": (
-            "Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. "
-            "Ironscribe treats async pacing and verifiable math as first-class constraints."
-        ),
-        "cards": [
+        "cta_primary": "Run your own bot",
+        "hero_hint": "Scroll to follow a party through one adventure",
+        "chat_label": "Group chat replay",
+        "chat_title": "Ashen Dawn",
+        "chat_members": "4 players and Ironscribe",
+        "stops": [
             (
-                "Dice rolls and combat in Rust",
-                "Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.",
+                "tavern",
+                "Talk all you like. The bot waits.",
+                "Plan, argue, send memes. Ironscribe only hears commands, button taps and replies to its own messages. "
+                "When your hero is ready to act, reply to the scene.",
             ),
             (
-                "Stakes before you roll",
-                "Reply to a scene (or write directly in DMs) to see intent, modifier breakdown, DC, failure cost, and an optional safe no-roll path. Natural 20 grants Inspiration.",
+                "stakes",
+                "Know the risk before you roll",
+                "First you see the check, the difficulty and the price of failure. Then code rolls the die and shows "
+                "the math. The AI never touches the result.",
             ),
             (
-                "Class kits, rest, and 3-act arcs",
-                "Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●○) in /hero, plus /rest trade-offs and level 1-3 perks across Oneshot, Evening, and Saga formats.",
+                "fork",
+                "At a fork, the party votes",
+                "Whoever is around decides, so a quiet friend can't block the road. This party is split. "
+                "Break the tie in the chat.",
             ),
             (
-                "Bot API 10.5 UX and calm windows",
-                "Compact single-card turns (/brief) with paginated turn details, ephemeral group /hero cards, non-leaking DM secrets, opt-in /tags, 2h/12h/24h windows, and /pause catch-ups.",
+                "road",
+                "Busy friends don't stop the story",
+                "A turn stays open for 12 hours by default and closes early once everyone has acted. Miss one and your "
+                "hero is not punished. Send /resume for a short recap.",
             ),
             (
-                "Pure-Rust PNG battlemaps",
-                "The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.",
+                "attic",
+                "Fights happen on a grid",
+                "Distance, cover and line of sight follow the 5e rules. Send /map and the bot draws the battlefield "
+                "in the chat.",
             ),
             (
-                "Epistemic memory and sheet import",
-                "Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.",
+                "ending",
+                "Not every ending is kind",
+                "Choose a tone at the start: Classic, Grim or Brutal. The darker it is, the more often the story hides "
+                "an ugly truth.",
             ),
         ],
-        "turn_h2": "How one async turn plays out",
-        "turn_intro": (
-            "Telegram Group Privacy stays enabled. Players talk freely in the group without triggering the bot, "
-            "then reply directly to the scene post when ready to commit an action."
-        ),
-        "chat_steps": [
-            (
-                "Ironscribe · Opening scene",
-                "Scene: The Broken Oar Tavern entrance. Rain hammers the harbor quarter while locals whisper about missing guild apprentices. What do you do?",
-            ),
-            (
-                "Player reply -> Stakes card (edited in place if you edit your reply)",
-                "Check: Dexterity (Thieves' Tools), Formula: 1d20+3, DC 14. Failure cost: the pick snaps loudly and alerts the tavern watch.",
-            ),
-            (
-                "Ironscribe · Dice roll and outcome",
-                "Roll: 1d20 [15] + 3 = 18. You slip the latch open silently and spot a servant with a seven-feathered raven tattoo. Episode #1 summary saved (/summary).",
-            ),
+        "chat": [
+            {"at": 1.02, "who": "bot", "title": "The Broken Oar tavern", "text": "It is pouring outside. By the fire, people argue about the guild's missing apprentices.", "ask": "What do you do?"},
+            {"at": 1.16, "who": "torin", "text": "that servant keeps hiding his wrist, no?"},
+            {"at": 1.30, "who": "elara", "text": "wait, this is my stop"},
+            {"at": 1.46, "who": "lyra", "reply": "The Broken Oar tavern", "text": "I buy the servant a drink and get a look at his wrist"},
+            {
+                "at": 2.0,
+                "who": "bot",
+                "title": "Stakes · Lyra",
+                "text": "Understood: distract the servant with a drink and see what he is hiding.",
+                "facts": [("Check", "Sleight of Hand"), ("Formula", "1d20+5"), ("Target", "DC 13"), ("If it fails", "he slips out the back door")],
+                "keys": [("🎲 Risk it", True), ("🛡 Play it safe", False)],
+            },
+            {"at": 2.42, "who": "bot", "roll": "Lyra · 1d20+5 [14] = 19 against 13 · success", "text": "A raven with seven feathers. He sees you looking and goes pale."},
+            {"at": 3.0, "who": "bot", "title": "The west arch", "text": "The road forks under the arch. A dark passage on the left, a bridge on the right.", "vote": [("passage", "Take the dark passage"), ("bridge", "Go to the lookout on the bridge")]},
+            {"at": 3.14, "who": "torin", "text": "passage, obviously"},
+            {"at": 3.26, "who": "bran", "text": "bridge. passages are where we die"},
+            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "The party has decided: the dark passage."},
+            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "The party has decided: the bridge."},
+            {"at": 3.66, "who": "bot", "when": "tie", "text": "Time is up and the vote is tied. The captain's choice decides: the bridge."},
+            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Talks at the bridge", "text": "The lookout turns to you. He knows a guide who can take you to the attic, in exchange for a favour."},
+            {"at": 4.02, "who": "bot", "when": "passage", "title": "Ambush in the niche", "text": "The passage narrows. Bandits with ropes and hooks step out of the dark."},
+            {"at": 4.18, "who": "bran", "when": "bridge", "text": "I ask what the favour is"},
+            {"at": 4.18, "who": "lyra", "when": "passage", "text": "I throw sand in the leader's eyes"},
+            {"at": 4.32, "who": "bot", "text": "Acted: Lyra, Bran, Elara · Waiting for: Torin"},
+            {"at": 4.5, "who": "bot", "text": "The deadline has passed. The story moves on, and Torin stays unharmed."},
+            {"at": 4.64, "who": "torin", "text": "`/resume` sorry, double shift"},
+            {"at": 5.02, "who": "bot", "title": "Finale: the attic of the Crooked Key", "text": "An altar of the Ashen Dawn. The missing apprentices are locked inside a chalk circle."},
+            {"at": 5.18, "who": "torin", "text": "`/map`"},
+            {"at": 5.28, "who": "bot", "map": "Battle map: the party in the attic, the altar guardian and two apprentices in a chalk circle"},
+            {"at": 5.44, "who": "bran", "text": "I drag the apprentices out of the circle"},
+            {"at": 5.58, "who": "bot", "roll": "Bran · 1d20+2 [12] = 14 against 15 · success with a cost", "text": "They are out. The guardian's staff finds you first."},
+            {"at": 6.02, "who": "bot", "title": "Pyrrhic victory", "text": "The apprentices are alive. Outside, the dawn is grey with ash."},
+            {"at": 6.2, "who": "elara", "text": "same time next week?"},
+            {"at": 6.34, "who": "torin", "text": "there is no time. that's the point"},
         ],
-        "map_alt": "Starter tactical 12x10 tavern battlemap rendered in PNG by dnd-map with walls, door, tables, water, and hero/goblin tokens",
-        "map_caption": (
-            "Real output from dnd-map (tiny-skia 0.12, 3.8 KB PNG). Built-in 3x5 bitmap labels (A-L, 1-10) "
-            "need zero external font files."
-        ),
-        "compare_h2": "What ships in v0.13 and what stays out",
-        "compare_intro": (
-            "Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred."
-        ),
-        "compare_rows": [
-            ("Storage backends", "SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN)", "Atomic turn commits + CI tests"),
-            ("Combat, classes & formats", "10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3", "CC-BY-4.0 SRD only"),
-            ("Telegram Bot API 10.5", "Compact turns (/brief) & details viewer, styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup", "Group Privacy ON; /tags needs tag right"),
-            ("LLM & observability", "OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces", "Fail-closed /admin/stats"),
-            ("Security & optional billing", "DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Not in v0.13", "Telegram Mini App UI, voice-to-text, live chat image generation", "Intentionally deferred"),
+        "heroes": {"torin": "Torin", "lyra": "Lyra", "bran": "Bran", "elara": "Elara"},
+        "features": [
+            "Dice rolls and 5e rules in Rust",
+            "Stakes shown before every roll",
+            "Turns with deadlines, pause and recap",
+            "Party votes",
+            "Battle maps in the chat",
+            "Classic, Grim and Brutal campaign tones",
+            "Character import from Foundry VTT and D&D Beyond",
         ],
-        "install_h2": "Run your own instance in two minutes",
-        "install_intro": (
-            "No external runtime dependencies. Use Docker Compose with SQLite or PostgreSQL 19, or compile the single Rust binary."
-        ),
-        "tab_sqlite": "Docker (SQLite)",
-        "tab_postgres": "Docker (Postgres 19)",
+        "install_h2": "Set up your table",
+        "install_steps": [
+            "Create a bot with @BotFather. Leave Group Privacy on.",
+            "Get an API key for a model with tool calling: OpenRouter, Google AI Studio, OpenAI, or your own Ollama.",
+            "Start the server and fill in `.env` with the token and the key.",
+            "Add the bot to your group and send `/new_oneshot`.",
+        ],
+        "tab_sqlite": "SQLite",
+        "tab_postgres": "Postgres 19",
         "tab_source": "From source",
         "copy_label": "Copy",
         "copied_label": "Copied",
@@ -172,23 +191,27 @@ CONTENT = {
             "set -a && source .env && set +a\n"
             "./target/release/ironscribe"
         ),
-        "faq_h2": "Questions",
+        "faq_h2": "Before the first roll",
         "faqs": [
             (
-                "Does Ironscribe read every message in my Telegram group?",
-                "No. Keep BotFather Group Privacy enabled. The bot only receives slash commands, button clicks, and direct replies to its own messages.",
+                "Which language does it play in?",
+                "Russian. The Dungeon Master and the menus speak Russian for now, so the chat on this page is a translation.",
             ),
             (
-                "Can the AI fudge dice rolls or ignore character HP?",
-                "No. Dice expressions are parsed and rolled in Rust, and HP or item changes pass through clamped engine tools.",
+                "Does it read every message in our group?",
+                "No. With Group Privacy on, Telegram only sends the bot commands, button taps and replies to its own messages.",
             ),
             (
-                "Which LLM providers work out of the box?",
-                "Any OpenAI-compatible Chat Completions API with tool calling, including OpenRouter, Google AI Studio, OpenAI, and local Ollama or vLLM (with LLM_ALLOW_PRIVATE_URLS=true).",
+                "Can the AI fudge a roll or a hero's health?",
+                "No. Dice are rolled in Rust, and changes to health and items are checked by the engine.",
             ),
             (
-                "What happens if a friend disappears for two days?",
-                "The turn window closes on its deadline without punishing the absent hero. When they return, /resume gives a short catch-up.",
+                "Can I bring my own character?",
+                "Yes, as JSON from Foundry VTT or D&D Beyond. Or send /join and pick a ready fighter, rogue, cleric or wizard.",
+            ),
+            (
+                "What does it cost?",
+                "The bot is free and open source. You pay your model provider for the tokens, or nothing if you run a local model.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION} by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.",
@@ -218,95 +241,114 @@ CONTENT = {
             "а движок на Rust бросает кубики, применяет правила и следит за ходами."
         ),
         "skip": "Перейти к содержимому",
-        "nav_features": "Возможности",
-        "nav_turn": "Ход игры",
+        "nav_story": "Как играть",
         "nav_install": "Запуск",
         "nav_faq": "Вопросы",
         "nav_github": "GitHub",
-        "theme_label": "Тема",
-        "eyebrow": f"v{VERSION} · Rust 2024 · MIT / Apache-2.0",
-        "h1": "Ironscribe, Telegram-бот для игры в D&D 5e",
+        "theme_label": "Переключить ночь и рассвет",
+        "h1": "D&D\u00a05e прямо в\u00a0группе Telegram",
         "lead": (
-            "Игрокам не нужно собираться в чате одновременно. Каждый ходит, когда ему удобно. "
-            "ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за сроками ходов."
+            "ИИ-мастер ведет историю. Кубики бросает код. "
+            "Собираться в чате одновременно не нужно."
         ),
-        "cta_primary": "Запустить в Docker",
-        "cta_secondary": "Исходный код на GitHub",
-        "pills": ["Rust + SQLite / Postgres 19", "Rules-Lite и SRD 2024", "Group Privacy ВКЛ"],
-        "hero_alt": "Кожаный гримуар в железном переплете, пергаментная карта, железные кубики d20 и перо на дубовом столе",
-        "features_h2": "Спроектирован для живых групп, а не хрупких демо",
-        "features_intro": (
-            "Обычные ролевые боты либо отвечают на каждую реплику во флуде, либо бесконечно ждут одного занятого игрока. "
-            "Здесь асинхронный ритм и проверяемая математика заложены в архитектуру."
-        ),
-        "cards": [
+        "cta_primary": "Запустить своего бота",
+        "hero_hint": "Листайте, чтобы пройти с отрядом одно приключение",
+        "chat_label": "Запись группового чата",
+        "chat_title": "Пепельный рассвет",
+        "chat_members": "4 игрока и Ironscribe",
+        "stops": [
             (
-                "Броски кубиков и бой",
-                "Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Враги из 10 монстров SRD бьют по AC героя, а двухфазные боссы заранее объявляют удар на спасбросок.",
+                "tavern",
+                "Болтайте сколько угодно. Бот подождет.",
+                "Спорьте, стройте планы, шлите мемы. Ironscribe видит только команды, кнопки и ответы на свои сообщения. "
+                "Когда герой готов действовать, ответьте на сцену.",
             ),
             (
-                "Ставки до броска",
-                "Ответьте реплаем на сцену (или напишите прямо в ЛС), чтобы увидеть намерение, модификаторы героя, DC, цену провала и безопасный вариант без броска. Натуральная 20 дает вдохновение.",
+                "stakes",
+                "Риск виден до броска",
+                "Сначала вы видите проверку, сложность и цену провала. Потом код бросает кубик и показывает расчет. "
+                "ИИ на результат не влияет.",
             ),
             (
-                "Классы, привалы и 3 акта",
-                "У воина, плута, жреца и мага есть кнопки способностей и ячейки заклинаний (●●○) в /hero, привалы /rest со шкалой угрозы и прокачка 1-3 уровня в «Вылазке», «Вечере» и «Саге».",
+                "fork",
+                "На развилке отряд голосует",
+                "Решают те, кто на связи, поэтому молчун никого не задержит. Сейчас голоса разделились. "
+                "Ваш голос в чате решит спор.",
             ),
             (
-                "Bot API 10.5 и ритм ходов",
-                "Компактная подача хода (/brief) с постраничными подробностями, скрытый групповой /hero, личные тайны без утечки в чат, опциональные /tags, окна 2ч, 12ч и 24ч и /pause со сводкой.",
+                "road",
+                "Занятой друг не остановит игру",
+                "Ход открыт 12 часов и закрывается раньше, если все уже сходили. Пропустили? Героя за это не накажут. "
+                "Команда /resume коротко расскажет, что было.",
             ),
             (
-                "2D-карты боя в PNG на Rust",
-                "Крейт dnd-map считает дистанции 5e, линию видимости, укрытия и шаблоны AoE, а /map отправляет четкий PNG прямо в чат.",
+                "attic",
+                "Бой идет по клеткам",
+                "Дистанция, укрытия и линия видимости считаются по правилам 5e. Отправьте /map, и бот нарисует поле боя "
+                "прямо в чате.",
             ),
             (
-                "Память партии и импорт листов",
-                "Сводки отделяют закрепленные улики, факты и гипотезы, рядом со шкалами сцен, отношениями с фракциями и импортом Foundry и D&D Beyond.",
+                "ending",
+                "Не каждый финал добрый",
+                "Тон выбирают на старте: «Классика», «Мрачный» или «Без пощады». Чем он темнее, тем чаще в истории "
+                "спрятана неприятная правда.",
             ),
         ],
-        "turn_h2": "Как проходит один асинхронный ход",
-        "turn_intro": (
-            "Режим Group Privacy в Telegram остается включенным. Вы спокойно обсуждаете план в чате, "
-            "а действие фиксируете прямым реплаем на сообщение мастера."
-        ),
-        "chat_steps": [
-            (
-                "Ironscribe · Открытие сцены",
-                "Сцена: Таверна «Сломанное весло», вход. Ливень накрывает портовый квартал, у камина шепчутся о пропавших учениках гильдии. Что делаете?",
-            ),
-            (
-                "Реплай игрока -> Карточка ставок (обновляется на месте при правке)",
-                "Проверка: Ловкость (Воровские инструменты), формула 1d20+3, DC 14. Цена провала: отмычка ломается со скрежетом и привлекает стражу.",
-            ),
-            (
-                "Ironscribe · Бросок в Rust и итог",
-                "Бросок: 1d20 [15] + 3 = 18. Защелка тихо поддается, и вы замечаете слугу с татуировкой ворона о семи перьях. Сводка эпизода #1 сохранена (/summary).",
-            ),
+        "chat": [
+            {"at": 1.02, "who": "bot", "title": "Таверна «Сломанное весло»", "text": "За окном ливень. У камина спорят о пропавших учениках гильдии.", "ask": "Что делаете?"},
+            {"at": 1.16, "who": "torin", "text": "слуга все время прячет запястье, видели?"},
+            {"at": 1.30, "who": "elara", "text": "минуту, моя остановка"},
+            {"at": 1.46, "who": "lyra", "reply": "Таверна «Сломанное весло»", "text": "Угощаю слугу и пытаюсь разглядеть запястье"},
+            {
+                "at": 2.0,
+                "who": "bot",
+                "title": "Ставки · Лира",
+                "text": "Понял так: отвлечь слугу выпивкой и увидеть, что он прячет.",
+                "facts": [("Проверка", "Ловкость рук"), ("Формула", "1d20+5"), ("Цель", "DC 13"), ("Цена провала", "слуга уйдет через черный ход")],
+                "keys": [("🎲 Рискнуть", True), ("🛡 Безопасно", False)],
+            },
+            {"at": 2.42, "who": "bot", "roll": "Лира · 1d20+5 [14] = 19 против 13 · успех", "text": "Ворон с семью перьями. Слуга замечает ваш взгляд и бледнеет."},
+            {"at": 3.0, "who": "bot", "title": "Западная арка", "text": "Под аркой развилка. Слева темный ход, справа мост.", "vote": [("passage", "Свернуть в темный ход"), ("bridge", "Выйти к дозорному у моста")]},
+            {"at": 3.14, "who": "torin", "text": "в ход, конечно"},
+            {"at": 3.26, "who": "bran", "text": "мост. в ходах мы обычно умираем"},
+            {"at": 3.3, "who": "bot", "when": "voted-passage", "text": "Отряд решил: темный ход."},
+            {"at": 3.3, "who": "bot", "when": "voted-bridge", "text": "Отряд решил: мост."},
+            {"at": 3.66, "who": "bot", "when": "tie", "text": "Время вышло, голоса поровну. Решает выбор капитана: мост."},
+            {"at": 4.02, "who": "bot", "when": "bridge", "title": "Переговоры у моста", "text": "Дозорный поворачивается к вам. Он даст проводника к чердаку в обмен на услугу."},
+            {"at": 4.02, "who": "bot", "when": "passage", "title": "Засада в нише", "text": "Ход сужается. Из темноты выходят бандиты с веревками и крючьями."},
+            {"at": 4.18, "who": "bran", "when": "bridge", "text": "Спрашиваю, что за услуга"},
+            {"at": 4.18, "who": "lyra", "when": "passage", "text": "Бросаю песок в глаза главарю"},
+            {"at": 4.32, "who": "bot", "text": "Сходили: Лира, Бран, Элара · Ждем: Торин"},
+            {"at": 4.5, "who": "bot", "text": "Срок вышел. История идет дальше, Торин цел."},
+            {"at": 4.64, "who": "torin", "text": "`/resume` простите, двойная смена"},
+            {"at": 5.02, "who": "bot", "title": "Финал: чердак «Кривого ключа»", "text": "Алтарь «Пепельного рассвета». Пропавшие ученики заперты в меловом круге."},
+            {"at": 5.18, "who": "torin", "text": "`/map`"},
+            {"at": 5.28, "who": "bot", "map": "Карта боя: отряд на чердаке, хранитель алтаря и двое учеников в меловом круге"},
+            {"at": 5.44, "who": "bran", "text": "Вытаскиваю учеников из круга"},
+            {"at": 5.58, "who": "bot", "roll": "Бран · 1d20+2 [12] = 14 против 15 · успех с ценой", "text": "Ученики на свободе. Но посох хранителя находит вас первым."},
+            {"at": 6.02, "who": "bot", "title": "Пиррова победа", "text": "Ученики живы. Рассвет за окном серый от пепла."},
+            {"at": 6.2, "who": "elara", "text": "через неделю в то же время?"},
+            {"at": 6.34, "who": "torin", "text": "нет никакого времени, в этом и смысл"},
         ],
-        "map_alt": "Стартовая тактическая карта таверны 12x10 в PNG от dnd-map со стенами, дверью, столами, водой и токенами героев и гоблинов",
-        "map_caption": (
-            "Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). "
-            "Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов."
-        ),
-        "compare_h2": "Что уже работает в v0.13 и что отложено",
-        "compare_intro": (
-            "Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет."
-        ),
-        "compare_rows": [
-            ("Хранилище", "SQLite (два пула WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)", "Атомарные коммиты и тесты в CI"),
-            ("Бой, классы и форматы", "10 монстров SRD, двухфазные боссы, способности классов, ячейки заклинаний, /rest, режимы на 1-3 акта, 1-3 уровень", "Только CC-BY-4.0 SRD"),
-            ("Telegram Bot API 10.5", "Компактные ходы (/brief) и кнопка подробностей, цветные и неактивные кнопки, скрытый /hero и тайны ЛС, /tags, Forum Topics, игра в ЛС и /cleanup", "Group Privacy включен; /tags требует права на теги"),
-            ("LLM и мониторинг", "OpenAI-совместимые API (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы", "Защищенный /admin/stats"),
-            ("Безопасность и опции", "Защита от SSRF, /byok в ЛС (XChaCha20-Poly1305, выкл по умолчанию), Stars XTR (выкл по умолчанию), forbid(unsafe_code)", "Cargo Deny, Trivy, Hadolint"),
-            ("Нет в v0.13", "Telegram Mini App, распознавание голоса, генерация картинок в чате", "Отложено на следующие этапы"),
+        "heroes": {"torin": "Торин", "lyra": "Лира", "bran": "Бран", "elara": "Элара"},
+        "features": [
+            "Броски кубиков и правила 5e на Rust",
+            "Ставки до каждого броска",
+            "Ходы со сроком, паузой и пересказом",
+            "Голосования отряда",
+            "Карты боя в чате",
+            "Тоны кампании: «Классика», «Мрачный», «Без пощады»",
+            "Импорт персонажей из Foundry VTT и D&D Beyond",
         ],
-        "install_h2": "Свой экземпляр за две минуты",
-        "install_intro": (
-            "Внешние рантаймы не нужны. Поднимите контейнер через Docker Compose с SQLite или PostgreSQL 19 либо соберите один бинарник на Rust."
-        ),
-        "tab_sqlite": "Docker (SQLite)",
-        "tab_postgres": "Docker (Postgres 19)",
+        "install_h2": "Соберите свой стол",
+        "install_steps": [
+            "Создайте бота в @BotFather. Group Privacy оставьте включенным.",
+            "Получите ключ API для модели с tool calling: OpenRouter, Google AI Studio, OpenAI или своя Ollama.",
+            "Запустите сервер, вписав токен и ключ в `.env`.",
+            "Добавьте бота в группу и отправьте `/new_oneshot`.",
+        ],
+        "tab_sqlite": "SQLite",
+        "tab_postgres": "Postgres 19",
         "tab_source": "Из исходников",
         "copy_label": "Копировать",
         "copied_label": "Скопировано",
@@ -329,23 +371,23 @@ CONTENT = {
             "set -a && source .env && set +a\n"
             "./target/release/ironscribe"
         ),
-        "faq_h2": "Частые вопросы",
+        "faq_h2": "Перед первым броском",
         "faqs": [
             (
-                "Читает ли бот все сообщения в нашей группе Telegram?",
-                "Нет. Оставьте Group Privacy включенным в BotFather. Бот получает только команды, нажатия кнопок и прямые реплаи на свои сообщения.",
+                "Бот читает всю нашу переписку?",
+                "Нет. При включенном Group Privacy Telegram передает боту только команды, нажатия кнопок и ответы на его сообщения.",
             ),
             (
-                "Может ли ИИ подкрутить кубы или сломать HP персонажа?",
-                "Нет. Парсер и бросок кубов работают в Rust, а изменения HP и инвентаря проходят через валидируемые инструменты движка.",
+                "Может ли ИИ подкрутить бросок или здоровье героя?",
+                "Нет. Кубики бросает код на Rust, а изменения здоровья и предметов проверяет движок.",
             ),
             (
-                "Какие LLM-провайдеры подходят?",
-                "Любой OpenAI-совместимый Chat Completions API с поддержкой tool calling (OpenRouter, Google AI Studio, OpenAI, а также локальные Ollama и vLLM с флагом LLM_ALLOW_PRIVATE_URLS=true).",
+                "Можно играть своим персонажем?",
+                "Да, загрузите JSON из Foundry VTT или D&D Beyond. Или отправьте /join и выберите готового воина, плута, жреца или мага.",
             ),
             (
-                "Что будет, если участник пропал на пару дней?",
-                "Ход закроется по таймеру без штрафов и гибели персонажа. Когда участник вернется, команда /resume выдаст короткую догонялку.",
+                "Сколько это стоит?",
+                "Бот бесплатный, код открыт. Платите только провайдеру модели за токены, а с локальной моделью ничего.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION}, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.",
@@ -399,8 +441,8 @@ def build_json_ld(lang: str) -> str:
         "installUrl": f"{c['canonical']}#install",
         "softwareRequirements": "Docker or Rust 1.94+, Telegram Bot API token, OpenAI-compatible LLM API key",
         "softwareHelp": f"{REPO_URL}/blob/main/{'README.ru.md' if is_ru else 'README.md'}",
-        "screenshot": [f"{BASE_URL}/assets/hero.webp", f"{BASE_URL}/assets/tavern-map.png"],
-        "featureList": [card[0] for card in c["cards"]],
+        "screenshot": [f"{BASE_URL}/assets/world-night.webp", f"{BASE_URL}/assets/tavern-map.png"],
+        "featureList": c["features"],
         "author": {"@id": PERSON_ID},
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
     }
@@ -422,6 +464,85 @@ def build_json_ld(lang: str) -> str:
     return json.dumps(graph, ensure_ascii=False, indent=2).replace("</", "<\\/")
 
 
+def rich(text: str) -> str:
+    """Escape text and turn `code` spans into <code>."""
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", html.escape(text))
+
+
+# The attic from the starter adventure on a 7x7 grid: (column, row, class).
+MAP_TOKENS = [
+    (1, 5, "torin"), (3, 5, "lyra"), (5, 4, "bran"), (1, 3, "elara"),
+    (3, 2, "foe"), (1, 2, "foe"), (5, 2, "ally"), (5, 3, "ally"),
+]
+
+
+def render_map(label: str) -> str:
+    lines = "".join(f"M{i * 20} 0V140M0 {i * 20}H140" for i in range(8))
+    tokens = "".join(
+        f'<circle class="{kind}" cx="{x * 20 + 10}" cy="{y * 20 + 10}" r="7"/>' for x, y, kind in MAP_TOKENS
+    )
+    return (
+        f'<svg class="battle-map" viewBox="-2 -2 144 144" role="img" aria-label="{html.escape(label)}">'
+        f'<path class="grid" d="{lines}"/><rect class="altar" x="50" y="4" width="40" height="13"/>'
+        f'<circle class="chalk" cx="110" cy="60" r="21"/>{tokens}</svg>'
+    )
+
+
+def render_message(c: dict, m: dict) -> str:
+    who = m["who"]
+    name = "Ironscribe" if who == "bot" else c["heroes"][who]
+    when = f' data-when="{m["when"]}"' if "when" in m else ""
+    parts = [f'<p class="who">{html.escape(name)}</p>']
+    if "reply" in m:
+        parts.append(f'<p class="quote">{html.escape(m["reply"])}</p>')
+    if "title" in m:
+        parts.append(f'<p class="scene">{html.escape(m["title"])}</p>')
+    if "roll" in m:
+        parts.append(f'<p class="roll">{html.escape(m["roll"])}</p>')
+    if "text" in m:
+        parts.append(f'<p>{rich(m["text"])}</p>')
+    if "ask" in m:
+        parts.append(f'<p class="ask">{html.escape(m["ask"])}</p>')
+    if "map" in m:
+        parts.append(render_map(m["map"]))
+    if "facts" in m:
+        rows = "".join(f"<div><dt>{html.escape(k)}</dt><dd>{html.escape(v)}</dd></div>" for k, v in m["facts"])
+        parts.append(f"<dl>{rows}</dl>")
+    if "keys" in m:
+        keys = "".join(
+            f'<span class="key{" is-pressed" if pressed else ""}">{html.escape(k)}</span>' for k, pressed in m["keys"]
+        )
+        parts.append(f'<div class="keys" aria-hidden="true">{keys}</div>')
+    if "vote" in m:
+        keys = "".join(
+            f'<button class="key" type="button" data-vote="{k}" aria-pressed="false">{html.escape(v)}</button>'
+            for k, v in m["vote"]
+        )
+        parts.append(f'<div class="keys keys-stacked">{keys}</div>')
+    return f'            <li class="msg {who}" data-at="{m["at"]}"{when}>{"".join(parts)}</li>'
+
+
+def render_install(c: dict) -> str:
+    tabs = [("sqlite", c["tab_sqlite"]), ("postgres", c["tab_postgres"]), ("source", c["tab_source"])]
+    buttons = "\n".join(
+        f'              <button id="tab-{k}" role="tab" type="button" aria-selected="{"true" if i == 0 else "false"}" '
+        f'aria-controls="panel-{k}" tabindex="{0 if i == 0 else -1}">{html.escape(label)}</button>'
+        for i, (k, label) in enumerate(tabs)
+    )
+    panels = "\n".join(
+        f'            <div id="panel-{k}" role="tabpanel" aria-labelledby="tab-{k}" class="code"{"" if i == 0 else " hidden"}>\n'
+        f'              <button class="copy" type="button" data-copy-target="code-{k}" '
+        f'data-copied-label="{html.escape(c["copied_label"])}">{html.escape(c["copy_label"])}</button>\n'
+        f'              <pre tabindex="0"><code id="code-{k}">{html.escape(c[f"code_{k}"])}</code></pre>\n'
+        f"            </div>"
+        for i, (k, _) in enumerate(tabs)
+    )
+    return (
+        f'            <div class="tabs" role="tablist" aria-label="{html.escape(c["nav_install"])}">\n{buttons}\n'
+        f"            </div>\n{panels}"
+    )
+
+
 def render_page(lang: str) -> str:
     c = CONTENT[lang]
     ab = c["asset_base"]
@@ -430,46 +551,25 @@ def render_page(lang: str) -> str:
     en_current = ' aria-current="page"' if lang == "en" else ""
     ru_current = ' aria-current="page"' if lang == "ru" else ""
 
-    pills_html = "\n".join(
-        f'          <span class="meta-pill">{html.escape(p)}</span>' for p in c["pills"]
+    stops_html = "\n".join(
+        f'          <section class="stop" id="{key}">\n'
+        f'            <div class="note">\n'
+        f"              <h2>{html.escape(title)}</h2>\n"
+        f"              <p>{html.escape(body)}</p>\n"
+        f"            </div>\n"
+        f"          </section>"
+        for key, title, body in c["stops"]
     )
-    cards_html = "\n".join(
-        f'        <article class="card">\n'
-        f'          <h3>{html.escape(title)}</h3>\n'
-        f'          <p>{html.escape(body)}</p>\n'
-        f"        </article>"
-        for title, body in c["cards"]
-    )
-    chat_html = "\n".join(
-        f'        <div class="chat-bubble">\n'
-        f'          <div class="chat-sender">{html.escape(sender)}</div>\n'
-        f'          <div>{html.escape(body)}</div>\n'
-        f"        </div>"
-        for sender, body in c["chat_steps"]
-    )
-    rows_html = "\n".join(
-        f"          <tr>\n"
-        f'            <th scope="row">{html.escape(k)}</th>\n'
-        f"            <td>{html.escape(v)}</td>\n"
-        f"            <td>{html.escape(note)}</td>\n"
-        f"          </tr>"
-        for k, v, note in c["compare_rows"]
-    )
+    chat_html = "\n".join(render_message(c, m) for m in c["chat"])
+    steps = [f"          <li>{rich(step)}" for step in c["install_steps"]]
+    steps[2] += "\n" + render_install(c) + "\n          "
+    steps_html = "</li>\n".join(steps) + "</li>"
     faq_html = "\n".join(
-        f"        <details>\n"
-        f"          <summary>{html.escape(q)}</summary>\n"
-        f"          <p>{html.escape(a)}</p>\n"
-        f"        </details>"
-        for q, a in c["faqs"]
+        f"          <h3>{html.escape(q)}</h3>\n          <p>{html.escape(a)}</p>" for q, a in c["faqs"]
     )
     footer_links_html = "\n".join(
-        f'        <a href="{html.escape(url)}">{html.escape(label)}</a>'
-        for label, url in c["footer_links"]
+        f'      <a href="{html.escape(url)}">{html.escape(label)}</a>' for label, url in c["footer_links"]
     )
-
-    th_area = "Область" if lang == "ru" else "Area"
-    th_status = "Реализация" if lang == "ru" else "Implementation"
-    th_notes = "Проверка и границы" if lang == "ru" else "Verification and scope"
 
     return f"""<!DOCTYPE html>
 <html lang="{c['lang']}" data-asset-base="{ab}">
@@ -478,7 +578,7 @@ def render_page(lang: str) -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="{CSP}">
   <meta name="color-scheme" content="dark light">
-  <meta id="meta-theme-color" name="theme-color" content="#12100e">
+  <meta id="meta-theme-color" name="theme-color" content="#0b1017">
   <title>{html.escape(c['title_clean'])}</title>
   <meta name="description" content="{html.escape(c['description'])}">
   <link rel="canonical" href="{c['canonical']}">
@@ -493,7 +593,7 @@ def render_page(lang: str) -> str:
   <link rel="icon" type="image/svg+xml" href="{ab}favicon.svg" sizes="any">
   <link rel="apple-touch-icon" sizes="180x180" href="{ab}apple-touch-icon.png">
   <link rel="manifest" href="{ab}site.webmanifest">
-  <link rel="preload" as="image" href="{ab}assets/hero.webp" fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="{ab}fonts/alegreya-{"cyrillic" if lang == "ru" else "latin"}.woff2" crossorigin>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ironscribe">
   <meta property="og:title" content="{html.escape(c['title_clean'])}">
@@ -519,138 +619,69 @@ def render_page(lang: str) -> str:
 </head>
 <body>
   <a class="skip-link" href="#main">{html.escape(c['skip'])}</a>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="{c['canonical']}">
-        <img src="{ab}favicon.svg" alt="" width="28" height="28">
-        <span>Ironscribe</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#features">{html.escape(c['nav_features'])}</a>
-        <a href="#turn-loop">{html.escape(c['nav_turn'])}</a>
-        <a href="#install">{html.escape(c['nav_install'])}</a>
-        <a href="#faq">{html.escape(c['nav_faq'])}</a>
-        <a href="{REPO_URL}">{html.escape(c['nav_github'])}</a>
-      </nav>
-      <div class="header-controls">
-        <nav class="lang-switch" aria-label="Language">
-          <a href="{en_href}" hreflang="en" lang="en"{en_current}>EN</a>
-          <a href="{ru_href}" hreflang="ru" lang="ru"{ru_current}>RU</a>
-        </nav>
-        <button id="theme-toggle" class="theme-btn" type="button" aria-pressed="false">{html.escape(c['theme_label'])}</button>
-      </div>
-    </div>
+  <canvas id="world" aria-hidden="true"></canvas>
+  <header class="top">
+    <a class="brand" href="{en_href if lang == 'en' else ru_href}">
+      <img src="{ab}favicon.svg" alt="" width="34" height="34">
+      <span>Ironscribe</span>
+    </a>
+    <nav class="ribbons" aria-label="Primary">
+      <a href="#tavern">{html.escape(c['nav_story'])}</a>
+      <a href="#install">{html.escape(c['nav_install'])}</a>
+      <a href="#faq">{html.escape(c['nav_faq'])}</a>
+      <a href="{REPO_URL}">{html.escape(c['nav_github'])}</a>
+    </nav>
+    <nav class="lang" aria-label="Language">
+      <a href="{en_href}" hreflang="en" lang="en"{en_current}>EN</a>
+      <a href="{ru_href}" hreflang="ru" lang="ru"{ru_current}>RU</a>
+    </nav>
+    <button id="theme-toggle" class="medal" type="button" aria-pressed="false" aria-label="{html.escape(c['theme_label'])}" title="{html.escape(c['theme_label'])}"></button>
   </header>
 
   <main id="main">
-    <section class="hero">
-      <div class="container hero-grid">
-        <div>
-          <span class="eyebrow">{html.escape(c['eyebrow'])}</span>
-          <h1>{html.escape(c['h1'])}</h1>
-          <p class="lead">{html.escape(c['lead'])}</p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="#install">{html.escape(c['cta_primary'])}</a>
-            <a class="btn btn-secondary" href="{REPO_URL}">{html.escape(c['cta_secondary'])}</a>
-          </div>
-          <div class="meta-strip">
-{pills_html}
-          </div>
-        </div>
-        <figure class="hero-media">
-          <img src="{ab}assets/hero.webp" alt="{html.escape(c['hero_alt'])}" width="1280" height="720" fetchpriority="high">
-        </figure>
-      </div>
+    <section class="hero" id="hero">
+      <h1>{html.escape(c['h1'])}</h1>
+      <p>{html.escape(c['lead'])}</p>
+      <a class="plate" href="#install">{html.escape(c['cta_primary'])}</a>
+      <a class="hint" href="#tavern">{html.escape(c['hero_hint'])}</a>
     </section>
 
-    <section id="features" class="band">
-      <div class="container">
-        <h2>{html.escape(c['features_h2'])}</h2>
-        <p class="section-intro">{html.escape(c['features_intro'])}</p>
-        <div class="cards-grid">
-{cards_html}
-        </div>
+    <div class="journey">
+      <div class="stops">
+{stops_html}
       </div>
-    </section>
-
-    <section id="turn-loop" class="band">
-      <div class="container">
-        <h2>{html.escape(c['turn_h2'])}</h2>
-        <p class="section-intro">{html.escape(c['turn_intro'])}</p>
-        <div class="split-showcase">
-          <div class="chat-mock">
+      <aside class="chat" aria-label="{html.escape(c['chat_label'])}">
+        <header>
+          <img src="{ab}favicon.svg" alt="" width="36" height="36">
+          <p><b>{html.escape(c['chat_title'])}</b><span>{html.escape(c['chat_members'])}</span></p>
+        </header>
+        <div class="log">
+          <ol>
 {chat_html}
-          </div>
-          <figure class="map-frame">
-            <img src="{ab}assets/tavern-map.png" alt="{html.escape(c['map_alt'])}" width="508" height="428" loading="lazy">
-            <figcaption>{html.escape(c['map_caption'])}</figcaption>
-          </figure>
+          </ol>
         </div>
-      </div>
-    </section>
+      </aside>
+    </div>
 
-    <section id="scope" class="band">
-      <div class="container">
-        <h2>{html.escape(c['compare_h2'])}</h2>
-        <p class="section-intro">{html.escape(c['compare_intro'])}</p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">{th_area}</th>
-                <th scope="col">{th_status}</th>
-                <th scope="col">{th_notes}</th>
-              </tr>
-            </thead>
-            <tbody>
-{rows_html}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="install" class="band">
-      <div class="container">
+    <div class="tome">
+      <section class="leaf" id="install">
         <h2>{html.escape(c['install_h2'])}</h2>
-        <p class="section-intro">{html.escape(c['install_intro'])}</p>
-        <div class="tablist" role="tablist" aria-label="Install methods">
-          <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">{html.escape(c['tab_sqlite'])}</button>
-          <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">{html.escape(c['tab_postgres'])}</button>
-          <button id="tab-source" role="tab" type="button" aria-selected="false" aria-controls="panel-source" tabindex="-1">{html.escape(c['tab_source'])}</button>
-        </div>
-        <div id="panel-sqlite" role="tabpanel" aria-labelledby="tab-sqlite" class="code-card">
-          <button class="copy-btn" type="button" data-copy-target="code-sqlite" data-copied-label="{html.escape(c['copied_label'])}">{html.escape(c['copy_label'])}</button>
-          <pre><code id="code-sqlite">{html.escape(c['code_sqlite'])}</code></pre>
-        </div>
-        <div id="panel-postgres" role="tabpanel" aria-labelledby="tab-postgres" class="code-card" hidden>
-          <button class="copy-btn" type="button" data-copy-target="code-postgres" data-copied-label="{html.escape(c['copied_label'])}">{html.escape(c['copy_label'])}</button>
-          <pre><code id="code-postgres">{html.escape(c['code_postgres'])}</code></pre>
-        </div>
-        <div id="panel-source" role="tabpanel" aria-labelledby="tab-source" class="code-card" hidden>
-          <button class="copy-btn" type="button" data-copy-target="code-source" data-copied-label="{html.escape(c['copied_label'])}">{html.escape(c['copy_label'])}</button>
-          <pre><code id="code-source">{html.escape(c['code_source'])}</code></pre>
-        </div>
-      </div>
-    </section>
-
-    <section id="faq" class="band">
-      <div class="container">
+        <ol>
+{steps_html}
+        </ol>
+      </section>
+      <section class="leaf" id="faq">
         <h2>{html.escape(c['faq_h2'])}</h2>
-        <div class="faq-list">
 {faq_html}
-        </div>
-      </div>
-    </section>
+      </section>
+    </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>{html.escape(c['footer_note'])}</div>
-      <div class="footer-links">
+  <footer class="bottom">
+    <p>{html.escape(c['footer_note'])}</p>
+    <nav aria-label="Footer">
 {footer_links_html}
-      </div>
-    </div>
+    </nav>
   </footer>
   <script src="{ab}app.js" defer></script>
 </body>
@@ -667,7 +698,7 @@ def render_404() -> str:
   <meta name="robots" content="noindex">
   <meta http-equiv="Content-Security-Policy" content="{CSP}">
   <meta name="color-scheme" content="dark light">
-  <meta id="meta-theme-color" name="theme-color" content="#12100e">
+  <meta id="meta-theme-color" name="theme-color" content="#0b1017">
   <title>Page not found, Ironscribe</title>
   <link rel="icon" href="/ironscribe/favicon.ico" sizes="32x32">
   <link rel="icon" type="image/svg+xml" href="/ironscribe/favicon.svg" sizes="any">
@@ -675,13 +706,11 @@ def render_404() -> str:
   <link rel="stylesheet" href="/ironscribe/styles.css">
 </head>
 <body>
-  <main class="container hero">
-    <span class="eyebrow">404</span>
-    <h1>Page not found</h1>
-    <p class="lead">The requested page does not exist under /ironscribe/.</p>
-    <div class="cta-row">
-      <a class="btn btn-primary" href="/ironscribe/">Open Ironscribe (EN)</a>
-      <a class="btn btn-secondary" href="/ironscribe/ru/">Открыть Ironscribe (RU)</a>
+  <main class="lost">
+    <div class="note">
+      <h1>This page is torn out</h1>
+      <p>There is nothing at this address. На этой странице ничего нет.</p>
+      <p><a href="/ironscribe/">Ironscribe in English</a><br><a href="/ironscribe/ru/" lang="ru">Ironscribe на русском</a></p>
     </div>
   </main>
 </body>
@@ -765,44 +794,14 @@ def render_md_mirror(lang: str) -> str:
         if lang == "ru"
         else f"Version {VERSION}, released {RELEASE_DATE}. Source repository at {REPO_URL}."
     )
-    lines = [
-        f"# {c['title_clean']}",
-        "",
-        c["lead"],
-        "",
-        version_line,
-        "",
-        f"## {c['features_h2']}",
-        "",
-        c["features_intro"],
-        "",
-    ]
-    for title, body in c["cards"]:
-        lines.append(f"### {title}")
-        lines.append("")
-        lines.append(body)
-        lines.append("")
-    lines.extend([f"## {c['compare_h2']}", "", c["compare_intro"], ""])
-    for k, v, note in c["compare_rows"]:
-        lines.append(f"- {k} ({note}). {v}.")
-    lines.extend(
-        [
-            "",
-            f"## {c['install_h2']}",
-            "",
-            "```bash",
-            c["code_sqlite"],
-            "```",
-            "",
-            f"## {c['faq_h2']}",
-            "",
-        ]
-    )
+    lines = [f"# {c['title_clean']}", "", c["lead"], "", version_line, ""]
+    for _, title, body in c["stops"]:
+        lines.extend([f"## {title}", "", body, ""])
+    lines.extend([f"## {c['install_h2']}", ""])
+    lines.extend(f"{n}. {step}" for n, step in enumerate(c["install_steps"], 1))
+    lines.extend(["", "```bash", c["code_sqlite"], "```", "", f"## {c['faq_h2']}", ""])
     for q, a in c["faqs"]:
-        lines.append(f"### {q}")
-        lines.append("")
-        lines.append(a)
-        lines.append("")
+        lines.extend([f"### {q}", "", a, ""])
     return "\n".join(lines).rstrip() + "\n"
 
 

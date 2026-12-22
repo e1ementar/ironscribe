@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'none';">
   <meta name="color-scheme" content="dark light">
-  <meta id="meta-theme-color" name="theme-color" content="#12100e">
+  <meta id="meta-theme-color" name="theme-color" content="#0b1017">
   <title>Ironscribe, Telegram-бот для партий в D&amp;D 5e с ИИ-мастером</title>
   <meta name="description" content="Играйте в D&amp;D 5e в группе Telegram, когда есть время. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за ходами.">
   <link rel="canonical" href="https://websanya.github.io/ironscribe/ru/">
@@ -20,7 +20,7 @@
   <link rel="icon" type="image/svg+xml" href="../favicon.svg" sizes="any">
   <link rel="apple-touch-icon" sizes="180x180" href="../apple-touch-icon.png">
   <link rel="manifest" href="../site.webmanifest">
-  <link rel="preload" as="image" href="../assets/hero.webp" fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="../fonts/alegreya-cyrillic.woff2" crossorigin>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Ironscribe">
   <meta property="og:title" content="Ironscribe, Telegram-бот для партий в D&amp;D 5e с ИИ-мастером">
@@ -83,16 +83,17 @@
       "softwareRequirements": "Docker or Rust 1.94+, Telegram Bot API token, OpenAI-compatible LLM API key",
       "softwareHelp": "https://github.com/websanya/ironscribe/blob/main/README.ru.md",
       "screenshot": [
-        "https://websanya.github.io/ironscribe/assets/hero.webp",
+        "https://websanya.github.io/ironscribe/assets/world-night.webp",
         "https://websanya.github.io/ironscribe/assets/tavern-map.png"
       ],
       "featureList": [
-        "Броски кубиков и бой",
-        "Ставки до броска",
-        "Классы, привалы и 3 акта",
-        "Bot API 10.5 и ритм ходов",
-        "2D-карты боя в PNG на Rust",
-        "Память партии и импорт листов"
+        "Броски кубиков и правила 5e на Rust",
+        "Ставки до каждого броска",
+        "Ходы со сроком, паузой и пересказом",
+        "Голосования отряда",
+        "Карты боя в чате",
+        "Тоны кампании: «Классика», «Мрачный», «Без пощады»",
+        "Импорт персонажей из Foundry VTT и D&D Beyond"
       ],
       "author": {
         "@id": "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -133,233 +134,173 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Перейти к содержимому</a>
-  <header class="site-header">
-    <div class="container header-inner">
-      <a class="brand" href="https://websanya.github.io/ironscribe/ru/">
-        <img src="../favicon.svg" alt="" width="28" height="28">
-        <span>Ironscribe</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#features">Возможности</a>
-        <a href="#turn-loop">Ход игры</a>
-        <a href="#install">Запуск</a>
-        <a href="#faq">Вопросы</a>
-        <a href="https://github.com/websanya/ironscribe">GitHub</a>
-      </nav>
-      <div class="header-controls">
-        <nav class="lang-switch" aria-label="Language">
-          <a href="../" hreflang="en" lang="en">EN</a>
-          <a href="./" hreflang="ru" lang="ru" aria-current="page">RU</a>
-        </nav>
-        <button id="theme-toggle" class="theme-btn" type="button" aria-pressed="false">Тема</button>
-      </div>
-    </div>
+  <canvas id="world" aria-hidden="true"></canvas>
+  <header class="top">
+    <a class="brand" href="./">
+      <img src="../favicon.svg" alt="" width="34" height="34">
+      <span>Ironscribe</span>
+    </a>
+    <nav class="ribbons" aria-label="Primary">
+      <a href="#tavern">Как играть</a>
+      <a href="#install">Запуск</a>
+      <a href="#faq">Вопросы</a>
+      <a href="https://github.com/websanya/ironscribe">GitHub</a>
+    </nav>
+    <nav class="lang" aria-label="Language">
+      <a href="../" hreflang="en" lang="en">EN</a>
+      <a href="./" hreflang="ru" lang="ru" aria-current="page">RU</a>
+    </nav>
+    <button id="theme-toggle" class="medal" type="button" aria-pressed="false" aria-label="Переключить ночь и рассвет" title="Переключить ночь и рассвет"></button>
   </header>
 
   <main id="main">
-    <section class="hero">
-      <div class="container hero-grid">
-        <div>
-          <span class="eyebrow">v0.15.0 · Rust 2024 · MIT / Apache-2.0</span>
-          <h1>Ironscribe, Telegram-бот для игры в D&amp;D 5e</h1>
-          <p class="lead">Игрокам не нужно собираться в чате одновременно. Каждый ходит, когда ему удобно. ИИ-мастер описывает сцены, а движок на Rust бросает кубики, применяет правила и следит за сроками ходов.</p>
-          <div class="cta-row">
-            <a class="btn btn-primary" href="#install">Запустить в Docker</a>
-            <a class="btn btn-secondary" href="https://github.com/websanya/ironscribe">Исходный код на GitHub</a>
-          </div>
-          <div class="meta-strip">
-          <span class="meta-pill">Rust + SQLite / Postgres 19</span>
-          <span class="meta-pill">Rules-Lite и SRD 2024</span>
-          <span class="meta-pill">Group Privacy ВКЛ</span>
-          </div>
-        </div>
-        <figure class="hero-media">
-          <img src="../assets/hero.webp" alt="Кожаный гримуар в железном переплете, пергаментная карта, железные кубики d20 и перо на дубовом столе" width="1280" height="720" fetchpriority="high">
-        </figure>
-      </div>
+    <section class="hero" id="hero">
+      <h1>D&amp;D 5e прямо в группе Telegram</h1>
+      <p>ИИ-мастер ведет историю. Кубики бросает код. Собираться в чате одновременно не нужно.</p>
+      <a class="plate" href="#install">Запустить своего бота</a>
+      <a class="hint" href="#tavern">Листайте, чтобы пройти с отрядом одно приключение</a>
     </section>
 
-    <section id="features" class="band">
-      <div class="container">
-        <h2>Спроектирован для живых групп, а не хрупких демо</h2>
-        <p class="section-intro">Обычные ролевые боты либо отвечают на каждую реплику во флуде, либо бесконечно ждут одного занятого игрока. Здесь асинхронный ритм и проверяемая математика заложены в архитектуру.</p>
-        <div class="cards-grid">
-        <article class="card">
-          <h3>Броски кубиков и бой</h3>
-          <p>Формулы вроде 2d20kh1+5 бросаются локальным CSPRNG с анти-DoS лимитами. Враги из 10 монстров SRD бьют по AC героя, а двухфазные боссы заранее объявляют удар на спасбросок.</p>
-        </article>
-        <article class="card">
-          <h3>Ставки до броска</h3>
-          <p>Ответьте реплаем на сцену (или напишите прямо в ЛС), чтобы увидеть намерение, модификаторы героя, DC, цену провала и безопасный вариант без броска. Натуральная 20 дает вдохновение.</p>
-        </article>
-        <article class="card">
-          <h3>Классы, привалы и 3 акта</h3>
-          <p>У воина, плута, жреца и мага есть кнопки способностей и ячейки заклинаний (●●○) в /hero, привалы /rest со шкалой угрозы и прокачка 1-3 уровня в «Вылазке», «Вечере» и «Саге».</p>
-        </article>
-        <article class="card">
-          <h3>Bot API 10.5 и ритм ходов</h3>
-          <p>Компактная подача хода (/brief) с постраничными подробностями, скрытый групповой /hero, личные тайны без утечки в чат, опциональные /tags, окна 2ч, 12ч и 24ч и /pause со сводкой.</p>
-        </article>
-        <article class="card">
-          <h3>2D-карты боя в PNG на Rust</h3>
-          <p>Крейт dnd-map считает дистанции 5e, линию видимости, укрытия и шаблоны AoE, а /map отправляет четкий PNG прямо в чат.</p>
-        </article>
-        <article class="card">
-          <h3>Память партии и импорт листов</h3>
-          <p>Сводки отделяют закрепленные улики, факты и гипотезы, рядом со шкалами сцен, отношениями с фракциями и импортом Foundry и D&amp;D Beyond.</p>
-        </article>
-        </div>
+    <div class="journey">
+      <div class="stops">
+          <section class="stop" id="tavern">
+            <div class="note">
+              <h2>Болтайте сколько угодно. Бот подождет.</h2>
+              <p>Спорьте, стройте планы, шлите мемы. Ironscribe видит только команды, кнопки и ответы на свои сообщения. Когда герой готов действовать, ответьте на сцену.</p>
+            </div>
+          </section>
+          <section class="stop" id="stakes">
+            <div class="note">
+              <h2>Риск виден до броска</h2>
+              <p>Сначала вы видите проверку, сложность и цену провала. Потом код бросает кубик и показывает расчет. ИИ на результат не влияет.</p>
+            </div>
+          </section>
+          <section class="stop" id="fork">
+            <div class="note">
+              <h2>На развилке отряд голосует</h2>
+              <p>Решают те, кто на связи, поэтому молчун никого не задержит. Сейчас голоса разделились. Ваш голос в чате решит спор.</p>
+            </div>
+          </section>
+          <section class="stop" id="road">
+            <div class="note">
+              <h2>Занятой друг не остановит игру</h2>
+              <p>Ход открыт 12 часов и закрывается раньше, если все уже сходили. Пропустили? Героя за это не накажут. Команда /resume коротко расскажет, что было.</p>
+            </div>
+          </section>
+          <section class="stop" id="attic">
+            <div class="note">
+              <h2>Бой идет по клеткам</h2>
+              <p>Дистанция, укрытия и линия видимости считаются по правилам 5e. Отправьте /map, и бот нарисует поле боя прямо в чате.</p>
+            </div>
+          </section>
+          <section class="stop" id="ending">
+            <div class="note">
+              <h2>Не каждый финал добрый</h2>
+              <p>Тон выбирают на старте: «Классика», «Мрачный» или «Без пощады». Чем он темнее, тем чаще в истории спрятана неприятная правда.</p>
+            </div>
+          </section>
       </div>
-    </section>
+      <aside class="chat" aria-label="Запись группового чата">
+        <header>
+          <img src="../favicon.svg" alt="" width="36" height="36">
+          <p><b>Пепельный рассвет</b><span>4 игрока и Ironscribe</span></p>
+        </header>
+        <div class="log">
+          <ol>
+            <li class="msg bot" data-at="1.02"><p class="who">Ironscribe</p><p class="scene">Таверна «Сломанное весло»</p><p>За окном ливень. У камина спорят о пропавших учениках гильдии.</p><p class="ask">Что делаете?</p></li>
+            <li class="msg torin" data-at="1.16"><p class="who">Торин</p><p>слуга все время прячет запястье, видели?</p></li>
+            <li class="msg elara" data-at="1.3"><p class="who">Элара</p><p>минуту, моя остановка</p></li>
+            <li class="msg lyra" data-at="1.46"><p class="who">Лира</p><p class="quote">Таверна «Сломанное весло»</p><p>Угощаю слугу и пытаюсь разглядеть запястье</p></li>
+            <li class="msg bot" data-at="2.0"><p class="who">Ironscribe</p><p class="scene">Ставки · Лира</p><p>Понял так: отвлечь слугу выпивкой и увидеть, что он прячет.</p><dl><div><dt>Проверка</dt><dd>Ловкость рук</dd></div><div><dt>Формула</dt><dd>1d20+5</dd></div><div><dt>Цель</dt><dd>DC 13</dd></div><div><dt>Цена провала</dt><dd>слуга уйдет через черный ход</dd></div></dl><div class="keys" aria-hidden="true"><span class="key is-pressed">🎲 Рискнуть</span><span class="key">🛡 Безопасно</span></div></li>
+            <li class="msg bot" data-at="2.42"><p class="who">Ironscribe</p><p class="roll">Лира · 1d20+5 [14] = 19 против 13 · успех</p><p>Ворон с семью перьями. Слуга замечает ваш взгляд и бледнеет.</p></li>
+            <li class="msg bot" data-at="3.0"><p class="who">Ironscribe</p><p class="scene">Западная арка</p><p>Под аркой развилка. Слева темный ход, справа мост.</p><div class="keys keys-stacked"><button class="key" type="button" data-vote="passage" aria-pressed="false">Свернуть в темный ход</button><button class="key" type="button" data-vote="bridge" aria-pressed="false">Выйти к дозорному у моста</button></div></li>
+            <li class="msg torin" data-at="3.14"><p class="who">Торин</p><p>в ход, конечно</p></li>
+            <li class="msg bran" data-at="3.26"><p class="who">Бран</p><p>мост. в ходах мы обычно умираем</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-passage"><p class="who">Ironscribe</p><p>Отряд решил: темный ход.</p></li>
+            <li class="msg bot" data-at="3.3" data-when="voted-bridge"><p class="who">Ironscribe</p><p>Отряд решил: мост.</p></li>
+            <li class="msg bot" data-at="3.66" data-when="tie"><p class="who">Ironscribe</p><p>Время вышло, голоса поровну. Решает выбор капитана: мост.</p></li>
+            <li class="msg bot" data-at="4.02" data-when="bridge"><p class="who">Ironscribe</p><p class="scene">Переговоры у моста</p><p>Дозорный поворачивается к вам. Он даст проводника к чердаку в обмен на услугу.</p></li>
+            <li class="msg bot" data-at="4.02" data-when="passage"><p class="who">Ironscribe</p><p class="scene">Засада в нише</p><p>Ход сужается. Из темноты выходят бандиты с веревками и крючьями.</p></li>
+            <li class="msg bran" data-at="4.18" data-when="bridge"><p class="who">Бран</p><p>Спрашиваю, что за услуга</p></li>
+            <li class="msg lyra" data-at="4.18" data-when="passage"><p class="who">Лира</p><p>Бросаю песок в глаза главарю</p></li>
+            <li class="msg bot" data-at="4.32"><p class="who">Ironscribe</p><p>Сходили: Лира, Бран, Элара · Ждем: Торин</p></li>
+            <li class="msg bot" data-at="4.5"><p class="who">Ironscribe</p><p>Срок вышел. История идет дальше, Торин цел.</p></li>
+            <li class="msg torin" data-at="4.64"><p class="who">Торин</p><p><code>/resume</code> простите, двойная смена</p></li>
+            <li class="msg bot" data-at="5.02"><p class="who">Ironscribe</p><p class="scene">Финал: чердак «Кривого ключа»</p><p>Алтарь «Пепельного рассвета». Пропавшие ученики заперты в меловом круге.</p></li>
+            <li class="msg torin" data-at="5.18"><p class="who">Торин</p><p><code>/map</code></p></li>
+            <li class="msg bot" data-at="5.28"><p class="who">Ironscribe</p><svg class="battle-map" viewBox="-2 -2 144 144" role="img" aria-label="Карта боя: отряд на чердаке, хранитель алтаря и двое учеников в меловом круге"><path class="grid" d="M0 0V140M0 0H140M20 0V140M0 20H140M40 0V140M0 40H140M60 0V140M0 60H140M80 0V140M0 80H140M100 0V140M0 100H140M120 0V140M0 120H140M140 0V140M0 140H140"/><rect class="altar" x="50" y="4" width="40" height="13"/><circle class="chalk" cx="110" cy="60" r="21"/><circle class="torin" cx="30" cy="110" r="7"/><circle class="lyra" cx="70" cy="110" r="7"/><circle class="bran" cx="110" cy="90" r="7"/><circle class="elara" cx="30" cy="70" r="7"/><circle class="foe" cx="70" cy="50" r="7"/><circle class="foe" cx="30" cy="50" r="7"/><circle class="ally" cx="110" cy="50" r="7"/><circle class="ally" cx="110" cy="70" r="7"/></svg></li>
+            <li class="msg bran" data-at="5.44"><p class="who">Бран</p><p>Вытаскиваю учеников из круга</p></li>
+            <li class="msg bot" data-at="5.58"><p class="who">Ironscribe</p><p class="roll">Бран · 1d20+2 [12] = 14 против 15 · успех с ценой</p><p>Ученики на свободе. Но посох хранителя находит вас первым.</p></li>
+            <li class="msg bot" data-at="6.02"><p class="who">Ironscribe</p><p class="scene">Пиррова победа</p><p>Ученики живы. Рассвет за окном серый от пепла.</p></li>
+            <li class="msg elara" data-at="6.2"><p class="who">Элара</p><p>через неделю в то же время?</p></li>
+            <li class="msg torin" data-at="6.34"><p class="who">Торин</p><p>нет никакого времени, в этом и смысл</p></li>
+          </ol>
+        </div>
+      </aside>
+    </div>
 
-    <section id="turn-loop" class="band">
-      <div class="container">
-        <h2>Как проходит один асинхронный ход</h2>
-        <p class="section-intro">Режим Group Privacy в Telegram остается включенным. Вы спокойно обсуждаете план в чате, а действие фиксируете прямым реплаем на сообщение мастера.</p>
-        <div class="split-showcase">
-          <div class="chat-mock">
-        <div class="chat-bubble">
-          <div class="chat-sender">Ironscribe · Открытие сцены</div>
-          <div>Сцена: Таверна «Сломанное весло», вход. Ливень накрывает портовый квартал, у камина шепчутся о пропавших учениках гильдии. Что делаете?</div>
-        </div>
-        <div class="chat-bubble">
-          <div class="chat-sender">Реплай игрока -&gt; Карточка ставок (обновляется на месте при правке)</div>
-          <div>Проверка: Ловкость (Воровские инструменты), формула 1d20+3, DC 14. Цена провала: отмычка ломается со скрежетом и привлекает стражу.</div>
-        </div>
-        <div class="chat-bubble">
-          <div class="chat-sender">Ironscribe · Бросок в Rust и итог</div>
-          <div>Бросок: 1d20 [15] + 3 = 18. Защелка тихо поддается, и вы замечаете слугу с татуировкой ворона о семи перьях. Сводка эпизода #1 сохранена (/summary).</div>
-        </div>
-          </div>
-          <figure class="map-frame">
-            <img src="../assets/tavern-map.png" alt="Стартовая тактическая карта таверны 12x10 в PNG от dnd-map со стенами, дверью, столами, водой и токенами героев и гоблинов" width="508" height="428" loading="lazy">
-            <figcaption>Реальный рендер из dnd-map (tiny-skia 0.12, PNG весом 3.8 КБ). Встроенный растровый шрифт 3x5 для координат A-L и 1-10 не требует внешних шрифтов.</figcaption>
-          </figure>
-        </div>
-      </div>
-    </section>
-
-    <section id="scope" class="band">
-      <div class="container">
-        <h2>Что уже работает в v0.13 и что отложено</h2>
-        <p class="section-intro">Честные границы релиза полезнее общих обещаний. Ниже то, что проверено в CI и живом Telegram, и то, чего пока нет.</p>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Область</th>
-                <th scope="col">Реализация</th>
-                <th scope="col">Проверка и границы</th>
-              </tr>
-            </thead>
-            <tbody>
-          <tr>
-            <th scope="row">Хранилище</th>
-            <td>SQLite (два пула WAL + FTS5) и PostgreSQL 19 (JSONB + GIN)</td>
-            <td>Атомарные коммиты и тесты в CI</td>
-          </tr>
-          <tr>
-            <th scope="row">Бой, классы и форматы</th>
-            <td>10 монстров SRD, двухфазные боссы, способности классов, ячейки заклинаний, /rest, режимы на 1-3 акта, 1-3 уровень</td>
-            <td>Только CC-BY-4.0 SRD</td>
-          </tr>
-          <tr>
-            <th scope="row">Telegram Bot API 10.5</th>
-            <td>Компактные ходы (/brief) и кнопка подробностей, цветные и неактивные кнопки, скрытый /hero и тайны ЛС, /tags, Forum Topics, игра в ЛС и /cleanup</td>
-            <td>Group Privacy включен; /tags требует права на теги</td>
-          </tr>
-          <tr>
-            <th scope="row">LLM и мониторинг</th>
-            <td>OpenAI-совместимые API (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON и Tempo-трейсы</td>
-            <td>Защищенный /admin/stats</td>
-          </tr>
-          <tr>
-            <th scope="row">Безопасность и опции</th>
-            <td>Защита от SSRF, /byok в ЛС (XChaCha20-Poly1305, выкл по умолчанию), Stars XTR (выкл по умолчанию), forbid(unsafe_code)</td>
-            <td>Cargo Deny, Trivy, Hadolint</td>
-          </tr>
-          <tr>
-            <th scope="row">Нет в v0.13</th>
-            <td>Telegram Mini App, распознавание голоса, генерация картинок в чате</td>
-            <td>Отложено на следующие этапы</td>
-          </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <section id="install" class="band">
-      <div class="container">
-        <h2>Свой экземпляр за две минуты</h2>
-        <p class="section-intro">Внешние рантаймы не нужны. Поднимите контейнер через Docker Compose с SQLite или PostgreSQL 19 либо соберите один бинарник на Rust.</p>
-        <div class="tablist" role="tablist" aria-label="Install methods">
-          <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">Docker (SQLite)</button>
-          <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Docker (Postgres 19)</button>
-          <button id="tab-source" role="tab" type="button" aria-selected="false" aria-controls="panel-source" tabindex="-1">Из исходников</button>
-        </div>
-        <div id="panel-sqlite" role="tabpanel" aria-labelledby="tab-sqlite" class="code-card">
-          <button class="copy-btn" type="button" data-copy-target="code-sqlite" data-copied-label="Скопировано">Копировать</button>
-          <pre><code id="code-sqlite">git clone https://github.com/websanya/ironscribe.git
+    <div class="tome">
+      <section class="leaf" id="install">
+        <h2>Соберите свой стол</h2>
+        <ol>
+          <li>Создайте бота в @BotFather. Group Privacy оставьте включенным.</li>
+          <li>Получите ключ API для модели с tool calling: OpenRouter, Google AI Studio, OpenAI или своя Ollama.</li>
+          <li>Запустите сервер, вписав токен и ключ в <code>.env</code>.
+            <div class="tabs" role="tablist" aria-label="Запуск">
+              <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">SQLite</button>
+              <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Postgres 19</button>
+              <button id="tab-source" role="tab" type="button" aria-selected="false" aria-controls="panel-source" tabindex="-1">Из исходников</button>
+            </div>
+            <div id="panel-sqlite" role="tabpanel" aria-labelledby="tab-sqlite" class="code">
+              <button class="copy" type="button" data-copy-target="code-sqlite" data-copied-label="Скопировано">Копировать</button>
+              <pre tabindex="0"><code id="code-sqlite">git clone https://github.com/websanya/ironscribe.git
 cd ironscribe
 cp .env.example .env
 # Заполните TELEGRAM_BOT_TOKEN, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL_DM
 docker compose --profile sqlite up -d</code></pre>
-        </div>
-        <div id="panel-postgres" role="tabpanel" aria-labelledby="tab-postgres" class="code-card" hidden>
-          <button class="copy-btn" type="button" data-copy-target="code-postgres" data-copied-label="Скопировано">Копировать</button>
-          <pre><code id="code-postgres">git clone https://github.com/websanya/ironscribe.git
+            </div>
+            <div id="panel-postgres" role="tabpanel" aria-labelledby="tab-postgres" class="code" hidden>
+              <button class="copy" type="button" data-copy-target="code-postgres" data-copied-label="Скопировано">Копировать</button>
+              <pre tabindex="0"><code id="code-postgres">git clone https://github.com/websanya/ironscribe.git
 cd ironscribe
 cp .env.example .env
 # Заполните POSTGRES_PASSWORD, TELEGRAM_BOT_TOKEN и LLM_*
 docker compose --profile postgres up -d</code></pre>
-        </div>
-        <div id="panel-source" role="tabpanel" aria-labelledby="tab-source" class="code-card" hidden>
-          <button class="copy-btn" type="button" data-copy-target="code-source" data-copied-label="Скопировано">Копировать</button>
-          <pre><code id="code-source">cargo build --release --locked -p dnd-app
+            </div>
+            <div id="panel-source" role="tabpanel" aria-labelledby="tab-source" class="code" hidden>
+              <button class="copy" type="button" data-copy-target="code-source" data-copied-label="Скопировано">Копировать</button>
+              <pre tabindex="0"><code id="code-source">cargo build --release --locked -p dnd-app
 set -a &amp;&amp; source .env &amp;&amp; set +a
 ./target/release/ironscribe</code></pre>
-        </div>
-      </div>
-    </section>
-
-    <section id="faq" class="band">
-      <div class="container">
-        <h2>Частые вопросы</h2>
-        <div class="faq-list">
-        <details>
-          <summary>Читает ли бот все сообщения в нашей группе Telegram?</summary>
-          <p>Нет. Оставьте Group Privacy включенным в BotFather. Бот получает только команды, нажатия кнопок и прямые реплаи на свои сообщения.</p>
-        </details>
-        <details>
-          <summary>Может ли ИИ подкрутить кубы или сломать HP персонажа?</summary>
-          <p>Нет. Парсер и бросок кубов работают в Rust, а изменения HP и инвентаря проходят через валидируемые инструменты движка.</p>
-        </details>
-        <details>
-          <summary>Какие LLM-провайдеры подходят?</summary>
-          <p>Любой OpenAI-совместимый Chat Completions API с поддержкой tool calling (OpenRouter, Google AI Studio, OpenAI, а также локальные Ollama и vLLM с флагом LLM_ALLOW_PRIVATE_URLS=true).</p>
-        </details>
-        <details>
-          <summary>Что будет, если участник пропал на пару дней?</summary>
-          <p>Ход закроется по таймеру без штрафов и гибели персонажа. Когда участник вернется, команда /resume выдаст короткую догонялку.</p>
-        </details>
-        </div>
-      </div>
-    </section>
+            </div>
+          </li>
+          <li>Добавьте бота в группу и отправьте <code>/new_oneshot</code>.</li>
+        </ol>
+      </section>
+      <section class="leaf" id="faq">
+        <h2>Перед первым броском</h2>
+          <h3>Бот читает всю нашу переписку?</h3>
+          <p>Нет. При включенном Group Privacy Telegram передает боту только команды, нажатия кнопок и ответы на его сообщения.</p>
+          <h3>Может ли ИИ подкрутить бросок или здоровье героя?</h3>
+          <p>Нет. Кубики бросает код на Rust, а изменения здоровья и предметов проверяет движок.</p>
+          <h3>Можно играть своим персонажем?</h3>
+          <p>Да, загрузите JSON из Foundry VTT или D&amp;D Beyond. Или отправьте /join и выберите готового воина, плута, жреца или мага.</p>
+          <h3>Сколько это стоит?</h3>
+          <p>Бот бесплатный, код открыт. Платите только провайдеру модели за токены, а с локальной моделью ничего.</p>
+      </section>
+    </div>
   </main>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <div>Ironscribe v0.15.0, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.</div>
-      <div class="footer-links">
-        <a href="https://github.com/websanya/ironscribe">GitHub</a>
-        <a href="https://github.com/websanya/ironscribe/blob/main/README.ru.md">README (RU)</a>
-        <a href="https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md">История версий</a>
-        <a href="https://websanya.github.io/ironscribe/llms.txt">llms.txt</a>
-        <a href="https://websanya.github.io/ironscribe/ru/index.md">Markdown-версия</a>
-        <a href="https://websanya.ru/">websanya.ru</a>
-      </div>
-    </div>
+  <footer class="bottom">
+    <p>Ironscribe v0.15.0, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.</p>
+    <nav aria-label="Footer">
+      <a href="https://github.com/websanya/ironscribe">GitHub</a>
+      <a href="https://github.com/websanya/ironscribe/blob/main/README.ru.md">README (RU)</a>
+      <a href="https://github.com/websanya/ironscribe/blob/main/CHANGELOG.md">История версий</a>
+      <a href="https://websanya.github.io/ironscribe/llms.txt">llms.txt</a>
+      <a href="https://websanya.github.io/ironscribe/ru/index.md">Markdown-версия</a>
+      <a href="https://websanya.ru/">websanya.ru</a>
+    </nav>
   </footer>
   <script src="../app.js" defer></script>
 </body>

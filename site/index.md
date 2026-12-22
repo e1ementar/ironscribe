@@ -1,49 +1,39 @@
 # Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master
 
-Your group can play even when everyone is online at different times. An AI Dungeon Master narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns.
+An AI Dungeon Master tells the story. Code rolls the dice. Nobody has to be online at the same time.
 
 Version 0.15.0, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
-## Built for real group chats, not fragile chat demos
+## Talk all you like. The bot waits.
 
-Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.
+Plan, argue, send memes. Ironscribe only hears commands, button taps and replies to its own messages. When your hero is ready to act, reply to the scene.
 
-### Dice rolls and combat in Rust
+## Know the risk before you roll
 
-Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.
+First you see the check, the difficulty and the price of failure. Then code rolls the die and shows the math. The AI never touches the result.
 
-### Stakes before you roll
+## At a fork, the party votes
 
-Reply to a scene (or write directly in DMs) to see intent, modifier breakdown, DC, failure cost, and an optional safe no-roll path. Natural 20 grants Inspiration.
+Whoever is around decides, so a quiet friend can't block the road. This party is split. Break the tie in the chat.
 
-### Class kits, rest, and 3-act arcs
+## Busy friends don't stop the story
 
-Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●○) in /hero, plus /rest trade-offs and level 1-3 perks across Oneshot, Evening, and Saga formats.
+A turn stays open for 12 hours by default and closes early once everyone has acted. Miss one and your hero is not punished. Send /resume for a short recap.
 
-### Bot API 10.5 UX and calm windows
+## Fights happen on a grid
 
-Compact single-card turns (/brief) with paginated turn details, ephemeral group /hero cards, non-leaking DM secrets, opt-in /tags, 2h/12h/24h windows, and /pause catch-ups.
+Distance, cover and line of sight follow the 5e rules. Send /map and the bot draws the battlefield in the chat.
 
-### Pure-Rust PNG battlemaps
+## Not every ending is kind
 
-The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.
+Choose a tone at the start: Classic, Grim or Brutal. The darker it is, the more often the story hides an ugly truth.
 
-### Epistemic memory and sheet import
+## Set up your table
 
-Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.
-
-## What ships in v0.13 and what stays out
-
-Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred.
-
-- Storage backends (Atomic turn commits + CI tests). SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
-- Combat, classes & formats (CC-BY-4.0 SRD only). 10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3.
-- Telegram Bot API 10.5 (Group Privacy ON; /tags needs tag right). Compact turns (/brief) & details viewer, styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup.
-- LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
-- Security & optional billing (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code).
-- Not in v0.13 (Intentionally deferred). Telegram Mini App UI, voice-to-text, live chat image generation.
-
-## Run your own instance in two minutes
+1. Create a bot with @BotFather. Leave Group Privacy on.
+2. Get an API key for a model with tool calling: OpenRouter, Google AI Studio, OpenAI, or your own Ollama.
+3. Start the server and fill in `.env` with the token and the key.
+4. Add the bot to your group and send `/new_oneshot`.
 
 ```bash
 git clone https://github.com/websanya/ironscribe.git
@@ -53,20 +43,24 @@ cp .env.example .env
 docker compose --profile sqlite up -d
 ```
 
-## Questions
+## Before the first roll
 
-### Does Ironscribe read every message in my Telegram group?
+### Which language does it play in?
 
-No. Keep BotFather Group Privacy enabled. The bot only receives slash commands, button clicks, and direct replies to its own messages.
+Russian. The Dungeon Master and the menus speak Russian for now, so the chat on this page is a translation.
 
-### Can the AI fudge dice rolls or ignore character HP?
+### Does it read every message in our group?
 
-No. Dice expressions are parsed and rolled in Rust, and HP or item changes pass through clamped engine tools.
+No. With Group Privacy on, Telegram only sends the bot commands, button taps and replies to its own messages.
 
-### Which LLM providers work out of the box?
+### Can the AI fudge a roll or a hero's health?
 
-Any OpenAI-compatible Chat Completions API with tool calling, including OpenRouter, Google AI Studio, OpenAI, and local Ollama or vLLM (with LLM_ALLOW_PRIVATE_URLS=true).
+No. Dice are rolled in Rust, and changes to health and items are checked by the engine.
 
-### What happens if a friend disappears for two days?
+### Can I bring my own character?
 
-The turn window closes on its deadline without punishing the absent hero. When they return, /resume gives a short catch-up.
+Yes, as JSON from Foundry VTT or D&D Beyond. Or send /join and pick a ready fighter, rogue, cleric or wizard.
+
+### What does it cost?
+
+The bot is free and open source. You pay your model provider for the tokens, or nothing if you run a local model.
