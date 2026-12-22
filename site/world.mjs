@@ -477,13 +477,13 @@ const pageTexture = (story) =>
     ink.height = h / 2;
     const ig = ink.getContext("2d");
     const px = ig.createImageData(ink.width, ink.height);
-    for (let i = 0; i < px.data.length; i += 4) {
-      const n = i / 4;
+    for (let n = 0; n < ink.width * ink.height; n++) {
       const x = ((n % ink.width) / ink.width) * 22 - 11;
       if (abs(x) < 1) continue;
       const m = mask(x, (floor(n / ink.width) / ink.height) * 15 - 7.5);
-      const line = (at, half) => clamp(1.6 - abs(m + at) / half);
-      px.data.set([84, 52, 28, 165 * max(line(0.06, 0.005), line(0.105, 0.003), line(0.15, 0.0022))], i);
+      if (m > 0 || m < -0.2) continue;
+      const line = max(1.6 - abs(m + 0.06) / 0.005, 1.6 - abs(m + 0.105) / 0.003, 1.6 - abs(m + 0.15) / 0.0022);
+      if (line > 0) px.data.set([84, 52, 28, 165 * min(1, line)], n * 4);
     }
     ig.putImageData(px, 0, 0);
     g.drawImage(ink, 0, 0, w, h);
@@ -747,6 +747,7 @@ function cast(k) {
 
 export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {}) {
   const renderer = new T.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: "high-performance" });
+  renderer.debug.checkShaderErrors = false; // the check makes the page wait for the GPU
   renderer.toneMapping = T.ACESFilmicToneMapping;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = T.PCFShadowMap;
@@ -1211,7 +1212,6 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     table.position.y = mix(0, -46, t * t);
     renderer.toneMappingExposure = mix(1.15, 0.92, t);
     dieMat.map = dieMap(t > 0.5);
-    dieMat.needsUpdate = painted < 0;
     const c = landGeo.attributes.color;
     for (let i = 0; i < c.array.length; i++) c.array[i] = night[i] + (dawn[i] - night[i]) * t;
     c.needsUpdate = true;
@@ -1358,32 +1358,34 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     renderer.render(scene, camera);
   }
 
-  // Draw every object once at a tiny size before showing anything, so no shader or texture is
-  // prepared in the middle of a scroll. One at a time, to leave the page free to respond.
+  // Draw something with every material once, at a tiny size, before showing anything. Otherwise its
+  // shader is prepared the first time it comes into view, in the middle of a scroll.
   async function warmUp() {
     const parts = [];
-    scene.traverse((o) => {
-      if (o.isMesh || o.isSprite || o.isLine || o.isPoints) parts.push(o);
-    });
+    scene.traverse((o) => o.material && parts.push(o));
     const groups = scene.children.filter((o) => !o.isLight);
-    const before = new Map([...groups, ...parts].map((o) => [o, o.visible]));
-    const show = (list, on) => list.forEach((o) => (o.visible = on));
-    const pause = () => new Promise((done) => setTimeout(done));
+    const before = [...new Set([...groups, ...parts])].map((o) => [o, o.visible, o.frustumCulled]);
+    // Unlike setTimeout, a message lets the page respond without a 4 ms wait each time.
+    const { port1, port2 } = new MessageChannel();
+    const pause = () => new Promise((done) => ((port1.onmessage = done), port2.postMessage(0)));
+
     [false, true].forEach((d) => renderer.initTexture(dieMap(d)));
     dieMat.map = dieMap(false);
-    show(groups, true);
-    show(parts, true);
+    before.forEach(([o]) => ((o.visible = true), (o.frustumCulled = false)));
     await renderer.compileAsync(scene, camera);
     renderer.setSize(32, 32, false);
-    show(parts, false);
-    for (const part of parts) {
+    renderer.shadowMap.needsUpdate = true;
+    renderer.render(scene, camera);
+    await pause();
+    parts.forEach((o) => (o.visible = false));
+    for (const part of new Map(parts.map((o) => [o.material, o])).values()) {
       part.visible = true;
-      renderer.shadowMap.needsUpdate = part.castShadow;
       renderer.render(scene, camera);
       part.visible = false;
       await pause();
     }
-    before.forEach((visible, o) => (o.visible = visible));
+    port1.close();
+    before.forEach(([o, visible, culled]) => ((o.visible = visible), (o.frustumCulled = culled)));
     shadowsStale = true;
     requestAnimationFrame(loop);
   }
@@ -1398,7 +1400,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     last = now;
     frame(now, min(0.05, gap / 1000));
     // Too many late frames in a row: draw fewer pixels.
-    if (quiet || gap > 250) return;
+    if (quiet || gap > 250 || intro < 1) return;
     slow += gap > 21 ? 1 : 0;
     if (++counted === 50) {
       if (slow > 12 && detail > 0.6) detail *= 0.82;
