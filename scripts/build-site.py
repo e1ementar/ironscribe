@@ -413,7 +413,7 @@ def build_json_ld(lang: str) -> str:
         "installUrl": f"{c['canonical']}#install",
         "softwareRequirements": "Docker or Rust 1.94+, Telegram Bot API token, OpenAI-compatible LLM API key",
         "softwareHelp": f"{REPO_URL}/blob/main/{'README.ru.md' if is_ru else 'README.md'}",
-        "screenshot": [f"{BASE_URL}/assets/world-night.webp", f"{BASE_URL}/assets/tavern-map.png"],
+        "screenshot": f"{BASE_URL}/assets/world-night.webp",
         "featureList": c["features"],
         "author": {"@id": PERSON_ID},
         "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
