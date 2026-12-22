@@ -401,9 +401,6 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .chat header img { width: 28px; height: 28px; }
   .chat header span { display: none; }
   .msg { font-size: 16px; }
-  /* Little room: older messages can be scrolled back to, and an open vote stays last, in reach. */
-  .log { overflow-y: auto; }
-  .msg:has(button:enabled) { order: 1; }
   .pitch { justify-content: flex-start; padding: 100px 10px 0; }
   .hint { display: none; }
   .hero h1 { font-size: clamp(42px, 11.6vw, 84px); }
@@ -423,7 +420,17 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .leaf li::before { font-size: 32px; }
 }
 
-@media (max-width: 1060px) and (max-height: 560px) {
+@media (max-width: 360px) {
+  .note { top: 64px; padding: 26px 24px 24px; font-size: 15px; }
+  .note h2 { font-size: 21px; }
+}
+
+/* Little room: older messages can be scrolled back to, and an open vote stays last, in reach. */
+@media (max-width: 1060px), (max-height: 700px) {
+  .js .log { overflow-y: auto; }
+  .js .msg:has(button:enabled) { order: 1; }
+}
+@media (min-width: 600px) and (max-width: 1060px) and (max-height: 560px) {
   .journey { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }
   .hero { grid-area: 1 / 1 / 2 / 3; }
   .pitch { max-width: 52%; padding-top: 70px; }
