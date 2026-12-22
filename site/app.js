@@ -66,18 +66,18 @@
       root.classList.toggle("is-portal", !arrived);
       chat.classList.toggle("is-forged", arrived);
     }
-    if (p < 1 || pitch.style.visibility !== "hidden") {
-      pitch.style.opacity = 1 - span(p, 0.1, 0.26);
-      pitch.style.visibility = p > 0.26 ? "hidden" : "visible";
-      dark.style.opacity = arrived ? 1 - ease(span(p, 0.5, 0.76)) : ease(span(p, 0.14, 0.4));
-      chat.style.opacity = arrived ? span(p, 0.6, 0.76) : 1;
-    }
+    pitch.style.opacity = 1 - span(p, 0.1, 0.26);
+    pitch.style.visibility = p > 0.26 ? "hidden" : "visible";
+    dark.style.opacity = arrived ? 1 - ease(span(p, 0.5, 0.76)) : ease(span(p, 0.14, 0.4));
+    chat.style.opacity = arrived ? span(p, 0.6, 0.76) : 1;
     if (!world) return;
     if (!arrived || !phoneBox) {
       var box = chat.getBoundingClientRect();
       phoneBox = { x: box.left + box.width / 2, y: box.top + box.height * 0.4, width: box.width };
     }
-    world.stage({ x: phoneBox.x, y: phoneBox.y, width: phoneBox.width, enter: ease(span(p, 0.38, 0.74)), lit: span(p, 0.5, 0.8) });
+    // With reduced motion the view changes while the screen is dark instead of flying.
+    var enter = calm ? Number(p > 0.42) : ease(span(p, 0.38, 0.74));
+    world.stage({ x: phoneBox.x, y: phoneBox.y, width: phoneBox.width, enter: enter, lit: span(p, 0.5, 0.8) });
   }
 
   function progress() {
@@ -117,7 +117,7 @@
     if (!world) return;
     world.quiet(tome.getBoundingClientRect().top < window.innerHeight * 0.3);
     world.branch(branch);
-    world.go(Math.min(scenes.length - 1, i + t * t * (3 - 2 * t)));
+    world.go(Math.min(scenes.length - 1, i + (calm ? Math.round(t) : ease(t))));
     if (p >= ROLL && !rolled) world.roll();
     if (p < ROLL && rolled) world.unroll();
     rolled = p >= ROLL;
@@ -128,6 +128,7 @@
       vote = b.getAttribute("data-vote");
       update();
       window.setTimeout(function () {
+        if (Math.floor(progress()) !== 3) return; // the visitor already went elsewhere
         document.getElementById("road").scrollIntoView({ behavior: calm ? "auto" : "smooth" });
       }, 1100);
     });

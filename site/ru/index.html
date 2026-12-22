@@ -211,7 +211,7 @@
             <li class="msg lyra" data-at="0"><p class="who">Лира</p><p>кто сегодня в днд?</p></li>
             <li class="msg torin" data-at="0"><p class="who">Торин</p><p>я с вами, только смена до ночи</p></li>
             <li class="msg elara" data-at="0"><p class="who">Элара</p><p>я в метро, давайте</p></li>
-            <li class="msg bran" data-at="0"><p class="who">Бран</p><p><code>/new_oneshot</code></p></li>
+            <li class="msg bran" data-at="0"><p class="who">Бран</p><p><code>/new_oneshot старт</code></p></li>
             <li class="msg bot" data-at="1.02"><p class="who">Ironscribe</p><p class="scene">Таверна «Сломанное весло»</p><p>За окном ливень. У камина спорят о пропавших учениках гильдии.</p><p class="ask">Что делаете?</p></li>
             <li class="msg torin" data-at="1.16"><p class="who">Торин</p><p>видели, как слуга рукав одергивает?</p></li>
             <li class="msg elara" data-at="1.3"><p class="who">Элара</p><p>сек, моя остановка</p></li>
@@ -251,7 +251,7 @@
         <ol>
           <li>Создайте бота через @BotFather. Оставьте режим Group Privacy включенным.</li>
           <li>Выберите модель с поддержкой tool calling. Получите API-ключ в OpenRouter, Google AI Studio или OpenAI.</li>
-          <li>Скопируйте <code>.env.example</code> в <code>.env</code>. Укажите токен бота, адрес API, ключ и название модели. Затем запустите бота.
+          <li>Скопируйте <code>.env.example</code> в <code>.env</code>. Укажите токен бота, адрес API, ключ и название модели. Если у вас не OpenRouter, очистите <code>LLM_MODEL_ROUTER</code>. Затем запустите бота.
             <div class="tabs" role="tablist" aria-label="Запуск">
               <button id="tab-sqlite" role="tab" type="button" aria-selected="true" aria-controls="panel-sqlite" tabindex="0">SQLite</button>
               <button id="tab-postgres" role="tab" type="button" aria-selected="false" aria-controls="panel-postgres" tabindex="-1">Postgres 19</button>

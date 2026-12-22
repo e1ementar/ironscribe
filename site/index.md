@@ -22,7 +22,7 @@ A turn usually stays open for 12 hours and closes early if everyone acts. Miss o
 
 ## Enemies roll against your AC
 
-The Rust engine rolls every enemy attack against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.
+The Rust engine rolls enemy attacks against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.
 
 ## Not every ending is kind
 
@@ -32,7 +32,7 @@ When you generate an adventure, choose Classic, Grim or Brutal. Darker modes rai
 
 1. Create a bot with @BotFather. Leave Group Privacy on.
 2. Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.
-3. Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name, then start the bot.
+3. Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name. Clear `LLM_MODEL_ROUTER` unless you use OpenRouter. Then start the bot.
 4. Add the bot to your group. Send `/new_oneshot starter` to play this adventure.
 
 ```bash

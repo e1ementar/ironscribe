@@ -1408,6 +1408,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     }
   }
   window.addEventListener("pointermove", (e) => {
+    if (calm) return;
     pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
     pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
   }, { passive: true });

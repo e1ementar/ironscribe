@@ -94,7 +94,7 @@ CONTENT = {
             (
                 "attic",
                 "Enemies roll against your AC",
-                "The Rust engine rolls every enemy attack against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.",
+                "The Rust engine rolls enemy attacks against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.",
             ),
             (
                 "ending",
@@ -107,7 +107,7 @@ CONTENT = {
             {"at": 0, "who": "lyra", "text": "anyone up for D&D tonight?"},
             {"at": 0, "who": "torin", "text": "in, but I'm working late"},
             {"at": 0, "who": "elara", "text": "on the train, let's go"},
-            {"at": 0, "who": "bran", "text": "`/new_oneshot`"},
+            {"at": 0, "who": "bran", "text": "`/new_oneshot starter`"},
             {"at": 1.02, "who": "bot", "title": "The Broken Oar tavern", "text": "Rain pours outside. By the fire, locals argue over the guild's missing apprentices.", "ask": "What do you do?"},
             {"at": 1.16, "who": "torin", "text": "anyone else see the servant tugging his sleeve down?"},
             {"at": 1.3, "who": "elara", "text": "brb this is my stop"},
@@ -150,7 +150,7 @@ CONTENT = {
         "install_steps": [
             "Create a bot with @BotFather. Leave Group Privacy on.",
             "Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.",
-            "Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name, then start the bot.",
+            "Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name. Clear `LLM_MODEL_ROUTER` unless you use OpenRouter. Then start the bot.",
             "Add the bot to your group. Send `/new_oneshot starter` to play this adventure.",
         ],
         "tab_sqlite": "SQLite",
@@ -273,7 +273,7 @@ CONTENT = {
             {"at": 0, "who": "lyra", "text": "кто сегодня в днд?"},
             {"at": 0, "who": "torin", "text": "я с вами, только смена до ночи"},
             {"at": 0, "who": "elara", "text": "я в метро, давайте"},
-            {"at": 0, "who": "bran", "text": "`/new_oneshot`"},
+            {"at": 0, "who": "bran", "text": "`/new_oneshot старт`"},
             {"at": 1.02, "who": "bot", "title": "Таверна «Сломанное весло»", "text": "За окном ливень. У камина спорят о пропавших учениках гильдии.", "ask": "Что делаете?"},
             {"at": 1.16, "who": "torin", "text": "видели, как слуга рукав одергивает?"},
             {"at": 1.3, "who": "elara", "text": "сек, моя остановка"},
@@ -316,7 +316,7 @@ CONTENT = {
         "install_steps": [
             "Создайте бота через @BotFather. Оставьте режим Group Privacy включенным.",
             "Выберите модель с поддержкой tool calling. Получите API-ключ в OpenRouter, Google AI Studio или OpenAI.",
-            "Скопируйте `.env.example` в `.env`. Укажите токен бота, адрес API, ключ и название модели. Затем запустите бота.",
+            "Скопируйте `.env.example` в `.env`. Укажите токен бота, адрес API, ключ и название модели. Если у вас не OpenRouter, очистите `LLM_MODEL_ROUTER`. Затем запустите бота.",
             "Добавьте бота в группу. Чтобы сыграть в это приключение, отправьте `/new_oneshot старт`.",
         ],
         "tab_sqlite": "SQLite",

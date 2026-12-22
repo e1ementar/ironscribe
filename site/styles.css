@@ -244,7 +244,7 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
 .chat header img { border-radius: 50%; }
 .chat header b { display: block; font: 900 21px/1.05 var(--display); }
 .chat header span { font-size: 15px; opacity: .8; }
-.log { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; margin: 0 -8px; padding: 0 8px; -webkit-mask: linear-gradient(transparent, #000 34px); mask: linear-gradient(transparent, #000 34px); }
+.log { flex: 1; min-height: 0; display: flex; flex-direction: column-reverse; overflow: hidden; margin: 0 -8px; padding: 0 8px; -webkit-mask: linear-gradient(transparent, #000 34px); mask: linear-gradient(transparent, #000 34px); }
 .log ol { flex: none; display: flex; flex-direction: column; gap: 9px; padding: 36px 0 2px; }
 
 .msg { max-width: 91%; font-size: 17px; line-height: 1.3; }
@@ -401,6 +401,9 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .chat header img { width: 28px; height: 28px; }
   .chat header span { display: none; }
   .msg { font-size: 16px; }
+  /* Little room: older messages can be scrolled back to, and an open vote stays last, in reach. */
+  .log { overflow-y: auto; }
+  .msg:has(button:enabled) { order: 1; }
   .pitch { justify-content: flex-start; padding: 100px 10px 0; }
   .hint { display: none; }
   .hero h1 { font-size: clamp(42px, 11.6vw, 84px); }
@@ -420,9 +423,30 @@ button.key:active:enabled, .key.is-pressed, .key[aria-pressed="true"] { transfor
   .leaf li::before { font-size: 32px; }
 }
 
+@media (max-width: 1060px) and (max-height: 560px) {
+  .journey { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; }
+  .hero { grid-area: 1 / 1 / 2 / 3; }
+  .pitch { max-width: 52%; padding-top: 70px; }
+  .pitch h1 { font-size: 38px; }
+  .hero p { margin: 8px 0 14px; font-size: 17px; }
+  .chat { grid-area: 1 / 2 / 3 / 3; top: 4svh; height: 92svh; }
+  .js .chat:not(.is-forged) { transform: rotate(-4deg) scale(.6); }
+  .note { top: 40px; }
+}
+
 /* without scripts the whole chat is simply readable */
 html:not(.js) .hero { min-height: 0; }
-html:not(.js) .chat { position: static; height: auto; grid-area: 2 / 3; }
+html:not(.js) .chat { position: static; height: auto; }
+html:not(.js) .log { overflow: visible; -webkit-mask: none; mask: none; }
+/* It tells the story as it goes when nobody breaks the tie. */
+html:not(.js) :is([data-when^="voted"], [data-when="passage"], button.key, .tabs, .copy) { display: none; }
+html:not(.js) .code[hidden] { display: block !important; margin-top: 12px; }
+@media (min-width: 1061px) {
+  html:not(.js) .chat { grid-area: 2 / 3; }
+}
+@media (max-width: 1060px) {
+  html:not(.js) .chat { grid-area: 3 / 1; }
+}
 html:not(.js) .stop { min-height: 60svh; }
 html:not(.js) .medal { display: none; }
 
