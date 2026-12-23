@@ -66,8 +66,8 @@
       root.classList.toggle("is-portal", !arrived);
       chat.classList.toggle("is-forged", arrived);
     }
-    pitch.style.opacity = 1 - span(p, 0.1, 0.26);
-    pitch.style.visibility = p > 0.26 ? "hidden" : "visible";
+    pitch.style.opacity = 1 - span(p, 0.08, 0.3);
+    pitch.style.visibility = p > 0.3 ? "hidden" : "visible";
     dark.style.opacity = arrived ? 1 - ease(span(p, 0.5, 0.76)) : ease(span(p, 0.14, 0.4));
     chat.style.opacity = arrived ? span(p, 0.6, 0.76) : 1;
     if (!world) return;
@@ -115,7 +115,9 @@
     });
     enterWorld(p);
     if (!world) return;
-    world.quiet(tome.getBoundingClientRect().top < window.innerHeight * 0.3);
+    // Save power only when nothing of the world shows, or the camera visibly stutters to a stop.
+    var cover = tome.getBoundingClientRect();
+    world.quiet(cover.top <= 0 && cover.bottom >= window.innerHeight && cover.width > window.innerWidth * 0.95);
     world.branch(branch);
     world.go(Math.min(scenes.length - 1, i + (calm ? Math.round(t) : ease(t))));
     if (p >= ROLL && !rolled) world.roll();

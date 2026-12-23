@@ -151,10 +151,13 @@ body::after { background: linear-gradient(#8fc0f0, #cfdcf0 48%, #f7dccb); opacit
 .pitch { position: sticky; top: 0; z-index: 3; min-height: 100svh; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 110px clamp(4px, 2.6vw, 44px) 60px; }
 .pitch > a { pointer-events: auto; }
 
+/* Scrolling with a wheel moves in jumps. The transition turns them into one even fade. */
+.pitch, .dark { will-change: opacity; transition: opacity .18s ease-out, visibility .18s; }
+
 /* The desk is the ordinary world. The dark covers it and the phone, but not the town. */
 .desk { position: fixed; inset: 0; z-index: -1; display: none; background: radial-gradient(75vmax 60vmax at 70% 45%, transparent, var(--desk-edge) 85%), var(--desk) 0 0 / 760px; }
 .is-portal .desk { display: block; }
-.dark { position: fixed; inset: 0; z-index: -1; opacity: 0; background: #0b1017; pointer-events: none; will-change: opacity; }
+.dark { position: fixed; inset: 0; z-index: -1; opacity: 0; background: #0b1017; pointer-events: none; }
 .is-portal .dark, .is-portal #world { z-index: 2; pointer-events: none; }
 .is-portal.no-world #world { display: none; }
 .hero h1 {
