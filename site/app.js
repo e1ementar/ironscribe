@@ -43,7 +43,9 @@
   var voteKeys = Array.prototype.slice.call(document.querySelectorAll("[data-vote]"));
   var tome = document.querySelector(".tome");
   var vote = null; // the visitor's choice
-  var LEAVE = 0.74; // share of a stop after which the camera moves on
+  // The camera travels while the scroll is between LEAVE of one stop and ARRIVE of the next.
+  var ARRIVE = 0.16;
+  var LEAVE = 0.66; // not before TIE, so a vote never changes the road under the party's feet
   var TIE = 3.66;
   var ROLL = 2.3;
   var rolled = false;
@@ -93,9 +95,11 @@
 
   function update() {
     var p = progress();
-    var i = Math.floor(p);
-    var leaving = i === 0 ? 0.82 : LEAVE;
-    var t = Math.max(0, (p - i - leaving) / (1 - leaving));
+    var i = Math.max(0, Math.floor(p - ARRIVE));
+    var t = i < scenes.length - 1 ? ease(span(p, i + LEAVE, i + 1 + ARRIVE)) : 0;
+    // At a stop the scroll still turns the view, from -1 to 1, so it never feels stuck.
+    var from = i ? -1 : 0;
+    var turn = t ? 1 - 2 * t : from + (1 - from) * span(p, i ? i + ARRIVE : 0, i + LEAVE);
     var branch = vote || "bridge";
     var visible = messages.filter(function (m) {
       var when = m.getAttribute("data-when");
@@ -119,7 +123,7 @@
     var cover = tome.getBoundingClientRect();
     world.quiet(cover.top <= 0 && cover.bottom >= window.innerHeight && cover.width > window.innerWidth * 0.95);
     world.branch(branch);
-    world.go(Math.min(scenes.length - 1, i + (calm ? Math.round(t) : ease(t))));
+    world.go(i + (calm ? Math.round(t) : t), calm ? 0 : turn);
     if (p >= ROLL && !rolled) world.roll();
     if (p < ROLL && rolled) world.unroll();
     rolled = p >= ROLL;

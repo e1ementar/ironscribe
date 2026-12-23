@@ -1335,6 +1335,8 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   const stops = () => ["hero", "tavern", "stakes", "fork", branch, "attic", "epilogue"];
   let goal = 0;
   let at = 0;
+  let turnGoal = 0;
+  let turn = 0;
   let dawnGoal = 0;
   let dawnAt = 0;
   let painted = -1;
@@ -1387,6 +1389,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     painted = t;
   }
 
+  const MAX_PIXELS = 3.2e6; // pixels are most of the cost of a frame
   let detail = 1; // lowered when the device cannot keep up
   let W = 0;
   let H = 0;
@@ -1398,7 +1401,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     sized = detail;
     W = w;
     H = h;
-    renderer.setPixelRatio(min(window.devicePixelRatio || 1, 1.75) * detail);
+    renderer.setPixelRatio(min(window.devicePixelRatio || 1, 1.75, Math.sqrt(MAX_PIXELS / (w * h))) * detail);
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
   }
@@ -1407,8 +1410,10 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   function frame(now, dt) {
     resize();
     const secs = now / 1000;
-    const k = calm ? 1 : 1 - exp(-dt * 4.2);
+    // Only long enough to round off the notches of a mouse wheel. Any longer feels like lag.
+    const k = calm ? 1 : 1 - exp(-dt * 14);
     at += (goal - at) * k;
+    turn += (turnGoal - turn) * k;
     dawnAt = calm ? dawnGoal : dawnAt + clamp(dawnGoal - dawnAt, -dt / 1.5, dt / 1.5);
     if (abs(dawnAt - painted) > 1e-4) paint(ease(dawnAt));
     intro = min(1, intro + dt / 2.6);
@@ -1424,9 +1429,10 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     const L = (key, d = 0) => mix(A[key] ?? d, B[key] ?? d, f);
     [0, 1, 2].forEach((n) => (shot[n] = mix(A.t[n], B.t[n], f)));
     const open = 1 - (1 - intro) ** 3;
-    pointer.sx += (pointer.x - pointer.sx) * k * 0.5;
-    pointer.sy += (pointer.y - pointer.sy) * k * 0.5;
-    const az = L("az") + pointer.sx * 0.07 + (calm ? 0 : sin(secs * 0.22) * 0.025) + (1 - open) * 0.7;
+    const drift = 1 - exp(-dt * 2.1);
+    pointer.sx += (pointer.x - pointer.sx) * drift;
+    pointer.sy += (pointer.y - pointer.sy) * drift;
+    const az = L("az") + turn * 0.13 + pointer.sx * 0.07 + (calm ? 0 : sin(secs * 0.22) * 0.025) + (1 - open) * 0.7;
     const dawnHero = ease(dawnAt) * (1 - min(1, at)); // look along the book so the wings stand against the sky
     const el = L("el") - dawnHero * 0.2 + pointer.sy * 0.035 + (1 - open) * 0.25;
     enter += (stage.enter - enter) * k;
@@ -1437,7 +1443,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     const wide = onPhone ** (1 - enter) * inWorld ** enter;
     // Rise over the rooftops while travelling between two stops.
     const hop = i > 0 && i < 5 ? sin(f * PI) : 0;
-    const dist = wide / (2 * Math.tan((camera.fov * PI) / 360) * camera.aspect) + hop * 2.6;
+    const dist = (wide / (2 * Math.tan((camera.fov * PI) / 360) * camera.aspect)) * (1 - turn * 0.03) + hop * 2.6;
     const lift = el + hop * 0.22;
     // The book floats: gently at dawn and on the phone. Moving the camera keeps the shadows still.
     const bob = calm ? 0 : sin(secs * 1.1 + 0.6) * 0.14 * max(1 - enter, dawnAt);
@@ -1554,28 +1560,45 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
       part.visible = false;
       await pause();
     }
-    port1.close();
     before.forEach(([o, visible, culled]) => ((o.visible = visible), (o.frustumCulled = culled)));
+
+    // Time the town at full size. On the phone it is small and cheap, so a slow laptop would
+    // otherwise only be found out when the town fills the screen, in the middle of the scroll.
+    const gl = renderer.getContext();
+    let cost = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const start = performance.now();
+      at = enter = lit = 1;
+      frame(start, 0);
+      const drawn = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      do await pause(); while (gl.clientWaitSync(drawn, 0, 0) === gl.TIMEOUT_EXPIRED);
+      gl.deleteSync(drawn);
+      cost = min(cost, performance.now() - start);
+    }
+    port1.close();
+    detail = clamp(Math.sqrt(11 / cost), 0.5, 1);
+    at = goal;
+    enter = stage.enter;
+    lit = stage.lit;
     shadowsStale = true;
     requestAnimationFrame(loop);
   }
 
   let last = 0;
-  let slow = 0;
-  let counted = 0;
+  const gaps = [];
   function loop(now) {
     requestAnimationFrame(loop);
     if (document.hidden || (quiet && now - last < 60)) return;
     const gap = now - last;
     last = now;
     frame(now, min(0.05, gap / 1000));
-    // Too many late frames in a row: draw fewer pixels.
-    if (quiet || gap > 250 || intro < 1) return;
-    slow += gap > 21 ? 1 : 0;
-    if (++counted === 50) {
-      if (slow > 12 && detail > 0.6) detail *= 0.82;
-      slow = counted = 0;
-    }
+    // Most of the last frames came late: draw fewer pixels, as many as should fit in 60 frames a second.
+    if (quiet || gap > 250) return;
+    if (gaps.push(gap) < 16) return;
+    const typical = gaps.sort((a, b) => a - b)[8];
+    if (typical > 20) detail = max(0.5, detail * max(0.7, Math.sqrt(15 / typical)));
+    gaps.length = 0;
   }
   window.addEventListener("pointermove", (e) => {
     if (calm) return;
@@ -1593,7 +1616,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
       }
     },
     quiet: (q) => { quiet = q; },
-    go: (p) => { goal = p; },
+    go: (p, t) => { goal = p; turnGoal = t; },
     branch: (b) => { branch = b; },
     theme: (dawnTheme, instant) => {
       dawnGoal = dawnTheme ? 1 : 0;
