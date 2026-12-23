@@ -15,46 +15,44 @@ const rnd = (a = 1, b = 0) => {
 
 // Each material has a night colour and a dawn colour.
 const PALETTE = {
-  stone: ["#6b727e", "#f6f0e8"],
-  stoneDark: ["#444b57", "#ddd2c6"],
-  wood: ["#6d4a30", "#c79c6b"],
-  beam: ["#33241a", "#c8963a"],
-  plaster: ["#b39c78", "#fffaf2"],
-  roofRed: ["#8a3f2c", "#e0ac40"],
-  roofBlue: ["#47545f", "#8fbfe0"],
-  leaf: ["#2d5047", "#f3cfc4"],
-  leafLight: ["#3d6354", "#fbe8dc"],
-  iron: ["#3a3f49", "#e2bd5c"],
+  stone: ["#92939a", "#ead9c5"],
+  stoneDark: ["#5d616b", "#bda58a"],
+  wood: ["#ae6b39", "#c68041"],
+  beam: ["#5a3123", "#996033"],
+  plaster: ["#d9b98d", "#fff4df"],
+  roofRed: ["#b64634", "#ec9553"],
+  roofBlue: ["#436580", "#639aaa"],
+  leaf: ["#357565", "#639983"],
+  leafLight: ["#77a063", "#aac577"],
+  iron: ["#535466", "#937044"],
+  brass: ["#e8ac4e", "#db942a"],
+  core: ["#daae75", "#f2cf99"],
   cloth: ["#b23a2e", "#e0604f"],
   leather: ["#4a2620", "#f4eee8"],
   pages: ["#c9b086", "#fbf3dd"],
   wax: ["#e6d3ac", "#fff8ea"],
-  dark: ["#07080b", "#77708f"],
+  dark: ["#07080b", "#33233a"],
   bone: ["#e9dcc0", "#ffffff"],
 };
 
 const HEROES = [
-  ["#c0483a", "fighter"],
-  ["#5f8f5a", "rogue"],
-  ["#d9b25a", "cleric"],
-  ["#5a7fc0", "wizard"],
+  ["#e13929", "fighter"],
+  ["#26965c", "rogue"],
+  ["#f6b21b", "cleric"],
+  ["#3764d1", "wizard"],
 ];
 
 /* ---------- terrain ---------- */
 
 const pageY = (x) => 0.9 * (1 - exp(-abs(x) * 1.1)) - 0.045 * abs(x);
-const wobble = (x, z) =>
-  sin(x * 1.3 + z * 0.7) * 0.5 + sin(x * 0.6 - z * 1.7 + 2) * 0.35 + sin(x * 2.9 + z * 2.3) * 0.15;
 const bump = (x, z, cx, cz, r) => exp(-((x - cx) ** 2 + (z - cz) ** 2) / (r * r));
-const mask = (x, z) => 1 - hypot((abs(x) - 5.1) / 4.6, z / 6.1) + wobble(x, z) * 0.09;
+const mask = (x, z) => 1 - hypot((abs(x) - 5.35) / 4.35, z / 6.12);
 const landY = (x, z) => {
-  const m = clamp((mask(x, z) + 0.04) * 3.2);
   const hills =
-    bump(x, z, 5.9, -1.9, 2.3) * 1.7 +
+    bump(x, z, 5.9, -1.9, 2.3) * 1.7 * ease(clamp((0.05 - z) / 1.6)) +
     bump(x, z, -7.4, -4.2, 2) * 0.9 +
-    bump(x, z, 7.6, 3.4, 1.6) * 0.5 +
-    wobble(x * 1.6, z * 1.6) * 0.06;
-  return pageY(x) - 0.3 + ease(m) * (0.5 + hills);
+    bump(x, z, 7.6, 3.4, 1.6) * 0.5;
+  return pageY(x) + 0.24 + ease(clamp(mask(x, z) * 4)) * hills;
 };
 
 const TOWER = [5.9, landY(5.9, -1.9) - 0.1, -1.9];
@@ -73,12 +71,29 @@ const routeDistance = (x, z) => {
 
 /* ---------- modelling kit: primitives merged into one mesh per material ---------- */
 
-const UNIT = {
-  box: new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0).toNonIndexed(),
-  ico: new T.IcosahedronGeometry(1, 0),
-};
-const cyl = (top, seg) => new T.CylinderGeometry(top, 1, 1, seg).translate(0, 0.5, 0).toNonIndexed();
+// Push the outer vertices of a subdivided cube onto a rounded edge.
+// The inner vertices keep the broad faces planar, even on very thin pieces.
+const block = new T.BoxGeometry(1, 1, 1, 3, 3, 3);
 const cached = {};
+function turned(profile, segments = 24) {
+  // Reuse a cylinder's indexed rings, tracing the profile from bottom to top.
+  const g = new T.CylinderGeometry(1, 1, 1, segments, profile.length - 1, true);
+  const { position, normal } = g.attributes;
+  profile.forEach(([r, y], i) => {
+    const [a, b] = profile[max(0, i - 1)];
+    const [c, d] = profile[min(profile.length - 1, i + 1)];
+    const length = hypot(d - b, a - c);
+    for (let j = 0; j <= segments; j++) {
+      const n = (profile.length - 1 - i) * (segments + 1) + j;
+      const angle = 2 * PI * j / segments;
+      position.setXYZ(n, r * sin(angle), y, r * cos(angle));
+      normal.setXYZ(n, sin(angle) * (d - b) / length, (a - c) / length, cos(angle) * (d - b) / length);
+    }
+  });
+  return g;
+}
+const ball = (rings, segments) => turned(Array.from({ length: rings + 1 }, (_, i) => [sin(i * PI / rings), -cos(i * PI / rings)]), segments);
+const bead = ball(10, 16);
 const euler = new T.Euler();
 const quat = new T.Quaternion();
 const UP = new T.Vector3(0, 1, 0);
@@ -96,37 +111,57 @@ class Kit {
     return this;
   }
   add(mat, geo, pos, scale = [1, 1, 1], rot = [0, 0, 0]) {
+    const size = new T.Vector3(...scale);
     const m = new T.Matrix4()
-      .compose(new T.Vector3(...pos), quat.setFromEuler(euler.set(...rot)), new T.Vector3(...scale))
+      .compose(new T.Vector3(...pos), quat.setFromEuler(euler.set(...rot)), size)
       .premultiply(this.stack.at(-1));
-    const bucket = (this.buckets[mat] ??= { p: [], c: [] });
-    const src = geo.attributes.position;
-    const shade = rnd(1.1, 0.84);
-    const v = new T.Vector3();
+    const { p, n, uv, indices } = (this.buckets[mat] ??= { p: [], n: [], uv: [], indices: [] });
+    const { position, normal } = geo.attributes;
+    const first = p.length / 3;
     const flip = m.determinant() < 0;
-    for (let i = 0; i < src.count; i++) {
-      v.fromBufferAttribute(src, flip && i % 3 ? i + (i % 3 === 1 ? 1 : -1) : i).applyMatrix4(m);
-      bucket.p.push(v.x, v.y, v.z);
-      bucket.c.push(shade, shade, shade);
+    const normals = m.clone().invert().transpose();
+    const radius = min(0.065, min(...scale) * 0.27);
+    const round = (q, axis, length) => Math.sign(q) * 0.5 + (axis - Math.sign(q)) * radius / length;
+    const v = new T.Vector3();
+    const dir = new T.Vector3();
+    for (let i = 0; i < position.count; i++) {
+      v.fromBufferAttribute(position, i);
+      dir.fromBufferAttribute(normal, i);
+      if (geo === block) {
+        dir.set(abs(v.x) > 0.4 ? v.x : 0, abs(v.y) > 0.4 ? v.y : 0, abs(v.z) > 0.4 ? v.z : 0).normalize();
+        v.set(round(v.x, dir.x, scale[0]), round(v.y, dir.y, scale[1]) + 0.5, round(v.z, dir.z, scale[2]));
+        dir.multiply(size);
+      }
+      v.applyMatrix4(m);
+      dir.transformDirection(normals);
+      p.push(v.x, v.y, v.z);
+      n.push(dir.x, dir.y, dir.z);
+      uv.push(v.x * 0.6 + v.z * 0.35, v.y * 0.62 + v.z * 0.45);
+    }
+    for (let i = 0; i < (geo.index?.count ?? position.count); i++) {
+      const j = flip && i % 3 ? i + (i % 3 === 1 ? 1 : -1) : i;
+      indices.push(first + (geo.index ? geo.index.getX(j) : j));
     }
     return this;
   }
   box(mat, w, h, d, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0) {
-    return this.add(mat, UNIT.box, [x, y, z], [w, h, d], [rx, ry, rz]);
+    return this.add(mat, block, [x, y, z], [w, h, d], [rx, ry, rz]);
   }
-  tube(mat, r, h, x = 0, y = 0, z = 0, { top = 1, seg = 8, rot } = {}) {
-    return this.add(mat, (cached[`${top}/${seg}`] ??= cyl(top, seg)), [x, y, z], [r, h, r], rot);
+  tube(mat, r, h, x = 0, y = 0, z = 0, { top = 1, seg = 20, rot } = {}) {
+    const geo = cached[`${top}/${seg}`] ??= new T.CylinderGeometry(top, 1, 1, seg).translate(0, 0.5, 0);
+    return this.add(mat, geo, [x, y, z], [r, h, r], rot);
   }
-  rock(mat, r, x, y, z, sy = 1) {
-    return this.add(mat, UNIT.ico, [x, y, z], [r, r * sy, r], [rnd(3), rnd(3), 0]);
+  bead(mat, r, x, y, z, sy = 1) {
+    return this.add(mat, bead, [x, y, z], [r, r * sy, r]);
   }
   build(materials) {
     const group = new T.Group();
-    for (const [name, { p, c }] of Object.entries(this.buckets)) {
+    for (const [name, { p, n, uv, indices }] of Object.entries(this.buckets)) {
       const g = new T.BufferGeometry();
       g.setAttribute("position", new T.Float32BufferAttribute(p, 3));
-      g.setAttribute("color", new T.Float32BufferAttribute(c, 3));
-      g.computeVertexNormals();
+      g.setAttribute("normal", new T.Float32BufferAttribute(n, 3));
+      g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+      g.setIndex(indices);
       const mesh = new T.Mesh(g, materials[name]);
       mesh.castShadow = name !== "window";
       mesh.receiveShadow = name !== "window";
@@ -137,8 +172,7 @@ class Kit {
 }
 
 const extrude = (shape, depth) => {
-  const g = new T.ExtrudeGeometry(shape, { depth, bevelEnabled: false, curveSegments: 7 }).translate(0, 0, -depth / 2);
-  return g.index ? g.toNonIndexed() : g;
+  return new T.ExtrudeGeometry(shape, { depth, bevelEnabled: false, curveSegments: 12 }).translate(0, 0, -depth / 2);
 };
 const outline = (points) => {
   const s = new T.Shape();
@@ -158,25 +192,21 @@ const pointedArch = (w, h) => {
 
 /* ---------- buildings ---------- */
 
-// Gable roof made of overlapping rows, ridge along x.
+// Folded board, with a strip of exposed card below each overlapping course.
 function roof(k, mat, w, d, rise, y) {
   const slope = Math.atan2(rise, d / 2);
   const len = hypot(rise, d / 2);
-  const rows = max(3, Math.round(len / 0.3));
+  const rows = Math.round(len / 0.32);
   for (const side of [1, -1]) {
+    const angle = side * slope;
+    k.box("core", w, 0.075, len, 0, y + rise / 2, side * d / 4, angle);
     for (let i = 0; i < rows; i++) {
       const t = (i + 0.5) / rows;
-      const cols = max(2, Math.round(w / 0.62));
-      for (let c = 0; c < cols; c++) {
-        k.box(
-          mat, w / cols + 0.02, 0.07, (len / rows) * 1.35,
-          (c + 0.5) * (w / cols) - w / 2, y + rise * (1 - t) + 0.02, side * (d / 2) * t * 1.06,
-          side * slope + side * 0.1, 0, rnd(0.03, -0.03),
-        );
-      }
+      k.box(mat, w + 0.035, 0.084, len / rows + 0.065, 0,
+        y + rise * (1 - t) + 0.086 * cos(angle), side * d / 2 * t + 0.086 * sin(angle), angle + side * 0.085);
     }
   }
-  k.box("beam", w + 0.1, 0.1, 0.12, 0, y + rise + 0.02, 0);
+  k.box("beam", w + 0.1, 0.14, 0.16, 0, y + rise + 0.03, 0);
 }
 
 function gable(k, mat, d, rise, x, y) {
@@ -220,28 +250,45 @@ function house(k, { w = 1.2, d = 1, h = 1.1, rise = 0.8, roofMat = "roofRed", ch
 }
 
 function crenels(k, r, y, n) {
-  k.tube("stoneDark", r * 1.18, 0.16, 0, y, 0, { seg: n });
+  k.tube("core", r * 1.12, 0.1, 0, y - 0.09, 0, { seg: 36 });
+  k.tube("stoneDark", r * 1.18, 0.16, 0, y, 0, { seg: 36 });
   for (let i = 0; i < n; i++) {
     const a = ((i + 0.5) / n) * PI * 2;
     k.box("stone", 0.2, 0.26, 0.16, sin(a) * r * 1.06, y + 0.16, cos(a) * r * 1.06, 0, a, 0);
   }
 }
 
+// Die-cut orchard standees. The two inks share a single kraft-board silhouette.
+const crown = new T.Shape();
+crown.moveTo(0, 0.32);
+crown.bezierCurveTo(-0.56, 0.27, -0.48, 0.85, -0.29, 0.91);
+crown.bezierCurveTo(-0.28, 1.5, 0.28, 1.5, 0.29, 0.91);
+crown.bezierCurveTo(0.48, 0.85, 0.56, 0.27, 0, 0.32);
+const canopy = extrude(crown, 0.1);
+const foliage = extrude(crown, 0.115);
 function tree(k, x, z, s) {
-  k.at(x, landY(x, z) - 0.05, z, rnd(6), () => {
-    k.tube("beam", 0.07, 0.4, 0, 0, 0, { seg: 5 });
-    for (let i = 0; i < 3; i++) {
-      k.tube(i % 2 ? "leafLight" : "leaf", 0.42 - i * 0.1, 0.52, 0, 0.28 + i * 0.3, 0, { top: 0.02, seg: 7, rot: [rnd(0.1, -0.1), rnd(3), 0] });
-    }
+  k.at(x, landY(x, z) - 0.05, z, rnd(0.8, -0.8), () => {
+    k.tube("wood", 0.19, 0.17, 0, -0.07);
+    k.box("beam", 0.12, 0.4, 0.09);
+    k.add("core", canopy, [0, 0, 0]);
+    k.add(rnd() > 0.35 ? "leaf" : "leafLight", foliage, [0, 0.045, 0], [0.9, 0.94, 1]);
+    k.box("core", 0.038, 0.61, 0.02, 0, 0.33, 0.06);
+    for (const side of [-1, 1]) k.box("core", 0.035, 0.23, 0.02, 0, 0.53 + side * 0.09, 0.06, 0, 0, side * 0.8);
   }, s);
 }
 
 function torch(k, x, y, z) {
   k.box("beam", 0.05, 0.4, 0.05, x, y, z);
-  k.tube("iron", 0.08, 0.1, x, y + 0.36, z, { top: 1.3, seg: 6 });
+  k.tube("iron", 0.08, 0.1, x, y + 0.36, z, { top: 1.3 });
 }
 
+// Where the river leaves the pages: half its width, and the rocks [x, z, size] that break the edge.
+const LIP = 0.87;
+const LIP_ROCKS = [[-0.86, 7.4, 0.15], [-0.66, 7.53, 0.09], [-0.93, 7.14, 0.09], [-0.2, 7.52, 0.1], [0.06, 7.44, 0.06], [0.44, 7.55, 0.075], [0.84, 7.42, 0.16], [0.95, 7.12, 0.08]];
+
 function town(k) {
+  for (const [x, z, r] of LIP_ROCKS) k.bead("stoneDark", r, x, 0.51, z, 0.8);
+
   // The Broken Oar
   k.at(-5.7, landY(-5.7, 2.2) - 0.02, 2.2, 0.12, () => {
     k.box("stoneDark", 3, 0.5, 2.4, 0, -0.42, 0.1);
@@ -253,23 +300,28 @@ function town(k) {
     for (const sx of [-1, 1]) k.box("beam", 0.07, 0.9, 0.07, 0.35 + sx * 0.48, 0.05, 1.34);
     // sign with the broken oar
     k.box("iron", 0.06, 0.06, 0.8, 1.2, 1.5, 1.2);
-    k.box("wood", 0.07, 0.62, 0.72, 1.2, 0.82, 1.32);
+    k.box("core", 0.07, 0.62, 0.72, 1.2, 0.82, 1.32);
+    k.box("roofBlue", 0.084, 0.55, 0.65, 1.2, 0.855, 1.32);
     k.box("bone", 0.1, 0.44, 0.06, 1.2, 0.9, 1.2, 0.7, 0, 0);
     k.box("bone", 0.1, 0.24, 0.16, 1.2, 1.16, 1.5, 0.7, 0, 0);
     for (const [x, z] of [[-0.6, 1.12], [-0.98, 1.2]]) {
-      k.tube("wood", 0.17, 0.36, x, 0.05, z, { top: 0.9 });
-      k.tube("iron", 0.178, 0.05, x, 0.18, z);
+      k.add("wood", turned([[0, 0], [0.15, 0], [0.176, 0.18], [0.15, 0.36], [0, 0.36]]), [x, 0.05, z]);
+      for (const y of [0.11, 0.31]) k.tube("iron", 0.168, 0.04, x, y, z);
     }
   });
 
   // Dock and boats on the river
-  k.box("wood", 1.9, 0.07, 0.5, -1.35, 0.62, 3.4);
-  for (const x of [-2, -1.3, -0.6]) for (const z of [3.2, 3.6]) k.tube("beam", 0.05, 0.9, x, 0.1, z, { seg: 5 });
+  for (let i = 0; i < 7; i++) k.box("wood", 0.266, 0.1, 0.54, -2.16 + i * 0.27, 0.91, 3.4);
+  for (const x of [-2, -1.3, -0.6]) for (const z of [3.2, 3.6]) k.tube("beam", 0.055, 1.05, x, 0.1, z);
   for (const [x, z, ry] of [[-0.3, 4.4, 1.3], [0.35, 2.3, 1.8]]) {
     k.at(x, 0.46, z, ry, () => {
-      k.add("wood", extrude(outline([[-0.62, 0.22], [0.62, 0.22], [0.42, 0], [-0.42, 0]]), 0.36), [0, 0, 0]);
-      k.box("beam", 0.94, 0.02, 0.24, 0, 0.215, 0);
-      k.box("cloth", 0.2, 0.12, 0.2, -0.2, 0.2, 0);
+      const hull = new T.Shape();
+      hull.moveTo(-0.58, -0.16);
+      hull.bezierCurveTo(-0.18, -0.3, 0.4, -0.24, 0.66, 0);
+      hull.bezierCurveTo(0.4, 0.24, -0.18, 0.3, -0.58, 0.16);
+      k.add("wood", extrude(hull, 0.19), [0, 0.11, 0], [1, 1, 1], [-PI / 2, 0, 0]);
+      k.add("beam", extrude(hull, 0.02), [0, 0.21, 0], [0.88, 0.77, 1], [-PI / 2, 0, 0]);
+      for (const x of [-0.28, 0.1]) k.box("cloth", 0.115, 0.04, 0.36, x, 0.22);
     });
   }
 
@@ -287,16 +339,19 @@ function town(k) {
     k.add("stone", extrude(s, 0.62), [0, 0, 0]);
     for (const sx of [-1, 1]) {
       k.at(sx * 1.08, 0, 0, 0, () => {
-        k.tube("stoneDark", 0.6, 0.6, 0, -0.4, 0, { seg: 8 });
-        k.tube("stone", 0.52, 2.95, 0, 0, 0, { top: 0.92, seg: 8 });
+        k.tube("stoneDark", 0.6, 0.6, 0, -0.4, 0, { seg: 36 });
+        k.tube("stone", 0.52, 2.95, 0, 0, 0, { top: 0.92, seg: 36 });
         crenels(k, 0.52, 2.9, 8);
         windowAt(k, 0, 1.9, 0.5, 0.12, 0.36);
       });
-      k.box("cloth", 0.34, 0.95, 0.03, sx * 1.08, 0.75, 0.56, 0.04);
+      k.add("cloth", extrude(outline([[-0.2, 1], [0.2, 1], [0.2, 0.15], [0, 0], [-0.2, 0.15]]), 0.04), [sx * 1.08, 0.71, 0.55]);
+      k.box("brass", 0.51, 0.05, 0.1, sx * 1.08, 1.68, 0.53);
+      k.box("core", 0.155, 0.155, 0.016, sx * 1.08, 1.16, 0.574, 0, 0, PI / 4);
       torch(k, sx * 0.66, 0.85, 0.42);
     }
     for (let i = -2; i <= 2; i++) k.box("stoneDark", 0.24, 0.26, 0.66, i * 0.36, 2.5, 0);
-    k.rock("iron", 0.17, 0, 2.08, 0.32);
+    k.tube("brass", 0.21, 0.06, 0, 2.1, 0.3, { rot: [PI / 2, 0, 0] });
+    k.box("cloth", 0.17, 0.17, 0.02, 0, 1.98, 0.36, 0, 0, PI / 4);
   });
 
   // The dark passage under the wall
@@ -305,7 +360,7 @@ function town(k) {
     s.holes.push(pointedArch(1.05, 1.4));
     k.add("stoneDark", extrude(s, 0.9), [0, 0, 0]);
     k.box("dark", 1.2, 1.5, 0.1, 0, 0, -0.42);
-    for (let i = 0; i < 9; i++) k.rock("stoneDark", rnd(0.32, 0.16), (i % 2 ? 1 : -1) * rnd(1.25, 0.8), rnd(0.25), rnd(0.8, 0.3));
+    for (let i = 0; i < 9; i++) k.bead("stoneDark", rnd(0.32, 0.16), (i % 2 ? 1 : -1) * rnd(1.25, 0.8), rnd(0.25), rnd(0.8, 0.3));
     for (const x of [-0.72, 0.72]) torch(k, x, 0.75, 0.52);
     k.box("wood", 0.36, 0.34, 0.36, 1.45, 0.08, 0.72, 0, 0.5, 0);
     k.box("wood", 0.3, 0.28, 0.3, 1.9, 0.08, 0.85, 0, 0.2, 0);
@@ -332,14 +387,14 @@ function town(k) {
       k.box("stoneDark", 0.38, 0.22, 0.12, (x + x2) / 2, (y + y2) / 2 - 0.02, z, 0, 0, Math.atan2(y2 - y, x2 - x));
     }
   }
-  for (const x of [-1.9, 1.9]) for (const z of [-1.14, -0.06]) {
+  for (const x of [-2.4, 1.9]) for (const z of [-1.14, -0.06]) {
     k.box("stone", 0.24, 0.75, 0.24, x, 0.85, z);
-    k.tube("iron", 0.1, 0.12, x, 1.6, z, { top: 1.4, seg: 6 });
+    k.tube("iron", 0.1, 0.12, x, 1.6, z, { top: 1.4 });
   }
 
   // The Crooked Key: a leaning tower with an attic
   k.at(...TOWER, 0, () => {
-    k.tube("stoneDark", 1.35, 0.8, 0, -0.5, 0, { top: 0.88, seg: 9 });
+    k.tube("stoneDark", 1.35, 1.88, 0, -1.58, 0, { top: 0.88, seg: 48 });
     k.box("stone", 1.7, 1.25, 1.7, 0, 0.2, 0, 0, 0.05, 0.02);
     k.box("beam", 1.96, 0.1, 1.96, 0.02, 1.42, 0, 0, 0.05, 0);
     k.box("plaster", 1.84, 1.05, 1.84, 0.04, 1.5, 0, 0, -0.06, -0.035);
@@ -370,19 +425,19 @@ function town(k) {
     k.box("iron", 0.26, 0.08, 0.05, 0.6, 0.9, 1.42, 0, 0, 0.2);
   });
 
-  // Filler houses
-  const roofs = ["roofRed", "roofBlue", "roofRed", "roofBlue"];
+  // Houses along the waterfront
   const plots = [
-    [-8.5, 1.5, 0.5], [-8.0, 3.7, 0.35], [-2.45, 2.15, -0.35],
+    [-8.5, 1.5, 0.5], [-8.0, 3.7, 0.35], [-2.35, 2.25, -0.35, 0.72],
     [-5.2, -4.0, 0.1], [-7.6, -4.3, -0.2], [-3.1, -4.3, 0.3], [3.3, 3.6, 0.4], [5.0, 2.6, 0.1],
     [6.8, 2.6, -0.3], [8.4, 0.7, -0.5], [3.0, -2.7, 0.4], [4.0, -4.6, -0.1], [8.2, -3.8, 0.35], [6.4, 4.6, 0.2],
   ];
-  plots.forEach(([x, z, ry], i) => {
+  plots.forEach(([x, z, ry, scale = 0.92], i) => {
     k.at(x, landY(x, z), z, ry, () =>
-      house(k, { w: rnd(1.35, 0.95), d: rnd(1.05, 0.8), h: rnd(1.35, 0.9), rise: rnd(0.95, 0.65), roofMat: roofs[i % 4] }), 0.92);
+      house(k, { w: rnd(1.35, 0.95), d: rnd(1.05, 0.8), h: rnd(1.35, 0.9), rise: rnd(0.95, 0.65), roofMat: i % 2 ? "roofBlue" : "roofRed" }), scale);
   });
 
-  for (let i = 0, placed = 0; i < 900 && placed < 62; i++) {
+  const grove = [];
+  for (let i = 0; i < 900 && grove.length < 34; i++) {
     const x = rnd(9.8, 1.2) * (i % 2 ? 1 : -1);
     const z = rnd(5.8, -5.8);
     if (mask(x, z) < 0.07 || routeDistance(x, z) < 0.85) continue;
@@ -392,46 +447,57 @@ function town(k) {
     if (hypot(x + 6.75, z + 0.4) < 1.7 || hypot(x + 5.4, z - 3) < 2.5) continue;
     if (hypot(x - DIE[0], z - DIE[1]) < 1.5 || (z > 4.6 && x > DIE[0] && x < 0)) continue;
     if (plots.some(([px, pz]) => hypot(x - px, z - pz) < 1.15)) continue;
-    tree(k, x, z, rnd(1.15, 0.65));
-    placed++;
+    if (x < 0 && x > -3 && abs(z - 3.4) < 0.7) continue;
+    if (abs(landY(x, z - 0.25) - landY(x, z + 0.25)) > 0.24) continue;
+    if (grove.some(([px, pz]) => hypot(x - px, z - pz) < 0.71)) continue;
+    tree(k, x, z, rnd(1.22, 0.75));
+    grove.push([x, z]);
   }
-  for (let i = 0; i < 46; i++) {
+  for (let i = 0; i < 20; i++) {
     const x = (i % 2 ? 1 : -1) * rnd(1.75, 1.15);
     const z = rnd(5.4, -5.4);
-    if (abs(z + 0.6) > 0.8 && !(x < 0 && abs(z - 3.4) < 0.5)) k.rock("stoneDark", rnd(0.24, 0.1), x, landY(x, z) + 0.02, z, 0.7);
+    if (mask(x, z) > 0.03 && abs(z + 0.6) > 0.8 && !(x < 0 && abs(z - 3.4) < 0.5)) k.bead("stoneDark", rnd(0.24, 0.1), x, landY(x, z) + 0.02, z, 0.7);
   }
 }
 
-// Tabletop figures. Facing +z.
+// Turned pawns. Keep every accessory inside the radius of the base.
+const foot = turned([[0, 0], [0.148, 0], [0.17, 0.008], [0.177, 0.025], [0.176, 0.05], [0.165, 0.063], [0.14, 0.066], [0, 0.066]]);
+const coat = turned([[0, 0.06], [0.132, 0.06], [0.148, 0.075], [0.146, 0.105], [0.109, 0.17],
+  [0.088, 0.23], [0.09, 0.258], [0.123, 0.29], [0.13, 0.318], [0.12, 0.341], [0.084, 0.36], [0, 0.36]]);
+const hat = turned([[0, 0], [0.15, 0], [0.17, 0.012], [0.164, 0.031], [0.12, 0.036],
+  [0.101, 0.045], [0.077, 0.12], [0.029, 0.19], [0, 0.2]]);
+const hood = turned([[0, 0], [0.129, 0], [0.148, 0.025], [0.138, 0.12], [0.115, 0.19], [0.07, 0.23], [0, 0.244]]);
+
 function figure(k, colour, kind) {
-  k.tube("iron", 0.17, 0.05, 0, 0, 0, { seg: 10 });
-  k.tube(colour, 0.135, 0.3, 0, 0.05, 0, { top: 0.45, seg: 7 });
-  k.rock("bone", 0.085, 0, 0.42, 0);
-  if (kind === "fighter") {
-    k.tube("iron", 0.1, 0.09, 0, 0.44, 0, { top: 0.4, seg: 7 });
-    k.box("iron", 0.03, 0.44, 0.03, 0.17, 0.14, 0.05);
-    k.tube(colour, 0.12, 0.035, -0.15, 0.24, 0.08, { seg: 8, rot: [PI / 2, 0, 0] });
-  } else if (kind === "rogue") {
-    k.tube(colour, 0.12, 0.2, 0, 0.37, -0.02, { top: 0.05, seg: 7 });
-    k.box("iron", 0.025, 0.2, 0.025, 0.15, 0.18, 0.1, 0.9);
+  k.add("wood", foot, [0, 0, 0]);
+  k.add(colour, coat, [0, 0, 0]);
+  k.tube("brass", 0.097, 0.033, 0, 0.218);
+  const cloak = kind === "rogue" || kind === "warden";
+  if (cloak) k.add(colour, hood, [0, 0.336, -0.021]);
+  k.bead("core", 0.108, 0, 0.423, cloak ? 0.052 : 0);
+  for (const x of [-0.041, 0.041]) k.bead("dark", 0.014, x, 0.421, cloak ? 0.151 : 0.1, 1.45);
+  if (kind === "fighter" || kind === "guard") {
+    k.bead("iron", 0.12, 0, 0.46, 0, 0.87);
+    k.tube("brass", 0.125, 0.027, 0, 0.447);
+    k.add(colour, bead, [0, 0.55, -0.025], [0.035, 0.083, 0.128]);
+    k.tube("brass", 0.107, 0.028, 0, 0.197, 0.11, { rot: [PI / 2, 0, 0] });
+    k.tube(colour, 0.084, 0.009, 0, 0.197, 0.138, { rot: [PI / 2, 0, 0] });
+    k.bead("brass", 0.032, 0, 0.197, 0.144);
+  } else if (cloak) {
+    k.bead(colour, 0.113, 0, 0.379, 0.056, 0.76);
+    k.tube("beam", 0.017, 0.35, 0.141, 0.1, 0);
+    k.bead(kind === "warden" ? "cloth" : "brass", 0.035, 0.141, 0.45, 0);
   } else if (kind === "cleric") {
-    k.tube("iron", 0.14, 0.02, 0, 0.55, 0, { seg: 10 });
-    k.box("beam", 0.03, 0.3, 0.03, 0.17, 0.12, 0.05);
-    k.rock("iron", 0.065, 0.17, 0.44, 0.05);
+    k.bead(colour, 0.114, 0, 0.491, 0, 1.22);
+    k.tube("bone", 0.121, 0.043, 0, 0.452);
+    k.box("bone", 0.028, 0.108, 0.022, 0, 0.48, 0.1);
+    k.box("bone", 0.084, 0.025, 0.023, 0, 0.525, 0.1);
+    k.tube("beam", 0.018, 0.326, -0.134, 0.079, 0);
+    k.bead("brass", 0.042, -0.134, 0.414, 0);
   } else if (kind === "wizard") {
-    k.tube(colour, 0.17, 0.03, 0, 0.46, 0, { seg: 9 });
-    k.tube(colour, 0.095, 0.27, 0, 0.48, 0, { top: 0.05, seg: 7, rot: [-0.12, 0, 0.1] });
-    k.box("beam", 0.03, 0.52, 0.03, 0.18, 0.04, 0.04);
-    k.rock("window", 0.05, 0.18, 0.6, 0.04);
-  } else if (kind === "guard") {
-    k.tube("iron", 0.1, 0.1, 0, 0.44, 0, { top: 0.3, seg: 7 });
-    k.box("beam", 0.03, 0.72, 0.03, 0.17, 0.02, 0.05);
-    k.tube("iron", 0.045, 0.13, 0.17, 0.74, 0.05, { top: 0.05, seg: 4 });
-  } else if (kind === "warden") {
-    k.tube(colour, 0.14, 0.3, 0, 0.36, 0, { top: 0.05, seg: 7 });
-    k.box("dark", 0.09, 0.09, 0.04, 0, 0.4, 0.09);
-    k.box("beam", 0.035, 0.7, 0.035, -0.19, 0.02, 0.05);
-    k.rock("cloth", 0.07, -0.19, 0.76, 0.05);
+    k.add(colour, hat, [0, 0.442, 0]);
+    k.tube("brass", 0.101, 0.026, 0, 0.493, 0, { top: 0.92 });
+    k.bead("bone", 0.058, 0, 0.348, 0.1, 1.23);
   }
 }
 
@@ -610,13 +676,30 @@ function d20Texture(dawn) {
 
 function d20Geometry() {
   const g = new T.IcosahedronGeometry(1, 0);
+  const { position, normal } = g.attributes;
   const uv = [];
   for (let i = 0; i < 20; i++) {
     const x = (i % 5) / 5;
     const y = 1 - floor(i / 5) / 4;
     uv.push(x + 0.1, y - 8 / 800, x + 8 / 1000, y - 168 / 800, x + 192 / 1000, y - 168 / 800);
   }
-  g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  // Inset each numbered triangle. A narrow bevel joins it to the shared
+  // edge, with normals rolling from the face normal to the corner normal.
+  const p = [], indices = [];
+  for (let i = 0; i < position.count; i += 3) {
+    const corners = [i, i + 1, i + 2].map((j) => new T.Vector3().fromBufferAttribute(position, j));
+    const centre = corners[0].clone().add(corners[1]).add(corners[2]).divideScalar(3);
+    indices.push(i, i + 1, i + 2);
+    for (let j = 0; j < 3; j++) {
+      p.push(...corners[j].lerp(centre, 0.05).toArray());
+      const a = i + j, b = i + (j + 1) % 3;
+      indices.push(a, a + 60, b + 60, a, b + 60, b);
+    }
+  }
+  g.setIndex(indices);
+  g.setAttribute("position", new T.Float32BufferAttribute([...p, ...position.array.map((x) => x * 0.991)], 3));
+  g.setAttribute("normal", new T.Float32BufferAttribute([...normal.array, ...position.array], 3));
+  g.setAttribute("uv", new T.Float32BufferAttribute([...uv, ...uv], 2));
   return g;
 }
 
@@ -731,7 +814,7 @@ function cast(k) {
     k.box("stoneDark", 0.9, 0.3, 0.42, 0, 0, -0.98);
     k.box("cloth", 0.34, 0.32, 0.44, 0, 0.01, -0.98);
     for (const s of [-1, 1]) {
-      k.tube("wax", 0.05, 0.2, s * 0.32, 0.3, -0.98, { seg: 6 });
+      k.tube("wax", 0.05, 0.2, s * 0.32, 0.3, -0.98, { seg: 16 });
       k.at(0.85 + s * 0.17, 0, -0.35 + (s + 1) * 0.12, -0.5, () => figure(k, "bone", "none"), 0.72);
     }
     k.at(0, 0, -0.5, 0, () => figure(k, "cloth", "warden"), 1.25);
@@ -757,15 +840,27 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   scene.fog = new T.Fog("#0b1017", 34, 78);
   const camera = new T.PerspectiveCamera(32, 1, 0.5, 160);
 
+  const grain = canvasTexture(256, 256, (g) => {
+    g.fillStyle = "#fff9f1";
+    g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 260; i++) {
+      const y = rnd(256);
+      g.strokeStyle = `rgba(114,65,29,${rnd(0.064)})`;
+      g.lineWidth = rnd(2.2, 0.4);
+      g.beginPath();
+      for (let x = 0; x <= 256; x += 8) g.lineTo(x, y + sin(x * PI / 128 + y * 0.04) * 4);
+      g.stroke();
+    }
+  });
+  grain.wrapS = grain.wrapT = 1000;
   const materials = {};
   for (const name of Object.keys(PALETTE)) {
-    materials[name] =
-      name === "iron"
-        ? new T.MeshStandardMaterial({ vertexColors: true, flatShading: true, roughness: 0.45, metalness: 0.35 })
-        : new T.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    materials[name] = name === "iron" || name === "brass"
+      ? new T.MeshStandardMaterial({ roughness: 0.4, metalness: 0.36 })
+      : new T.MeshLambertMaterial({ map: name === "wax" ? null : grain });
   }
-  materials.window = new T.MeshBasicMaterial({ vertexColors: true });
-  HEROES.forEach(([c], i) => (materials[`hero${i}`] = new T.MeshLambertMaterial({ color: c, vertexColors: true, flatShading: true })));
+  materials.window = new T.MeshBasicMaterial();
+  HEROES.forEach(([color], i) => (materials[`hero${i}`] = new T.MeshStandardMaterial({ color, map: grain, roughness: 0.39 })));
 
   const static_ = new Kit();
   town(static_);
@@ -779,11 +874,11 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     book.add("pages", extrude(outline([[0, -1.3], ...stack, [11.15, -1.3]]), 15), [0, 0, 0], [s, 1, 1]);
     book.box("leather", 11.9, 0.22, 16.2, s * 5.98, -1.54, 0);
     for (const z of [-1, 1]) {
-      book.box("iron", 1.7, 0.34, 1.7, s * 11.2, -1.6, z * 7.45);
-      book.box("iron", 0.9, 0.4, 0.9, s * 11.6, -1.62, z * 7.85, 0, PI / 4, 0);
-      book.rock("bone", 0.16, s * 11.2, -1.22, z * 7.9);
+      book.box("brass", 1.7, 0.34, 1.7, s * 11.2, -1.6, z * 7.45);
+      book.box("brass", 0.9, 0.4, 0.9, s * 11.6, -1.62, z * 7.85, 0, PI / 4, 0);
+      book.bead("bone", 0.16, s * 11.2, -1.22, z * 7.9);
     }
-    book.box("iron", 0.34, 0.36, 2.4, s * 11.86, -1.6, 0);
+    book.box("brass", 0.34, 0.36, 2.4, s * 11.86, -1.6, 0);
   }
   book.box("leather", 1.2, 0.3, 16.2, 0, -1.6, 0);
   // ribbon
@@ -809,53 +904,95 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   const edgeMat = new T.LineBasicMaterial({ transparent: true, opacity: 0.35 });
   scene.add(new T.LineSegments(edgeGeo, edgeMat));
 
-  /* land, coloured per vertex for both themes */
-  const NX = 150;
-  const NZ = 96;
-  const cells = [];
-  for (let i = 0; i < NX; i++) for (let j = 0; j < NZ; j++) {
-    const q = (a, b) => [mix(-10.6, 10.6, a / NX), mix(-6.8, 6.8, b / NZ)];
-    const [A, B, C, D] = [q(i, j), q(i + 1, j), q(i + 1, j + 1), q(i, j + 1)];
-    const cx = (A[0] + C[0]) / 2;
-    const cz = (A[1] + C[1]) / 2;
-    if (mask(cx, cz) > -0.12) cells.push([A, D, C], [A, C, B]);
-  }
-  const landPos = [];
-  const night = [];
-  const dawn = [];
-  const cA = new T.Color();
-  const cB = new T.Color();
-  for (const tri of cells) {
-    const ys = tri.map(([x, z]) => landY(x, z));
-    const cx = (tri[0][0] + tri[1][0] + tri[2][0]) / 3;
-    const cz = (tri[0][1] + tri[1][1] + tri[2][1]) / 3;
-    const steep = max(...ys) - min(...ys);
-    const road = routeDistance(cx, cz) + wobble(cx * 3, cz * 3) * 0.12;
-    const m = mask(cx, cz);
-    const j = rnd(1.12, 0.88);
-    if (road < 0.42) { cA.set("#8b7c68"); cB.set("#fff3da"); }
-    else if (steep > 0.17) { cA.set("#525a63"); cB.set("#e6dccf"); }
-    else if (m < 0.05) { cA.set("#a08a62"); cB.set("#fbe7bd"); }
-    else { cA.set(wobble(cx, cz) > 0.2 ? "#466450" : "#3b5747"); cB.set(wobble(cx, cz) > 0.2 ? "#dcebd0" : "#cfe3cb"); }
-    tri.forEach(([x, z], n) => {
-      landPos.push(x, ys[n], z);
-      night.push(cA.r * j, cA.g * j, cA.b * j);
-      dawn.push(cB.r * j, cB.g * j, cB.b * j);
-    });
-  }
+  // Concentric rings follow the same surface as the walking paths. The last
+  // rings turn down around the cut edge, exposing the two plies of the board.
   const landGeo = new T.BufferGeometry();
-  landGeo.setAttribute("position", new T.Float32BufferAttribute(landPos, 3));
-  landGeo.setAttribute("color", new T.Float32BufferAttribute(night.slice(), 3));
+  const positions = [], uv = [], indices = [], night = [], dawn = [];
+  const rings = Array.from({ length: 35 }, (_, i) => [i / 34 * 0.993, 0]);
+  rings.push([0.998, 0.01], [1, 0.036], [1, 0.042], [1, 0.12], [0.998, 0.135], [1, 0.15], [1, 0.28]);
+  const count = 144;
+  const grass = new T.Color();
+  const paper = new T.Color();
+  const path = new T.Color("#f5d39a");
+  for (const side of [-1, 1]) {
+    for (const [radius, drop] of rings) {
+      const start = positions.length / 3;
+      for (let i = 0; i < count; i++) {
+        const angle = i * 2 * PI / count;
+        const x = side * 5.35 + radius * 4.35 * cos(angle);
+        const z = radius * 6.12 * sin(angle);
+        positions.push(x, landY(x, z) - drop, z);
+        uv.push((x + 10) / 20, (6.25 - z) / 12.5);
+        const road = ease(clamp((0.68 - routeDistance(x, z)) * 2));
+        grass.set("#739b78").lerp(path, road);
+        paper.set("#c6d7a6").lerp(path, road);
+        if (drop >= 0.042) {
+          grass.set(drop === 0.135 ? "#94653c" : "#dfb57d");
+          paper.copy(grass);
+        }
+        night.push(grass.r, grass.g, grass.b);
+        dawn.push(paper.r, paper.g, paper.b);
+        if (radius > 0) {
+          const a = start + i;
+          const b = start + (i + 1) % count;
+          indices.push(a - count, b, a, a - count, b - count, b);
+        }
+      }
+    }
+  }
+  landGeo.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
+  landGeo.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+  landGeo.setAttribute("color", new T.Float32BufferAttribute(night, 3));
+  landGeo.setIndex(indices);
   landGeo.computeVertexNormals();
-  const land = new T.Mesh(landGeo, new T.MeshLambertMaterial({ vertexColors: true, flatShading: true }));
+  const board = canvasTexture(1600, 1000, (g) => {
+    g.fillStyle = "#e3ede5";
+    g.fillRect(0, 0, 1600, 1000);
+    g.translate(800, 500);
+    g.scale(80, 80);
+    for (let i = 0; i < 800; i++) {
+      const x = rnd(10, -10), z = rnd(6, -6);
+      g.fillStyle = i % 3 ? "#bcd1bd" : "#fffce7";
+      g.beginPath();
+      g.ellipse(x, z, 0.046, 0.017, rnd(PI), 0, PI * 2);
+      g.fill();
+    }
+    g.lineJoin = g.lineCap = "round";
+    g.beginPath();
+    for (const [x, z] of ROUTE) g.lineTo(x, z);
+    for (const [width, stroke] of [[0.89, "#9b785b"], [0.84, "#fff7de"], [0.034, "#b2845c"]]) {
+      if (width < 0.1) g.setLineDash([0.12, 0.11]);
+      g.strokeStyle = stroke;
+      g.lineWidth = width;
+      g.stroke();
+    }
+  });
+  const land = new T.Mesh(landGeo, new T.MeshLambertMaterial({ vertexColors: true, map: board }));
   land.receiveShadow = true;
   land.castShadow = true;
   scene.add(land);
 
-  /* river in the gutter, pouring off both ends of the book */
-  const seaGeo = new T.PlaneGeometry(2.7, 15.2, 9, 44).rotateX(-PI / 2).toNonIndexed();
-  const seaBase = seaGeo.attributes.position.array.slice();
-  const seaMat = new T.MeshStandardMaterial({ flatShading: true, roughness: 0.25, metalness: 0.1, transparent: true, opacity: 0.94 });
+  /* river in the gutter, pouring off the front of the book. It ends flush with the pages. */
+  const seaGeo = new T.PlaneGeometry(2.7, 15, 9, 44).rotateX(-PI / 2);
+  const sp = seaGeo.attributes.position;
+  for (let i = 0; i < sp.count; i++) if (abs(sp.getZ(i)) > 7.4) sp.setX(i, clamp(sp.getX(i), -LIP, LIP));
+  const seaBase = sp.array.slice();
+  seaGeo.setAttribute("color", new T.Float32BufferAttribute(new Float32Array(sp.count * 4).fill(1), 4));
+  const ripples = canvasTexture(256, 1024, (g) => {
+    g.fillStyle = "#bedbe4";
+    g.fillRect(0, 0, 256, 1024);
+    g.strokeStyle = "#ffffff";
+    g.lineWidth = 2;
+    for (let i = 0; i < 72; i++) {
+      const x = rnd(230), y = rnd(1024);
+      g.beginPath();
+      g.moveTo(x, y);
+      g.quadraticCurveTo(x + 7, y + 6, x + 14, y);
+      g.quadraticCurveTo(x + 21, y + 6, x + 28, y);
+      g.stroke();
+    }
+  });
+  const seaMat = new T.MeshLambertMaterial({ map: ripples, vertexColors: true, transparent: true, opacity: 0.94 }); // matt, or candle light stops dead at the edge
   const sea = new T.Mesh(seaGeo, seaMat);
   sea.position.y = 0.52;
   sea.receiveShadow = true;
@@ -868,37 +1005,65 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     }
   });
   fallTex.wrapS = fallTex.wrapT = 1000;
-  const fallMat = new T.MeshBasicMaterial({ map: fallTex, transparent: true, opacity: 0.5, side: T.DoubleSide, depthWrite: false });
-  const fallBack = new T.MeshLambertMaterial({ side: T.DoubleSide, transparent: true, opacity: 0.85 });
-  for (const [mat, off] of [[fallBack, 0], [fallMat, 0.03]]) {
-    const g = new T.PlaneGeometry(2.3, 2.1, 6, 6);
-    const p = g.attributes.position;
-    for (let i = 0; i < p.count; i++) p.setZ(i, ((1.05 - p.getY(i)) / 2.1) ** 0.6 * 0.5 + off);
+  const fallMat = new T.MeshBasicMaterial({ map: fallTex, vertexColors: true, transparent: true, opacity: 0.5, side: T.DoubleSide, depthWrite: false });
+  // The river's own material runs on over the edge, so no line shows between them. The water bends
+  // first and then drops, turning clearer on the way, while the white streaks fade in.
+  for (const [mat, off, top, end] of [[seaMat, 0, 1, 0.82], [fallMat, 0.03, 0, 1]]) {
+    const g = new T.PlaneGeometry(LIP * 2, 1, 8, 20);
+    const { position: p, uv, normal } = g.attributes;
+    const tint = [];
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i);
+      const u = 0.5 - p.getY(i);
+      const bend = min(1, u / 0.24) * (PI / 2);
+      const drop = max(0, u - 0.24);
+      p.setXYZ(i, x * (1 + drop * 0.12), cos(bend) * (0.34 + off) - 0.34 - drop * 2.3, sin(bend) * (0.34 + off) + drop * 0.2);
+      normal.setXYZ(i, 0, cos(bend), sin(bend));
+      if (mat === seaMat) uv.setXY(i, x / 2.7 + 0.5, 0);
+      tint.push(1, 1, 1, mix(top, end, ease(clamp(u / 0.3))));
+    }
+    g.setAttribute("color", new T.Float32BufferAttribute(tint, 4));
     const m = new T.Mesh(g, mat);
-    m.position.set(0, -0.52, 7.58);
+    m.position.set(0, 0.52, 7.5);
+    m.receiveShadow = mat === seaMat;
     scene.add(m);
   }
 
+  /* drops jumping off the rocks at the edge and off the foot of the waterfall */
+  const drops = Array.from({ length: 90 }, (_, i) => {
+    const rock = LIP_ROCKS[(i >> 1) % LIP_ROCKS.length];
+    const at = i % 2 ? [rnd(0.85, -0.85), -1.5, 8.02] : [rock[0], 0.56, rock[1] + 0.04];
+    return { at, side: rnd(0.3, -0.3), out: rnd(0.34, 0.05), up: rnd(1.5, 0.8), speed: rnd(1.9, 1.1), phase: rnd() };
+  });
+  const dropGeo = new T.BufferGeometry().setAttribute("position", new T.BufferAttribute(new Float32Array(drops.length * 3), 3));
+  const dropMat = new T.PointsMaterial({ map: glowTexture(), color: "#f2faff", size: 0.3, transparent: true, depthWrite: false });
+  const splash = (secs) => {
+    drops.forEach(({ at: [x, y, z], side, out, up, speed, phase }, i) => {
+      const t = (secs * speed + phase) % 1;
+      dropGeo.attributes.position.setXYZ(i, x + side * t, y + up * (t - t * t), z + out * t);
+    });
+    dropGeo.attributes.position.needsUpdate = true;
+  };
+  splash(0);
+  const spray = new T.Points(dropGeo, dropMat);
+  spray.frustumCulled = false;
+  scene.add(spray);
+
   /* attic roof lifts away for the last fight */
   const roofKit = new Kit();
-  for (let r = 0; r < 6; r++) {
-    const s0 = 1 - r / 6.4;
-    for (let i = 0; i < 4; i++) {
-      const a = (i * PI) / 2;
-      const span = 3.3 * s0;
-      const cols = max(1, Math.round(span / 0.6));
-      for (let c = 0; c < cols; c++) {
-        const u = ((c + 0.5) / cols - 0.5) * span;
-        roofKit.at(0, r * 0.38, 0, a, () => roofKit.box("roofBlue", span / cols + 0.02, 0.62, 0.09, u, 0, 1.62 * s0, -0.62, 0, rnd(0.03, -0.03)));
-      }
-    }
-    if (r < 5) roofKit.box("window", 2.8 * s0, 0.3, 2.8 * s0, 0, r * 0.38, 0);
+  // Hollow cap: the party remains on the grid when the roof closes again.
+  for (const s of [-1, 1]) {
+    roofKit.box("plaster", 3.08, 0.93, 0.1, 0, -0.09, s * 1.49);
+    roofKit.box("plaster", 0.1, 0.93, 3, s * 1.49, -0.09, 0);
+    gable(roofKit, "plaster", 3.08, 1.64, s * 1.5, 0.84);
+    windowAt(roofKit, 0, 0.18, s * 1.54, 0.44, 0.44);
   }
-  roofKit.tube("iron", 0.05, 0.9, 0, 2.3, 0, { seg: 5 });
-  roofKit.box("cloth", 0.5, 0.26, 0.03, 0.28, 2.85, 0);
+  roof(roofKit, "roofBlue", 3.54, 3.54, 1.64, 0.84);
+  roofKit.tube("brass", 0.05, 0.87, 0, 2.48, 0);
+  roofKit.add("cloth", extrude(outline([[0, 0], [0.72, 0.18], [0, 0.36]]), 0.05), [0, 2.94, 0]);
+  roofKit.bead("brass", 0.092, 0, 3.35, 0);
   const atticRoof = roofKit.build(materials);
   atticRoof.position.set(TOWER[0] + 0.1, ATTIC_Y + 0.05, TOWER[2]);
-  atticRoof.rotation.z = 0.04;
   scene.add(atticRoof);
 
   const attic = new Kit();
@@ -928,7 +1093,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
 
   /* dice */
   const dieGeo = d20Geometry();
-  const dieMat = new T.MeshStandardMaterial({ flatShading: true, roughness: 0.38, metalness: 0.25 });
+  const dieMat = new T.MeshStandardMaterial({ roughness: 0.38, metalness: 0.25 });
   const die = new T.Mesh(dieGeo, dieMat);
   const tableDie = new T.Mesh(dieGeo, dieMat);
   die.castShadow = tableDie.castShadow = true;
@@ -944,26 +1109,27 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   const tableKit = new Kit();
   const candles = [[-14.6, -5.2, 5.2, 0.95], [-16.6, -2.6, 3.2, 1.05], [-13.6, -8, 3.6, 0.85], [15.2, -7.2, 4.4, 1], [17.2, -5, 2.6, 1.1]];
   for (const [x, z, h, r] of candles) {
-    tableKit.tube("wax", r * 1.55, 0.18, x, -1.74, z, { top: 0.8, seg: 16 });
-    tableKit.tube("wax", r, h, x, -1.7, z, { top: 0.9, seg: 16 });
+    tableKit.tube("wax", r * 1.55, 0.18, x, -1.74, z, { top: 0.8, seg: 40 });
+    tableKit.tube("wax", r, h, x, -1.7, z, { top: 0.9, seg: 40 });
     for (let i = 0; i < 9; i++) {
       const a = (i + rnd(0.6)) * 0.7;
       const len = rnd(h * 0.62, 0.5);
-      tableKit.tube("wax", 0.2, len, x + sin(a) * r * 0.86, h - 1.72 - len, z + cos(a) * r * 0.86, { top: 0.55, seg: 6 });
-      tableKit.rock("wax", 0.2, x + sin(a) * r * 0.88, h - 1.72 - len, z + cos(a) * r * 0.88, 1.2);
+      tableKit.tube("wax", 0.2, len, x + sin(a) * r * 0.86, h - 1.72 - len, z + cos(a) * r * 0.86, { top: 0.55, seg: 16 });
+      tableKit.bead("wax", 0.2, x + sin(a) * r * 0.88, h - 1.72 - len, z + cos(a) * r * 0.88, 1.2);
     }
     tableKit.tube("dark", 0.06, 0.4, x, h - 1.72, z, { seg: 4 });
   }
   tableKit.at(16.2, -1.72, 1.2, 0.3, () => {
-    tableKit.tube("iron", 1.15, 1.5, 0, 0, 0, { top: 0.86, seg: 6 });
-    tableKit.tube("dark", 0.7, 0.06, 0, 1.62, 0, { seg: 8 });
-    tableKit.tube("iron", 0.72, 0.5, 0, 1.3, 0, { seg: 8 });
-    tableKit.box("bone", 0.1, 7.4, 0.1, 0.3, 1.2, 0, 0, 0, -0.42);
-    for (let i = 0; i < 15; i++) {
-      const y = 2.7 + i * 0.38;
-      const len = 1.25 * sin(((i + 2.6) / 18) * PI);
-      for (const s of [-1, 1]) tableKit.box("bone", 0.32, len, 0.05, 0.3 + y * 0.43 - 0.5, y, 0, 0, 0, -0.42 - s * 0.95);
-    }
+    tableKit.add("iron", turned([[0, 0], [0.88, 0], [1.04, 0.1], [1.09, 0.27], [0.96, 1.02],
+      [0.84, 1.2], [0.63, 1.34], [0.63, 1.6], [0.75, 1.65], [0.75, 1.78], [0.57, 1.8], [0.54, 1.66]], 40), [0, 0, 0]);
+    tableKit.tube("dark", 0.56, 0.05, 0, 1.62, 0);
+    tableKit.tube("brass", 0.67, 0.09, 0, 1.44, 0);
+    const quill = new T.Shape();
+    quill.moveTo(0, 0);
+    quill.bezierCurveTo(-0.9, 1.1, -0.94, 4, 0.18, 5.9);
+    quill.bezierCurveTo(1.1, 3, 0.78, 0.8, 0, 0);
+    tableKit.add("bone", extrude(quill, 0.085), [0.98, 2.84, 0], [1, 1, 1], [0, 0, -0.42]);
+    tableKit.box("core", 0.082, 7.34, 0.12, 0.3, 1.32, 0, 0, 0, -0.42);
   });
   // Own copies of the materials, because the table fades in while the town is already lit.
   const props = {};
@@ -1004,7 +1170,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     flames.push(f);
   };
   const core = new T.MeshBasicMaterial({ color: "#fff0c0", transparent: true });
-  const tongue = new T.IcosahedronGeometry(1, 3);
+  const tongue = bead.clone();
   const tp = tongue.attributes.position;
   for (let i = 0; i < tp.count; i++) {
     const y = tp.getY(i);
@@ -1025,7 +1191,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   const passY = landY(-6.75, -2.1);
   flame(scene, -7.47, passY + 1.1, -1.4, 1.5, "#ff7a2c", 10, 6);
   flame(scene, -6.03, passY + 1.1, -1.4, 1.5, "#ff7a2c");
-  flame(scene, -1.9, 1.82, -0.06, 1.4, "#ff8c35", 10, 6);
+  flame(scene, -2.4, 1.82, -0.06, 1.4, "#ff8c35", 10, 6);
   flame(scene, 1.9, 1.82, -0.06, 1.4, "#ff8c35");
   flame(scene, cx, ATTIC_Y + 0.75, TOWER[2] - 0.9, 2.4, "#ff6a3a", 9, 5);
   flame(scene, 2.4, 1.6, 3.2, 1.4, "#ffb45a");
@@ -1055,7 +1221,6 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
   scene.add(motes);
 
   /* clouds */
-  const puff = new T.IcosahedronGeometry(1, 2);
   const cloudMat = new T.MeshLambertMaterial({ color: "#f4f7ff", emissive: "#eab6c8", emissiveIntensity: 0.24 });
   const puffs = [];
   const cumulus = (x, y, z, s, n) => {
@@ -1066,37 +1231,40 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
       puffs.push([x + u * 5.5 * s, y + tall * rnd(3, 0.4) * s, z + v * 3 * s, (0.7 + tall * rnd(1.4, 0.7)) * s]);
     }
   };
-  for (let i = 0; i < 90; i++) {
+  const floorClouds = 90;
+  for (let i = 0; i < floorClouds; i++) {
     const r = 6 + 9.2 * Math.sqrt(i);
     cumulus(sin(i * 2.4) * r, -19 - rnd(3), cos(i * 2.4) * r - 12, 1.9 + r / 70, 9);
   }
   for (const [x, y, z, s] of [[6, -6, -22, 1.4], [24, -5, -15, 1.3], [38, -4, -28, 1.8], [-42, -3, -30, 1.9], [-8, -2, -44, 2], [22, -1, -50, 2.2]]) {
     cumulus(x, y, z, s, 15);
   }
-  const clouds = new T.InstancedMesh(puff, cloudMat, puffs.length);
+  // The few clouds beside the book are seen up close, so only they get a finer shape.
+  const clouds = new T.Group();
   const cm = new T.Matrix4();
-  puffs.forEach(([x, y, z, s], i) => clouds.setMatrixAt(i, cm.makeScale(s * 1.12, s * 0.88, s).setPosition(x, y, z)));
-  clouds.frustumCulled = false;
+  for (const [shape, list] of [[bead, puffs.slice(0, floorClouds * 9)], [ball(14, 28), puffs.slice(floorClouds * 9)]]) {
+    const mesh = new T.InstancedMesh(shape, cloudMat, list.length);
+    list.forEach(([x, y, z, s], i) => mesh.setMatrixAt(i, cm.makeScale(s * 1.12, s * 0.88, s).setPosition(x, y, z)));
+    mesh.frustumCulled = false;
+    clouds.add(mesh);
+  }
   scene.add(clouds);
 
   /* wings */
   const featherGeo = (() => {
-    const p = [];
+    const p = [], indices = [];
     const rib = [[0, 0.05], [0.1, 0.14], [0.5, 0.19], [0.82, 0.18], [0.94, 0.12], [1, 0]];
-    for (let i = 1; i < rib.length; i++) {
-      const [a, wa] = rib[i - 1];
-      const [b, wb] = rib[i];
-      const y = (t) => 0.05 * sin(t * PI) + 0.03;
-      for (const s of [-1, 1]) {
-        const v = [[0, y(a), a], [s * wa, 0, a], [s * wb, 0, b], [0, y(a), a], [s * wb, 0, b], [0, y(b), b]];
-        (s > 0 ? v : v.reverse()).forEach((q) => p.push(...q));
-      }
+    for (const [z, width] of rib) {
+      const i = p.length / 3;
+      p.push(-width, 0, z, 0, 0.05 * sin(z * PI) + 0.03, z, width, 0, z);
+      if (i) for (const a of [i, i + 1]) indices.push(a - 3, a, a + 1, a - 3, a + 1, a - 2);
     }
     const g = new T.BufferGeometry().setAttribute("position", new T.Float32BufferAttribute(p, 3));
+    g.setIndex(indices);
     g.computeVertexNormals();
     return g;
   })();
-  const featherMat = new T.MeshLambertMaterial({ color: "#ffffff", emissive: "#ffe6c8", emissiveIntensity: 0.34, flatShading: true, side: T.DoubleSide });
+  const featherMat = new T.MeshLambertMaterial({ color: "#ffffff", emissive: "#ffe6c8", emissiveIntensity: 0.34, side: T.DoubleSide });
   // count, length, width, layer, colour: from flight feathers down to the small coverts on top
   const ROWS = [[17, 8.4, 5.4, 0, "#c3d4f6"], [15, 5.9, 4.9, 1, "#e8eefc"], [14, 3.9, 4.2, 2, "#fff0cd"], [13, 2.3, 3.6, 3, "#ffd27d"]];
   const featherCount = ROWS.reduce((n, r) => n + r[0], 0);
@@ -1195,7 +1363,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     for (const [m, a, b] of colours) m.color.lerpColors(a, b, t);
     pageMat.color.lerpColors(...pairs.page, t).multiplyScalar(1 + t * 0.35);
     seaMat.color.lerpColors(...pairs.sea, t);
-    fallBack.color.copy(seaMat.color);
+    dropMat.opacity = mix(0.75, 1, t);
     scene.fog.color.lerpColors(...pairs.fog, t);
     hemi.color.lerpColors(...pairs.sky, t);
     hemi.groundColor.lerpColors(...pairs.ground, t);
@@ -1328,14 +1496,16 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
         if (motePos[o + 1] > 11) motePos[o + 1] = -2;
       }
       moteGeo.attributes.position.needsUpdate = true;
-      const sp = seaGeo.attributes.position;
       for (let n = 0; n < sp.count; n++) {
         const x = seaBase[n * 3];
         const z = seaBase[n * 3 + 2];
-        sp.array[n * 3 + 1] = sin(z * 2.1 - secs * 2.2 + x) * 0.04 + sin(x * 4 + secs * 1.4) * 0.025;
+        const calmEnd = min(1, 7.5 - abs(z)) ** 2; // meets the waterfall without a gap
+        sp.array[n * 3 + 1] = (sin(z * 2.1 - secs * 2.2 + x) * 0.04 + sin(x * 4 + secs * 1.4) * 0.025) * calmEnd;
       }
       sp.needsUpdate = true;
+      seaGeo.computeVertexNormals();
       fallTex.offset.y = secs * 0.9;
+      splash(secs);
       clouds.position.x = sin(secs * 0.05) * 3;
     }
     const t = ease(dawnAt);
