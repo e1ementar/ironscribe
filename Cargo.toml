@@ -58,7 +58,7 @@ teloxide = { version = "0.17", default-features = false, features = [
     "macros",
     "throttle",
 ] }
-tg-raw = { version = "0.3.0", git = "https://github.com/websanya/tg-raw.git", tag = "v0.3.0", features = ["throttle", "rich"] }
+tg-raw = { version = "0.4.0", git = "https://github.com/websanya/tg-raw.git", tag = "v0.4.0", features = ["throttle", "rich"] }
 
 # Crypto & Secrets
 chacha20poly1305 = "0.11"
