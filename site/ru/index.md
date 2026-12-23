@@ -33,7 +33,7 @@
 1. Создайте бота через @BotFather. Оставьте режим Group Privacy включенным.
 2. Выберите модель с поддержкой tool calling. Получите API-ключ в OpenRouter, Google AI Studio или OpenAI.
 3. Скопируйте `.env.example` в `.env`. Укажите токен бота, адрес API, ключ и название модели. Если у вас не OpenRouter, очистите `LLM_MODEL_ROUTER`. Затем запустите бота.
-4. Добавьте бота в группу. Чтобы сыграть в это приключение, отправьте `/new_oneshot старт`.
+4. Добавьте бота в группу. Отправьте `/new_oneshot` и тему, чтобы получить свою историю, или `/new_oneshot старт`, чтобы сыграть в эту.
 
 ```bash
 git clone https://github.com/websanya/ironscribe.git

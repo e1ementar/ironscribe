@@ -33,7 +33,7 @@ When you generate an adventure, choose Classic, Grim or Brutal. Darker modes rai
 1. Create a bot with @BotFather. Leave Group Privacy on.
 2. Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.
 3. Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name. Clear `LLM_MODEL_ROUTER` unless you use OpenRouter. Then start the bot.
-4. Add the bot to your group. Send `/new_oneshot starter` to play this adventure.
+4. Add the bot to your group. Send `/new_oneshot` and a theme for your own story, or `/new_oneshot starter` to play this one.
 
 ```bash
 git clone https://github.com/websanya/ironscribe.git
