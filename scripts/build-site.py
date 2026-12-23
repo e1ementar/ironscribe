@@ -727,7 +727,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 ## Documentation
 
-- [Project page (English)]({BASE_URL}/): Overview, turn loop, battlemap preview, and Docker setup.
+- [Project page (English)]({BASE_URL}/): Overview, a sample game told as a group chat, and Docker setup.
 - [Project page (Russian)]({BASE_URL}/ru/): Russian overview, commands, and Docker setup.
 - [English Markdown mirror]({BASE_URL}/index.md): Plain Markdown mirror of the English landing page.
 - [Russian Markdown mirror]({BASE_URL}/ru/index.md): Plain Markdown mirror of the Russian landing page.
