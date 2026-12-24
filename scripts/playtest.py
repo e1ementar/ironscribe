@@ -75,8 +75,22 @@ def local_settings():
         for line in source.read_text(encoding="utf-8-sig").splitlines():
             key, _, value = line.strip().removeprefix("export ").partition("=")
             if key.strip() in allowed:
+                cleaned = []
+                quote = ""
+                for index, char in enumerate(value):
+                    if quote:
+                        cleaned.append(char)
+                        if char == quote:
+                            quote = ""
+                    elif char in "\"'":
+                        quote = char
+                        cleaned.append(char)
+                    elif char == "#" and index > 0 and value[index - 1].isspace():
+                        break
+                    else:
+                        cleaned.append(char)
                 try:
-                    settings[key.strip()] = " ".join(shlex.split(value, comments=True))
+                    settings[key.strip()] = " ".join(shlex.split("".join(cleaned), comments=False))
                 except ValueError:
                     raise ValueError(f"Некорректное значение {key.strip()} в .env.dev") from None
     for key in ("LLM_API_KEY", "LLM_BASE_URL"):
@@ -112,30 +126,59 @@ def run_mode(driver, directory, args, mode, settings):
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith(("LLM_", "TELEGRAM_", "DATABASE_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))}
     log = directory / "progress.jsonl"
-    failure = None
-    with log.open("wb") as stream:
-        try:
-            result = subprocess.run(
-                [driver], cwd=directory, env={**env, **settings}, input=json.dumps(options).encode(),
-                stdout=stream, stderr=subprocess.DEVNULL, timeout=args.timeout, check=False,
-            )
-            if result.returncode:
-                failure = f"Движок завершился с кодом {result.returncode}."
-        except subprocess.TimeoutExpired:
-            failure = f"Превышен лимит времени ({args.timeout} с)."
-        except OSError:
-            failure = "Не удалось запустить программу плейтеста."
+    stderr_path = directory / "driver.stderr"
     redact = [settings[key] for key in ("LLM_API_KEY", "LLM_BASE_URL", "HTTP_PROXY") if settings.get(key)]
-    entries = []
-    for line in log.read_text(encoding="utf-8", errors="replace").split("\n"):
-        try:
+    failure = None
+    try:
+        with log.open("wb") as stream, stderr_path.open("wb") as errstream:
+            try:
+                result = subprocess.run(
+                    [driver], cwd=directory, env={**env, **settings}, input=json.dumps(options).encode(),
+                    stdout=stream, stderr=errstream, timeout=args.timeout, check=False,
+                )
+                if result.returncode:
+                    failure = f"Движок завершился с кодом {result.returncode}."
+            except subprocess.TimeoutExpired:
+                failure = f"Превышен лимит времени ({args.timeout} с)."
+            except OSError:
+                failure = "Не удалось запустить программу плейтеста."
+    finally:
+        if failure:
+            raw_stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
             for value in redact:
-                line = line.replace(json.dumps(value, ensure_ascii=False)[1:-1], "[скрыто]")
-            entries.append(json.loads(line))
+                raw_stderr = raw_stderr.replace(value, "[скрыто]")
+                raw_stderr = raw_stderr.replace(
+                    json.dumps(value, ensure_ascii=False)[1:-1], "[скрыто]"
+                )
+            tail = raw_stderr[-4000:]
+            if tail.strip():
+                failure = f"{failure}\n{tail}"
+        stderr_path.unlink(missing_ok=True)
+    def redact_value(value):
+        if isinstance(value, str):
+            for secret in redact:
+                value = value.replace(secret, "[скрыто]")
+                value = value.replace(json.dumps(secret, ensure_ascii=False)[1:-1], "[скрыто]")
+        elif isinstance(value, list):
+            value = [redact_value(item) for item in value]
+        elif isinstance(value, dict):
+            value = {key: redact_value(item) for key, item in value.items()}
+        return value
+
+    entries = []
+    dropped = 0
+    for line in log.read_text(encoding="utf-8", errors="replace").split("\n"):
+        if not line.strip():
+            continue
+        try:
+            entries.append(redact_value(json.loads(line)))
         except json.JSONDecodeError:
-            continue  # The final line may have been interrupted by the timeout.
-    error = next((entry["text"] for entry in reversed(entries) if entry["kind"] == "error"), failure)
+            dropped += 1  # The final line may have been interrupted by the timeout.
     finish = next((entry for entry in reversed(entries) if entry["kind"] == "finish"), None)
+    error = next((entry["text"] for entry in reversed(entries) if entry["kind"] == "error"), failure)
+    if dropped and (finish is None or failure is not None):
+        note = f"Потеряно строк лога: {dropped}."
+        error = f"{error}\n{note}" if error else note
     if not finish and not error:
         error = "Кампания остановилась без финала."
     data = {"version": 1, "config": {**options, "window": args.window, "scenario": args.scenario},
@@ -190,8 +233,16 @@ def entry_text(entry):
         changes = [*entry["rolls"], *entry["changes"]]
         if entry["next_act"]:
             changes.append(f"Переход в акт {entry['next_act']}")
-        return "\n".join(filter(None, [entry["text"], *changes, f"Следующая сцена — {entry['next_scene']}"]))
+        return "\n".join(filter(None, [entry["text"], *changes, f"Следующая сцена: {entry['next_scene']}"]))
     return entry.get("text", "")
+
+
+def escape_md(text):
+    text = text.replace("\\", "\\\\")
+    text = escape(text, quote=False)
+    for char in ("[", "]", "(", ")"):
+        text = text.replace(char, "\\" + char)
+    return text
 
 
 def render_run(directory, data):
@@ -211,20 +262,20 @@ def render_run(directory, data):
             title = f"Акт {entry['act']} · ход {step} · {entry['scene']}"
             nav.append(f'<li><a href="#step-{step}">{escape(title)}</a></li>')
             timeline.append(f'</section><section id="step-{step}"><h2>{escape(title)}</h2><p>{escape(entry["intro"])}</p>')
-            markdown.extend((f"## {title}", entry["intro"]))
+            markdown.extend((f"## {escape_md(title)}", escape_md(entry["intro"])))
         elif kind == "image":
             asset = (directory / entry["path"]).resolve()
             if asset.is_relative_to(directory.resolve() / "assets") and asset.is_file() and asset.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
                 path = asset.relative_to(directory.resolve()).as_posix()
                 caption = entry["text"]
                 timeline.append(f'<figure><img src="{escape(path)}" alt="{escape(caption)}"><figcaption>{escape(caption)}</figcaption></figure>')
-                markdown.append(f"![{caption}]({path})")
+                markdown.append(f"![{escape_md(caption)}]({path})")
         else:
             label = " · ".join(filter(None, (LABELS[kind], entry.get("hero"))))
             detail = entry_text(entry)
             if detail:
                 timeline.append(f"<article><strong>{escape(label)}</strong><p>{escape(detail)}</p></article>")
-                markdown.append(f"**{label}**\n\n{escape(detail, quote=False)}")
+                markdown.append(f"**{escape_md(label)}**\n\n{escape_md(detail)}")
     if nav:
         html.append("<nav aria-label='Ходы'><ul>" + "".join(nav) + "</ul></nav>")
     (directory / "report.html").write_text(document(mode, "".join(html + timeline + ["</section>"])), encoding="utf-8")
@@ -250,6 +301,9 @@ def render_batch(directory):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args()
     if args.render:
         render_batch(args.render)

@@ -26,7 +26,12 @@ class Fixture(BaseHTTPRequestHandler):
         message = {"role": "assistant", "content": "Герои идут дальше. <script>test</script>"}
         call = None
         if self.headers.get("Authorization") == "Bearer reject-fixture":
-            self.send_error(401)
+            body = json.dumps({"error": {"message": f"Fixture отклонила запрос: {self.headers.get('Authorization')}"}}).encode()
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if last["role"] == "tool":
             pass
@@ -61,6 +66,8 @@ class Fixture(BaseHTTPRequestHandler):
 
 class PlaytestCli(unittest.TestCase):
     def test_campaigns_and_reports(self):
+        smoke = Path(__file__).with_name("smoke-llm.sh").read_text(encoding="utf-8")
+        self.assertIn("python3", smoke)
         main = runpy.run_path(str(PLAYTEST))["main"]
         namespace = main.__globals__
         driver = namespace["build_driver"]()
@@ -85,9 +92,15 @@ class PlaytestCli(unittest.TestCase):
                     run = json.loads((folder / "run.json").read_text(encoding="utf-8"))
                     finish, = (entry for entry in run["entries"] if entry["kind"] == "finish")
                     self.assertEqual((finish["outcome"], finish["act"]), ("victory", acts))
+                    next_acts = [entry["next_act"] for entry in run["entries"]
+                                 if entry["kind"] == "resolution" and entry.get("next_act")]
+                    self.assertEqual(next_acts, list(range(2, acts + 1)))
                     html = (folder / "report.html").read_text(encoding="utf-8")
                     self.assertIn("&lt;script&gt;", html)
                     self.assertNotIn("<script>", html)
+                    markdown = (folder / "report.md").read_text(encoding="utf-8")
+                    self.assertIn("&lt;script&gt;", markdown)
+                    self.assertNotIn("<script>", markdown)
                     self.assertTrue((folder / "assets/tavern.png").read_bytes().startswith(b"\x89PNG"))
                 run_mode = namespace["run_mode"]
 
@@ -104,8 +117,14 @@ class PlaytestCli(unittest.TestCase):
                 partial, = (path for path in batch.parent.iterdir() if path != batch)
                 report = json.loads((partial / "oneshot/run.json").read_text(encoding="utf-8"))
                 self.assertTrue(report["error"])
+                self.assertTrue(
+                    "[REDACTED]" in report["error"] or "[скрыто]" in report["error"],
+                    report["error"],
+                )
                 self.assertTrue(any(entry["kind"] == "window" for entry in report["entries"]))
                 self.assertNotIn("reject-fixture", json.dumps(report))
+                self.assertNotIn("reject-fixture", (partial / "oneshot/report.html").read_text(encoding="utf-8"))
+                self.assertNotIn("reject-fixture", (partial / "oneshot/report.md").read_text(encoding="utf-8"))
                 self.assertTrue((partial / "index.html").is_file())
                 other = json.loads((partial / "evening/run.json").read_text(encoding="utf-8"))
                 self.assertIsNone(other["error"])
