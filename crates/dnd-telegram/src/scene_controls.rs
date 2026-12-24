@@ -5,6 +5,8 @@
 //! callbacks immediately without awaiting the LLM, and isolates private menus and
 //! author-only slot editing/cancellation.
 
+pub(crate) mod published;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -337,6 +339,9 @@ pub(crate) async fn handle_scene_callback(
     data: &str,
     user: UserId,
 ) {
+    if published::handle_callback(bot, q, ctx, data, user).await {
+        return;
+    }
     let Some(msg) = q.message.as_ref() else {
         let _ = observe_tg(
             &ctx.metrics,

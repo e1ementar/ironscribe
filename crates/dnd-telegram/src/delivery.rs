@@ -66,10 +66,21 @@ pub(crate) async fn send_started_oneshot(
     now: u64,
 ) -> ResponseResult<()> {
     let expires_at = callback_expiry_for_window(window, now);
-    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
+    let mut keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
         Ok(keyboard) => keyboard,
         Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
     };
+    let chars = ctx
+        .coordinator
+        .storage
+        .list_characters(&campaign.id)
+        .await
+        .unwrap_or_default();
+    if let Some(actions) =
+        crate::scene_controls::published::publish_keyboard(ctx, window, &chars).await
+    {
+        keyboard.inline_keyboard.extend(actions.inline_keyboard);
+    }
     if is_short_delivery_active(ctx, target.chat_id.0).await {
         let player_intro = ctx
             .coordinator
@@ -98,32 +109,8 @@ pub(crate) async fn send_started_oneshot(
             Some(&campaign.id.0),
             &detail,
         );
-        let mut combined_keyboard = keyboard;
-        if window.status == dnd_domain::window::WindowStatus::Open
-            && window.kind == dnd_domain::window::WindowKind::Action
-        {
-            let w_hash = crate::scene_controls::window_short_hash(&window.id.0);
-            if combined_keyboard.inline_keyboard.len() < 3 {
-                combined_keyboard.inline_keyboard.push(vec![
-                    InlineKeyboardButton::callback(
-                        "Свой ход ↩",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_FREE),
-                    ),
-                    InlineKeyboardButton::callback(
-                        "Еще",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_MORE),
-                    ),
-                ]);
-            }
-        }
-        let sent = send_text_html(
-            bot,
-            &ctx.metrics,
-            target,
-            &post.main_html,
-            Some(combined_keyboard),
-        )
-        .await?;
+        let sent =
+            send_text_html(bot, &ctx.metrics, target, &post.main_html, Some(keyboard)).await?;
         record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
             .await;
         return Ok(());
@@ -141,9 +128,7 @@ pub(crate) async fn send_started_oneshot(
         blocks.extend(render_dm_html_chunks(&seed, TELEGRAM_MAX_UTF16 - 128));
         blocks.push("\n<b>Что делаете?</b>".to_owned());
     }
-    if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
-        && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
-    {
+    if let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner) {
         blocks.push(format!("\n{}", format_hero_card(owner_hero)));
     }
     let hint = if is_private {
@@ -267,6 +252,23 @@ pub(crate) async fn send_resolution_parts(
         .await;
     }
     let chunks = format_resolution_chunks(res, is_private);
+    let action_keyboard = if start_part == 0
+        && !res.is_campaign_finished
+        && let Some(next) = &res.next_window
+        && next.kind == WindowKind::Action
+        && res
+            .post_decision
+            .as_ref()
+            .is_none_or(|d| d.allows_action_keyboard)
+    {
+        let chars = storage
+            .list_characters(&next.campaign_id)
+            .await
+            .unwrap_or_default();
+        crate::scene_controls::published::publish_keyboard(ctx, next, &chars).await
+    } else {
+        None
+    };
     let mut recorded_prompt = false;
 
     for (idx, chunk) in chunks.iter().enumerate() {
@@ -280,12 +282,13 @@ pub(crate) async fn send_resolution_parts(
             }
             continue;
         }
-        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, None).await {
+        let keyboard = (idx == 0).then(|| action_keyboard.clone()).flatten();
+        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, keyboard.clone()).await {
             Ok(msg) => msg,
             Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
                 let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
                 target.chat_id = new_id;
-                send_text_html(bot, &ctx.metrics, target, chunk, None).await?
+                send_text_html(bot, &ctx.metrics, target, chunk, keyboard).await?
             }
             Err(err) => return Err(err),
         };
@@ -473,11 +476,9 @@ pub(crate) async fn send_short_resolution_parts(
                 .await
                 .unwrap_or_default();
             if let Some(scene_kb) =
-                crate::scene_controls::build_shared_scene_keyboard_from_state(next, &chars, false)
+                crate::scene_controls::published::publish_keyboard(ctx, next, &chars).await
             {
-                let reserve_details = usize::from(res.turn_record_id.is_some());
-                let max_scene_rows = 3usize.saturating_sub(rows.len() + reserve_details);
-                rows.extend(scene_kb.inline_keyboard.into_iter().take(max_scene_rows));
+                rows.extend(scene_kb.inline_keyboard);
             }
         }
         if let Some(rec_id) = res.turn_record_id.as_deref() {
