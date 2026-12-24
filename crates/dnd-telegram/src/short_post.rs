@@ -106,6 +106,16 @@ pub struct RenderedShortPost {
     pub visible_chars: usize,
 }
 
+impl RenderedShortPost {
+    pub(crate) fn opening_caption(&self) -> Option<&str> {
+        (self.kind == ShortPostKind::Start
+            && self.prose_words <= self.kind.prose_word_budget()
+            && self.visible_chars <= self.kind.visible_char_budget()
+            && decode_visible_text(&self.main_html).encode_utf16().count() <= 1024)
+            .then_some(self.main_html.as_str())
+    }
+}
+
 /// Count prose words containing at least one alphanumeric letter/digit.
 #[must_use]
 pub fn count_prose_words(text: &str) -> usize {
