@@ -127,6 +127,7 @@ async fn send_short_start(
             &post,
             combined_keyboard,
             &player_intro,
+            window,
         )
         .await;
     }

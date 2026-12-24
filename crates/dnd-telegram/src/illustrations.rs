@@ -44,9 +44,19 @@ impl Cover {
     // Only the reviewed, observable introduction reaches the selector.
     fn for_opening(public_intro: &str) -> Self {
         let intro = public_intro.to_lowercase();
-        if intro.contains("за окном ливень. у камина")
-            || ((intro.contains("порт") || intro.contains("гаван"))
-                && (intro.contains("таверн") || intro.contains("трактир")))
+        let has_harbor_word = intro
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                matches!(word, "порт" | "порта" | "порту" | "портом" | "порте")
+                    || word.starts_with("портов")
+                    || word.starts_with("гаван")
+            });
+        let has_venue_word = intro
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| word.starts_with("таверн") || word.starts_with("трактир"));
+        if intro.contains("за окном ливень. у камина") || (has_harbor_word && has_venue_word)
         {
             Self::HarborTavern
         } else {
@@ -136,6 +146,7 @@ pub(crate) async fn decorate_opening(
     post: &RenderedShortPost,
     keyboard: InlineKeyboardMarkup,
     public_intro: &str,
+    window: &dnd_domain::window::ActionWindow,
 ) {
     if !ctx.opening_covers.chats.contains(&sent.chat.id.0) {
         return;
@@ -147,6 +158,28 @@ pub(crate) async fn decorate_opening(
         return;
     };
     let cover = Cover::for_opening(public_intro);
+    match ctx
+        .coordinator
+        .storage
+        .get_open_window(&window.campaign_id)
+        .await
+    {
+        Err(_) => {
+            tracing::warn!(
+                outcome = "storage_error",
+                "opening cover window lookup failed"
+            );
+            return;
+        }
+        Ok(active)
+            if !active.as_ref().is_some_and(|a| {
+                a.id == window.id && a.status == dnd_domain::window::WindowStatus::Open
+            }) =>
+        {
+            return;
+        }
+        Ok(_) => {}
+    }
     let outcome = ctx
         .opening_covers
         .apply(bot_id.0, cover, |file| {
@@ -170,6 +203,30 @@ pub(crate) async fn decorate_opening(
             "opening cover was not applied"
         );
     }
+    if matches!(outcome, CoverOutcome::Applied | CoverOutcome::Timeout) {
+        match ctx
+            .coordinator
+            .storage
+            .get_open_window(&window.campaign_id)
+            .await
+        {
+            Err(_) => {
+                tracing::warn!(
+                    outcome = "storage_error",
+                    "opening cover window recheck failed"
+                );
+            }
+            Ok(active)
+                if !active.as_ref().is_some_and(|a| {
+                    a.id == window.id && a.status == dnd_domain::window::WindowStatus::Open
+                }) =>
+            {
+                crate::cleanup::clear_inline_buttons(bot, &ctx.metrics, sent.chat.id, sent.id)
+                    .await;
+            }
+            Ok(_) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +242,14 @@ mod tests {
         assert_eq!(Cover::for_opening(intro), Cover::HarborTavern);
         assert_eq!(
             Cover::for_opening("На перевале сильный ветер."),
+            Cover::FantasyRoad
+        );
+        assert_eq!(
+            Cover::for_opening("В таверне висит портрет."),
+            Cover::FantasyRoad
+        );
+        assert_eq!(
+            Cover::for_opening("В трактире открылся портал."),
             Cover::FantasyRoad
         );
         let mut post = render_short_start("Гавань & мост", intro, 1_000, false);
@@ -265,6 +330,13 @@ mod tests {
             assert!(bytes.starts_with(&[0xFF, 0xD8]));
             assert!(bytes.ends_with(&[0xFF, 0xD9]));
             assert!(bytes.len() < 500_000);
+            assert!(!bytes.windows(6).any(|w| w == b"Exif\0\0"));
+            assert!(
+                !bytes
+                    .windows(b"http://ns.adobe.com/xap".len())
+                    .any(|w| w == b"http://ns.adobe.com/xap")
+            );
+            assert!(!bytes.windows(4).any(|w| w == b"jumb"));
         }
     }
 }
