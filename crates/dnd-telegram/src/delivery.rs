@@ -479,6 +479,8 @@ pub(crate) async fn send_short_resolution_parts(
     );
 
     let mut main_sent_id: Option<MessageId> = None;
+    let mut sent_main: Option<Message> = None;
+    let mut kb_for_cover: Option<InlineKeyboardMarkup> = None;
     if start_part == 0 {
         let mut rows = Vec::new();
         if !res.is_campaign_finished
@@ -543,18 +545,40 @@ pub(crate) async fn send_short_resolution_parts(
                 Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
                     let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
                     target.chat_id = new_id;
-                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb).await?
+                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb.clone()).await?
                 }
                 Err(err) => return Err(err),
             };
         main_sent_id = Some(sent.id);
-        if let Some(id) = delivery_id
-            && let Err(err) = storage.mark_delivery_progress(id, 1).await
-        {
-            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(1) failed");
-        }
+        let first_part_recorded = if let Some(id) = delivery_id {
+            match storage.mark_first_delivery_part(id).await {
+                Ok(recorded) => {
+                    if !recorded {
+                        tracing::warn!(
+                            delivery_id = id,
+                            outcome = "cas_lost",
+                            "mark_first_delivery_part returned false after initial send"
+                        );
+                    }
+                    recorded
+                }
+                Err(err) => {
+                    tracing::warn!(delivery_id = id, error = %err, "mark_first_delivery_part failed");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if let Some(next) = res.next_window.as_ref() {
             record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+        if first_part_recorded
+            && !is_private
+            && let Some(keyboard) = kb
+        {
+            sent_main = Some(sent);
+            kb_for_cover = Some(keyboard);
         }
     }
 
@@ -583,6 +607,11 @@ pub(crate) async fn send_short_resolution_parts(
         {
             record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
         }
+    }
+
+    if let (Some(sent_main), Some(kb_for_cover)) = (sent_main, kb_for_cover) {
+        crate::illustrations::decorate_scene_entry(ctx, bot, &sent_main, &post, kb_for_cover, res)
+            .await;
     }
 
     let side_effect_boundary = if post.journal_html.is_some() { 2 } else { 1 };

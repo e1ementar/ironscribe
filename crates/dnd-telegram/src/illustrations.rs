@@ -1,10 +1,12 @@
-//! Reviewed local covers for the compact opening post.
+//! Reviewed local illustrations for compact opening and scene-entry posts.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use dnd_domain::window::WindowStatus;
+use dnd_engine::WindowResolution;
 use teloxide::prelude::*;
 use teloxide::types::{
     FileId, InlineKeyboardMarkup, InputFile, InputMedia, InputMediaPhoto, ParseMode,
@@ -38,6 +40,7 @@ impl CoverOutcome {
 enum Cover {
     HarborTavern,
     FantasyRoad,
+    StoneArch,
 }
 
 impl Cover {
@@ -64,6 +67,142 @@ impl Cover {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn for_scene_intro(public_intro: &str) -> Option<Self> {
+        fn is_arch(t: &str) -> bool {
+            matches!(
+                t,
+                "арка"
+                    | "арки"
+                    | "арке"
+                    | "арку"
+                    | "аркой"
+                    | "аркою"
+                    | "арок"
+                    | "аркам"
+                    | "арками"
+                    | "арках"
+            ) || t.starts_with("ароч")
+        }
+        fn is_fork(t: &str) -> bool {
+            t.starts_with("развилк")
+        }
+        fn is_dark(t: &str) -> bool {
+            matches!(
+                t,
+                "темный"
+                    | "темного"
+                    | "темному"
+                    | "темным"
+                    | "темном"
+                    | "темная"
+                    | "темной"
+                    | "темную"
+                    | "темное"
+                    | "темные"
+                    | "темных"
+                    | "темными"
+            )
+        }
+        fn is_passage(t: &str) -> bool {
+            matches!(
+                t,
+                "ход"
+                    | "хода"
+                    | "ходу"
+                    | "ходом"
+                    | "ходе"
+                    | "ходы"
+                    | "проход"
+                    | "прохода"
+                    | "проходу"
+                    | "проходом"
+                    | "проходе"
+                    | "проходы"
+            )
+        }
+        fn is_bridge(t: &str) -> bool {
+            matches!(
+                t,
+                "мост"
+                    | "моста"
+                    | "мосту"
+                    | "мостом"
+                    | "мосте"
+                    | "мосты"
+                    | "мостик"
+                    | "мостика"
+                    | "мостику"
+                    | "мостиком"
+                    | "мостике"
+            )
+        }
+        fn is_left(t: &str) -> bool {
+            matches!(t, "слева" | "налево" | "влево") || t.starts_with("лев")
+        }
+        fn is_right(t: &str) -> bool {
+            matches!(t, "справа" | "направо" | "вправо") || t.starts_with("прав")
+        }
+        fn token_words(s: &str) -> Vec<&str> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect()
+        }
+        let intro: String = public_intro
+            .to_lowercase()
+            .replace('\u{0451}', "е")
+            .chars()
+            .filter(|c| *c != '\u{0308}')
+            .collect();
+        let tokens = token_words(&intro);
+        if !tokens.iter().any(|t| is_arch(t))
+            || !tokens.iter().any(|t| is_fork(t))
+            || !tokens.iter().any(|t| is_dark(t))
+            || !tokens.iter().any(|t| is_passage(t))
+            || !tokens.iter().any(|t| is_bridge(t))
+        {
+            return None;
+        }
+        let clauses: Vec<&str> = intro
+            .split(['.', ',', ';', ':', '!', '?', '\u{2014}'])
+            .collect();
+        let dark_passage_together = clauses.iter().any(|clause| {
+            let words = token_words(clause);
+            words.iter().any(|w| is_dark(w)) && words.iter().any(|w| is_passage(w))
+        });
+        if !dark_passage_together {
+            return None;
+        }
+        let negated = intro.split(['.', ';', '!', '?']).any(|sentence| {
+            let words = token_words(sentence);
+            let has_subject = words
+                .iter()
+                .any(|w| is_arch(w) || is_fork(w) || is_passage(w) || is_bridge(w));
+            let has_negation = words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "нет" | "нету" | "без" | "ни" | "разрушен" | "обрушился" | "сломан"
+                )
+            }) || words.windows(2).any(|w| {
+                w[0] == "не"
+                    && (is_arch(w[1]) || is_fork(w[1]) || is_passage(w[1]) || is_bridge(w[1]))
+            });
+            has_subject && has_negation
+        });
+        if negated {
+            return None;
+        }
+        let misoriented = clauses.iter().any(|clause| {
+            let words = token_words(clause);
+            (words.iter().any(|w| is_left(w)) && words.iter().any(|w| is_bridge(w)))
+                || (words.iter().any(|w| is_right(w)) && words.iter().any(|w| is_passage(w)))
+        });
+        if misoriented {
+            return None;
+        }
+        Some(Self::StoneArch)
+    }
+
     fn upload(self) -> InputFile {
         let (name, bytes): (_, &'static [u8]) = match self {
             Self::HarborTavern => (
@@ -74,19 +213,23 @@ impl Cover {
                 "fantasy-road-v1.jpg",
                 include_bytes!("../assets/illustrations/fantasy-road-v1.jpg"),
             ),
+            Self::StoneArch => (
+                "stone-arch-fork-v1.jpg",
+                include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg"),
+            ),
         };
         InputFile::memory(bytes).file_name(name)
     }
 }
 
 #[derive(Default)]
-pub(crate) struct OpeningCovers {
+pub(crate) struct IllustrationCatalog {
     pub(crate) chats: HashSet<i64>,
     // Telegram scopes a file_id to one bot. The asset version is fixed for this process.
     files: Mutex<HashMap<(u64, Cover), FileId>>,
 }
 
-impl OpeningCovers {
+impl IllustrationCatalog {
     async fn apply<F, Fut>(&self, bot: u64, cover: Cover, mut edit: F) -> CoverOutcome
     where
         F: FnMut(InputFile) -> Fut,
@@ -148,40 +291,142 @@ pub(crate) async fn decorate_opening(
     public_intro: &str,
     window: &dnd_domain::window::ActionWindow,
 ) {
-    if !ctx.opening_covers.chats.contains(&sent.chat.id.0) {
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
         return;
     }
     let Some(caption) = post.opening_caption() else {
         return;
     };
-    let Some(bot_id) = ctx.bot_id() else {
+    decorate_for_window(
+        ctx,
+        bot,
+        sent,
+        caption,
+        keyboard,
+        Cover::for_opening(public_intro),
+        window,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn decorate_scene_entry(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    post: &RenderedShortPost,
+    keyboard: InlineKeyboardMarkup,
+    resolution: &WindowResolution,
+) {
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) || resolution.is_campaign_finished {
+        return;
+    }
+    let Some(caption) = post.scene_caption() else {
         return;
     };
-    let cover = Cover::for_opening(public_intro);
-    match ctx
+    let Some(cover) = resolution
+        .next_scene_intro
+        .as_deref()
+        .and_then(Cover::for_scene_intro)
+    else {
+        return;
+    };
+    let Some(next) = &resolution.next_window else {
+        return;
+    };
+    decorate_for_window(
+        ctx,
+        bot,
+        sent,
+        caption,
+        keyboard,
+        cover,
+        next,
+        resolution.turn_record_id.as_deref(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decorate_for_window(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    caption: &str,
+    keyboard: InlineKeyboardMarkup,
+    cover: Cover,
+    window: &dnd_domain::window::ActionWindow,
+    turn_record_id: Option<&str>,
+) {
+    let Ok(active) = ctx
         .coordinator
         .storage
         .get_open_window(&window.campaign_id)
         .await
+    else {
+        tracing::warn!(outcome = "storage_error", "window cover lookup failed");
+        return;
+    };
+    if !active
+        .as_ref()
+        .is_some_and(|a| a.id == window.id && a.status == WindowStatus::Open)
     {
-        Err(_) => {
-            tracing::warn!(
-                outcome = "storage_error",
-                "opening cover window lookup failed"
-            );
-            return;
-        }
-        Ok(active)
-            if !active.as_ref().is_some_and(|a| {
-                a.id == window.id && a.status == dnd_domain::window::WindowStatus::Open
-            }) =>
-        {
-            return;
-        }
-        Ok(_) => {}
+        return;
     }
+    let outcome = decorate(ctx, bot, sent, caption, keyboard, cover).await;
+    if !matches!(outcome, Some(CoverOutcome::Applied | CoverOutcome::Timeout)) {
+        return;
+    }
+    let Ok(active) = ctx
+        .coordinator
+        .storage
+        .get_open_window(&window.campaign_id)
+        .await
+    else {
+        tracing::warn!(outcome = "storage_error", "window cover recheck failed");
+        return;
+    };
+    let still_open = active
+        .as_ref()
+        .is_some_and(|a| a.id == window.id && a.status == WindowStatus::Open);
+    if still_open {
+        return;
+    }
+    let closed_kb = if let Some(rec_id) = turn_record_id {
+        InlineKeyboardMarkup::new(vec![vec![crate::short_post::details_button(rec_id)]])
+    } else {
+        InlineKeyboardMarkup::default()
+    };
+    let cleared = observe_tg(
+        &ctx.metrics,
+        "editMessageReplyMarkup",
+        bot.edit_message_reply_markup(sent.chat.id, sent.id)
+            .reply_markup(closed_kb)
+            .send(),
+    )
+    .await;
+    if cleared.is_err() {
+        tracing::warn!(
+            outcome = "clear_markup_failed",
+            "failed to update closed scene cover buttons"
+        );
+    }
+}
+
+async fn decorate(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    caption: &str,
+    keyboard: InlineKeyboardMarkup,
+    cover: Cover,
+) -> Option<CoverOutcome> {
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
+        return None;
+    }
+    let bot_id = ctx.bot_id()?;
     let outcome = ctx
-        .opening_covers
+        .illustrations
         .apply(bot_id.0, cover, |file| {
             let photo = InputMediaPhoto::new(file)
                 .caption(caption)
@@ -200,33 +445,10 @@ pub(crate) async fn decorate_opening(
         tracing::warn!(
             cover = ?cover,
             outcome = outcome.as_str(),
-            "opening cover was not applied"
+            "illustration cover was not applied"
         );
     }
-    if matches!(outcome, CoverOutcome::Applied | CoverOutcome::Timeout) {
-        match ctx
-            .coordinator
-            .storage
-            .get_open_window(&window.campaign_id)
-            .await
-        {
-            Err(_) => {
-                tracing::warn!(
-                    outcome = "storage_error",
-                    "opening cover window recheck failed"
-                );
-            }
-            Ok(active)
-                if !active.as_ref().is_some_and(|a| {
-                    a.id == window.id && a.status == dnd_domain::window::WindowStatus::Open
-                }) =>
-            {
-                crate::cleanup::clear_inline_buttons(bot, &ctx.metrics, sent.chat.id, sent.id)
-                    .await;
-            }
-            Ok(_) => {}
-        }
-    }
+    Some(outcome)
 }
 
 #[cfg(test)]
@@ -235,6 +457,56 @@ mod tests {
     use crate::short_post::render_short_start;
     use serde_json::json;
     use std::{collections::VecDeque, future::ready};
+
+    #[test]
+    fn a_fork_illustration_matches_only_public_features() {
+        let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let scene = &scenario.scenes[&dnd_domain::scenario::SceneId("west-arch".into())];
+        assert_eq!(
+            Cover::for_scene_intro(&scene.player_intro),
+            Some(Cover::StoneArch)
+        );
+        assert_eq!(
+            Cover::for_scene_intro("Под каменной аркой развилка. Внизу темный ход, справа мост."),
+            Some(Cover::StoneArch),
+        );
+        assert_eq!(
+            Cover::for_scene_intro(
+                "Под каменной аркой развилка. Внизу те\u{0308}мный ход, справа мост."
+            ),
+            Some(Cover::StoneArch),
+        );
+        assert_eq!(
+            Cover::for_scene_intro("За ярмаркой развилка. Стемнело, вы выходите на мостовую."),
+            None
+        );
+        assert_eq!(
+            Cover::for_scene_intro("У развилки под аркой темный ход, но моста больше нет."),
+            None
+        );
+        assert_eq!(
+            Cover::for_scene_intro(
+                "Развилка: слева каменный мост через поток, справа под аркой темный проход."
+            ),
+            None
+        );
+        assert_eq!(Cover::for_scene_intro("Герои увидели мост в долине."), None);
+        assert_eq!(Cover::for_scene_intro(""), None);
+    }
+
+    #[test]
+    fn scene_intro_rejects_orientation_conflicts_and_negation() {
+        for intro in [
+            "Под аркой развилка: мост слева, темный ход справа.",
+            "Под аркой развилка. Слева мост, внизу темный ход.",
+            "Под аркой развилка. Налево мост, направо темный ход.",
+            "Через арку проходит караван. На развилке темнеет, у моста стража.",
+            "Под аркой развилка. Слева темный ход, а моста, увы, нет.",
+            "Арка и развилка, слева темный ход, справа мост, но развилки здесь нет.",
+        ] {
+            assert_eq!(Cover::for_scene_intro(intro), None);
+        }
+    }
 
     #[test]
     fn cover_and_caption_use_only_the_rendered_opening() {
@@ -261,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_uses_current_bot_and_reuploads_a_rejected_id_once() {
-        let catalog = OpeningCovers::default();
+        let catalog = IllustrationCatalog::default();
         let mut requests = Vec::new();
         let photo = |id: &str| {
             serde_json::from_value(json!({
@@ -294,7 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_api_error_evicts_cache_and_reuploads_once() {
-        let catalog = OpeningCovers::default();
+        let catalog = IllustrationCatalog::default();
         let mut requests = Vec::new();
         let photo = |id: &str| {
             serde_json::from_value(json!({
@@ -326,7 +598,8 @@ mod tests {
     fn embedded_jpegs_use_jpeg_markers_and_stay_under_the_size_budget() {
         let harbor: &[u8] = include_bytes!("../assets/illustrations/harbor-tavern-v1.jpg");
         let fantasy: &[u8] = include_bytes!("../assets/illustrations/fantasy-road-v1.jpg");
-        for bytes in [harbor, fantasy] {
+        let stone: &[u8] = include_bytes!("../assets/illustrations/stone-arch-fork-v1.jpg");
+        for bytes in [harbor, fantasy, stone] {
             assert!(bytes.starts_with(&[0xFF, 0xD8]));
             assert!(bytes.ends_with(&[0xFF, 0xD9]));
             assert!(bytes.len() < 500_000);
