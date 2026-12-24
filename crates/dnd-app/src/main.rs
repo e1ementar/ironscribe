@@ -121,11 +121,7 @@ struct Cli {
     short_delivery_enabled: bool,
 
     /// Comma-separated Telegram group IDs that opt into illustrated opening posts.
-    #[arg(
-        long,
-        env = "ILLUSTRATED_CHAT_IDS",
-        allow_hyphen_values = true
-    )]
+    #[arg(long, env = "ILLUSTRATED_CHAT_IDS", allow_hyphen_values = true)]
     illustrated_chat_ids: Option<String>,
 
     /// Enable opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` with automatic HTML fallback
@@ -238,34 +234,6 @@ fn parse_illustrated_chat_ids(raw: Option<&str>) -> Result<Vec<i64>> {
         ids.push(id);
     }
     Ok(ids)
-}
-
-#[cfg(test)]
-mod illustrated_chat_ids_tests {
-    use super::parse_illustrated_chat_ids;
-
-    #[test]
-    fn none_blank_and_whitespace_parse_to_empty() {
-        assert_eq!(parse_illustrated_chat_ids(None).unwrap(), Vec::new());
-        assert_eq!(parse_illustrated_chat_ids(Some("")).unwrap(), Vec::new());
-        assert_eq!(parse_illustrated_chat_ids(Some("   ")).unwrap(), Vec::new());
-    }
-
-    #[test]
-    fn trims_items_and_skips_empty_ones() {
-        assert_eq!(
-            parse_illustrated_chat_ids(Some("-1001, -1002,")).unwrap(),
-            vec![-1001, -1002]
-        );
-    }
-
-    #[test]
-    fn invalid_token_error_keeps_context() {
-        let error = parse_illustrated_chat_ids(Some("-1001, oops")).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("oops"), "{message}");
-        assert!(message.contains("ILLUSTRATED_CHAT_IDS"), "{message}");
-    }
 }
 
 impl fmt::Debug for Cli {
@@ -1746,4 +1714,38 @@ fn main() -> Result<()> {
     rt.shutdown_timeout(Duration::from_secs(5));
     telemetry_guard.shutdown();
     result
+}
+
+#[cfg(test)]
+mod illustrated_chat_ids_tests {
+    use super::parse_illustrated_chat_ids;
+
+    #[test]
+    fn none_blank_and_whitespace_parse_to_empty() {
+        assert_eq!(parse_illustrated_chat_ids(None).unwrap(), Vec::<i64>::new());
+        assert_eq!(
+            parse_illustrated_chat_ids(Some("")).unwrap(),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            parse_illustrated_chat_ids(Some("   ")).unwrap(),
+            Vec::<i64>::new()
+        );
+    }
+
+    #[test]
+    fn trims_items_and_skips_empty_ones() {
+        assert_eq!(
+            parse_illustrated_chat_ids(Some("-1001, -1002,")).unwrap(),
+            vec![-1001, -1002]
+        );
+    }
+
+    #[test]
+    fn invalid_token_error_keeps_context() {
+        let error = parse_illustrated_chat_ids(Some("-1001, oops")).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("oops"), "{message}");
+        assert!(message.contains("ILLUSTRATED_CHAT_IDS"), "{message}");
+    }
 }

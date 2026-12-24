@@ -429,17 +429,21 @@ pub(crate) const fn kind_label(kind: WindowKind) -> &'static str {
     }
 }
 
-pub(crate) fn format_stakes_card(hero_name: Option<&str>, stakes: &StakesProposal) -> String {
-    let heading = match hero_name {
+pub(crate) fn format_stakes_card(
+    hero_name: Option<&str>,
+    stakes: &StakesProposal,
+    show_safe_option: bool,
+) -> String {
+    let mut card = match hero_name {
         Some(name) if !name.trim().is_empty() => {
-            format!("<b>Ставки · {}</b>", escape_html(name))
+            format!("<b>Ставки · {}</b>\n", escape_html(name))
         }
-        _ => "<b>Ставки за действие</b>".to_owned(),
+        _ => "<b>Ставки за действие</b>\n".to_owned(),
     };
-    let mut card = format!(
-        "{heading}\nПонял так: {}\n",
-        escape_html(&stakes.understood_intent),
-    );
+    let intent = stakes.understood_intent.trim();
+    if !intent.is_empty() {
+        let _ = writeln!(card, "Действие: {}", escape_html(intent));
+    }
     if let Some(leverage) = stakes.leverage_label.as_deref() {
         let _ = writeln!(card, "Бонус за находчивость: {}", escape_html(leverage));
     }
@@ -466,23 +470,20 @@ pub(crate) fn format_stakes_card(hero_name: Option<&str>, stakes: &StakesProposa
                 let _ = writeln!(card, "Цель: DC {dc}");
             }
         }
-        if !stakes.failure_cost.is_empty() {
-            let _ = writeln!(card, "Цена провала: {}", escape_html(&stakes.failure_cost));
+        let failure_cost = stakes.failure_cost.trim();
+        if !failure_cost.is_empty() {
+            let _ = writeln!(card, "При провале: {}", escape_html(failure_cost));
         }
-        if stakes.safe_fallback.is_empty() {
-            card.push_str("<i>Обещание мастера: последствия провала не жестче названной цены.</i>");
-        } else {
-            let _ = writeln!(
+        card.push_str("\nНажмите «Рискнуть», чтобы бросить кубик.");
+        if show_safe_option {
+            let _ = write!(
                 card,
-                "Безопасный вариант: {}",
-                escape_html(&stakes.safe_fallback)
-            );
-            card.push_str(
-                "<i>Обещание мастера: последствия провала не жестче названной цены; осторожный вариант может стоить времени.</i>",
+                "\n«Безопасно» (без броска): {}",
+                escape_html(stakes.safe_fallback.trim())
             );
         }
     } else {
-        card.push_str("<i>Бросок не нужен: действие выполнится без риска.</i>");
+        card.push_str("\nНажмите «Подтвердить действие», чтобы выполнить его без броска.");
     }
     card
 }
