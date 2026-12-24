@@ -3,6 +3,223 @@ use crate::render::*;
 use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowKind, WindowStatus};
 use dnd_engine::coordinator::{EngineError, WindowResolution};
 
+async fn capture_stakes_cards(
+    listener: tokio::net::TcpListener,
+    chat: serde_json::Value,
+    reject_html: bool,
+) -> Vec<serde_json::Value> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut cards = Vec::new();
+    loop {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let method = line.split_whitespace().nth(1).unwrap().to_ascii_lowercase();
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; content_length];
+        reader.read_exact(&mut bytes).await.unwrap();
+        let mut done = false;
+        let (status, response) = if method.ends_with("/sendmessage") {
+            cards.push(serde_json::from_slice(&bytes).unwrap());
+            if reject_html && cards.len() == 1 {
+                (
+                    "400 Bad Request",
+                    json!({
+                        "ok": false, "error_code": 400, "description": "Bad Request: can't parse entities"
+                    }),
+                )
+            } else {
+                done = true;
+                (
+                    "200 OK",
+                    json!({"ok": true, "result": {
+                        "message_id": 41, "date": 1, "chat": chat, "text": "Stakes"
+                    }}),
+                )
+            }
+        } else if method.ends_with("/editmessagetext") {
+            // Telegram won't let a bot edit the player's original message.
+            (
+                "400 Bad Request",
+                json!({
+                    "ok": false, "error_code": 400, "description": "Bad Request: message can't be edited"
+                }),
+            )
+        } else {
+            assert!(method.ends_with("/setmessagereaction"), "{method}");
+            ("200 OK", json!({"ok": true, "result": true}))
+        };
+        let response = response.to_string();
+        let wire = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        );
+        reader.get_mut().write_all(wire.as_bytes()).await.unwrap();
+        if done {
+            return cards;
+        }
+    }
+}
+
+async fn submit_stakes_over_loopback(
+    args: serde_json::Value,
+    reject_html: bool,
+) -> (Vec<serde_json::Value>, dnd_domain::window::StakesProposal) {
+    use dnd_ai::mock::MockLlmProvider;
+    use dnd_ai::provider::{CompletionResponse, ToolCall};
+    use dnd_storage::sqlite::SqliteStorage;
+    use tokio::net::TcpListener;
+
+    let response = CompletionResponse {
+        text: None,
+        tool_calls: vec![ToolCall {
+            id: "stakes".to_owned(),
+            name: "propose_stakes".to_owned(),
+            arguments: args,
+            extra_content: None,
+        }],
+        finish_reason: None,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
+    };
+    let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+    storage.migrate().await.unwrap();
+    let coordinator = Arc::new(dnd_engine::TurnCoordinator::new(
+        Arc::new(storage),
+        Arc::new(MockLlmProvider::new(vec![response])),
+        "mock".to_owned(),
+        dnd_domain::scenario::starter_oneshot_ashen_dawn(),
+    ));
+    let user = UserId(10);
+    let chat = json!({"id": -100, "type": "supergroup", "title": "Test"});
+    let (campaign, _) = coordinator
+        .start_oneshot(-100, None, user, WindowPreset::LiveEvening15m, now_ms())
+        .await
+        .unwrap();
+    let msg = serde_json::from_value(json!({
+        "message_id": 21, "date": 1, "chat": chat, "text": "Перепрыгиваю щель",
+        "from": {"id": 10, "is_bot": false, "first_name": "Test"},
+        "reply_to_message": {"message_id": 20, "date": 1, "chat": chat, "text": "Перед вами щель.",
+            "from": {"id": 123, "is_bot": true, "first_name": "Test Bot"}}
+    }))
+    .unwrap();
+    let metrics = Arc::new(Metrics::new("test", "sqlite"));
+    let ctx = Arc::new(BotContext::new(coordinator.clone(), metrics.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let inner = Bot::with_client("123:test", client.clone()).set_api_url(url.parse().unwrap());
+    let observer = Arc::new(crate::MetricsRawObserver { metrics });
+    let raw = tg_raw::TgRaw::new(client, &url, "123:test", observer);
+    let bot = tg_raw::StyledBot::new(inner, raw, Arc::new(crate::IronscribeButtonPolicy))
+        .throttle(teloxide::adaptors::throttle::Limits::default());
+    let server = tokio::spawn(capture_stakes_cards(listener, chat, reject_html));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle_reply_action(bot, msg, ctx),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let window = coordinator
+        .storage
+        .get_open_window(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let Some(PlayerSlotState::ActionRecorded {
+        stakes: Some(stakes),
+        confirmed: false,
+        ..
+    }) = window.slots.get(&user)
+    else {
+        panic!("the stakes should be saved and still await confirmation");
+    };
+    (server.await.unwrap(), stakes.as_ref().clone())
+}
+
+#[tokio::test]
+async fn stakes_card_explains_the_choice_in_html_and_plain_text() {
+    let intent = "Перепрыгнуть щель";
+    let cost = "Потеряете 2 HP и уроните жетон «Дуб & Клен»";
+    let safe = "Обойдете щель и потратите время";
+    let args = json!({
+        "understood_intent": intent,
+        "check_label": "Прыжок", "ability": "dex", "dc": 15,
+        "failure_cost": cost,
+        "safe_fallback": safe,
+    });
+    for reject_html in [false, true] {
+        let (cards, stakes) = submit_stakes_over_loopback(args.clone(), reject_html).await;
+        assert_eq!(stakes.failure_cost, cost);
+        assert_eq!(stakes.safe_fallback, safe);
+        assert_eq!(stakes.dc, Some(15));
+        assert!(stakes.requires_roll());
+        assert_eq!(cards.len(), if reject_html { 2 } else { 1 });
+
+        let html_request = &cards[0];
+        assert_eq!(html_request["parse_mode"], "HTML");
+        assert!(
+            html_request["text"]
+                .as_str()
+                .unwrap()
+                .contains("Дуб &amp; Клен")
+        );
+        let delivered = cards.last().unwrap();
+        let text = delivered["text"].as_str().unwrap();
+        let plain = crate::target::strip_html_tags(text);
+        assert!(plain.contains(&format!("Действие: {intent}")));
+        assert!(plain.contains(&format!("При провале: {cost}")));
+        assert!(plain.contains(&format!("«Безопасно» (без броска): {safe}")));
+        assert!(plain.contains("Нажмите «Рискнуть», чтобы бросить кубик."));
+        assert!(!plain.contains("не жестче"));
+        assert_eq!(delivered["reply_parameters"]["message_id"], 21);
+        let buttons = &delivered["reply_markup"]["inline_keyboard"][0];
+        assert_eq!(buttons[0]["text"], "🎲 Рискнуть");
+        assert_eq!(buttons[1]["text"], "🛡 Безопасно");
+        if reject_html {
+            assert!(delivered.get("parse_mode").is_none());
+            assert!(text.contains(cost));
+            assert!(!text.contains("<b>"));
+            assert_eq!(delivered["reply_markup"], html_request["reply_markup"]);
+        }
+
+        let without_safe_button = format_stakes_card(None, &stakes, false);
+        assert!(without_safe_button.contains("При провале:"));
+        assert!(!without_safe_button.contains("«Безопасно»"));
+    }
+}
+
+#[tokio::test]
+async fn stakes_card_without_a_roll_asks_for_confirmation_without_a_price() {
+    let args = json!({"understood_intent": "Подойти к стойке", "dc": null});
+    let (cards, stakes) = submit_stakes_over_loopback(args, false).await;
+    assert!(!stakes.requires_roll());
+    let card = &cards[0];
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("Нажмите «Подтвердить действие», чтобы выполнить его без броска."));
+    assert!(!text.contains("При провале:"));
+    assert!(!text.contains("«Рискнуть»"));
+    assert_eq!(
+        card["reply_markup"]["inline_keyboard"][0][0]["text"],
+        "✅ Подтвердить действие"
+    );
+}
+
 #[test]
 fn user_facing_copy_has_no_yo_or_em_dash() {
     for text in [

@@ -2655,6 +2655,7 @@ async fn handle_action_inner(
             ));
         }
     }
+    let show_safe_option = row.len() > 1;
     let chars = storage
         .list_characters(&campaign.id)
         .await
@@ -2729,7 +2730,7 @@ async fn handle_action_inner(
     let keyboard = InlineKeyboardMarkup::new(rows);
     let names: HashMap<UserId, String> = chars.into_iter().map(|c| (c.owner, c.name)).collect();
     let hero_name = names.get(&user).map(String::as_str);
-    let card_html = format_stakes_card(hero_name, &stakes);
+    let card_html = format_stakes_card(hero_name, &stakes, show_safe_option);
 
     let key = (campaign.id.clone(), user, window_id.clone());
     let cached_msg = { ctx.stakes_messages.lock().await.get(&key).copied() };
