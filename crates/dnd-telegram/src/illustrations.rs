@@ -47,9 +47,19 @@ impl Cover {
     // Only the reviewed, observable introduction reaches the selector.
     fn for_opening(public_intro: &str) -> Self {
         let intro = public_intro.to_lowercase();
-        if intro.contains("за окном ливень. у камина")
-            || ((intro.contains("порт") || intro.contains("гаван"))
-                && (intro.contains("таверн") || intro.contains("трактир")))
+        let has_harbor_word = intro
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                matches!(word, "порт" | "порта" | "порту" | "портом" | "порте")
+                    || word.starts_with("портов")
+                    || word.starts_with("гаван")
+            });
+        let has_venue_word = intro
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .any(|word| word.starts_with("таверн") || word.starts_with("трактир"));
+        if intro.contains("за окном ливень. у камина") || (has_harbor_word && has_venue_word)
         {
             Self::HarborTavern
         } else {
@@ -279,18 +289,25 @@ pub(crate) async fn decorate_opening(
     post: &RenderedShortPost,
     keyboard: InlineKeyboardMarkup,
     public_intro: &str,
+    window: &dnd_domain::window::ActionWindow,
 ) {
-    if let Some(caption) = post.opening_caption() {
-        decorate(
-            ctx,
-            bot,
-            sent,
-            caption,
-            keyboard,
-            Cover::for_opening(public_intro),
-        )
-        .await;
+    if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
+        return;
     }
+    let Some(caption) = post.opening_caption() else {
+        return;
+    };
+    decorate_for_window(
+        ctx,
+        bot,
+        sent,
+        caption,
+        keyboard,
+        Cover::for_opening(public_intro),
+        window,
+        None,
+    )
+    .await;
 }
 
 pub(crate) async fn decorate_scene_entry(
@@ -317,21 +334,42 @@ pub(crate) async fn decorate_scene_entry(
     let Some(next) = &resolution.next_window else {
         return;
     };
+    decorate_for_window(
+        ctx,
+        bot,
+        sent,
+        caption,
+        keyboard,
+        cover,
+        next,
+        resolution.turn_record_id.as_deref(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decorate_for_window(
+    ctx: &BotContext,
+    bot: &TgBot,
+    sent: &Message,
+    caption: &str,
+    keyboard: InlineKeyboardMarkup,
+    cover: Cover,
+    window: &dnd_domain::window::ActionWindow,
+    turn_record_id: Option<&str>,
+) {
     let Ok(active) = ctx
         .coordinator
         .storage
-        .get_open_window(&next.campaign_id)
+        .get_open_window(&window.campaign_id)
         .await
     else {
-        tracing::warn!(
-            outcome = "storage_error",
-            "scene cover window lookup failed"
-        );
+        tracing::warn!(outcome = "storage_error", "window cover lookup failed");
         return;
     };
     if !active
         .as_ref()
-        .is_some_and(|a| a.id == next.id && a.status == WindowStatus::Open)
+        .is_some_and(|a| a.id == window.id && a.status == WindowStatus::Open)
     {
         return;
     }
@@ -342,22 +380,19 @@ pub(crate) async fn decorate_scene_entry(
     let Ok(active) = ctx
         .coordinator
         .storage
-        .get_open_window(&next.campaign_id)
+        .get_open_window(&window.campaign_id)
         .await
     else {
-        tracing::warn!(
-            outcome = "storage_error",
-            "scene cover window recheck failed"
-        );
+        tracing::warn!(outcome = "storage_error", "window cover recheck failed");
         return;
     };
     let still_open = active
         .as_ref()
-        .is_some_and(|a| a.id == next.id && a.status == WindowStatus::Open);
+        .is_some_and(|a| a.id == window.id && a.status == WindowStatus::Open);
     if still_open {
         return;
     }
-    let closed_kb = if let Some(rec_id) = resolution.turn_record_id.as_deref() {
+    let closed_kb = if let Some(rec_id) = turn_record_id {
         InlineKeyboardMarkup::new(vec![vec![crate::short_post::details_button(rec_id)]])
     } else {
         InlineKeyboardMarkup::default()
@@ -479,6 +514,14 @@ mod tests {
         assert_eq!(Cover::for_opening(intro), Cover::HarborTavern);
         assert_eq!(
             Cover::for_opening("На перевале сильный ветер."),
+            Cover::FantasyRoad
+        );
+        assert_eq!(
+            Cover::for_opening("В таверне висит портрет."),
+            Cover::FantasyRoad
+        );
+        assert_eq!(
+            Cover::for_opening("В трактире открылся портал."),
             Cover::FantasyRoad
         );
         let mut post = render_short_start("Гавань & мост", intro, 1_000, false);
