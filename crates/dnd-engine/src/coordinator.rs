@@ -1041,8 +1041,9 @@ impl TurnCoordinator {
             .into_iter()
             .find(|sheet| sheet.owner == user)
         {
-            let can_switch = if campaign.turn.0 == 1 {
-                self.storage
+            let can_switch = campaign.turn.0 == 1
+                && self
+                    .storage
                     .get_open_window(campaign_id)
                     .await?
                     .is_none_or(|w| {
@@ -1051,10 +1052,7 @@ impl TurnCoordinator {
                                 w.slots.get(&user),
                                 Some(PlayerSlotState::ActionRecorded { .. })
                             )
-                    })
-            } else {
-                false
-            };
+                    });
             if can_switch {
                 let updated = build_pregen_for_scenario(
                     &scenario,
