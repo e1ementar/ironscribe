@@ -10,7 +10,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
-- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond.
+- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond that lives in the dnd-rules Rust crate (not yet exposed in Telegram, where players use /join pregens); the gameplay UI is in Russian.
 - Hero sheets (`/hero`) include Fighter, Rogue, Cleric, and Wizard signature abilities, spell slots (`●●○`), party Aid and Revive for `0 HP` allies, Inspiration on natural 20 (`2d20kh1`), complications on natural 1, and level 1-3 perks.
 - `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
@@ -28,7 +28,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 ## Documentation
 
-- [Project page (English)](https://websanya.github.io/ironscribe/): Overview, turn loop, battlemap preview, and Docker setup.
+- [Project page (English)](https://websanya.github.io/ironscribe/): Overview, a sample game told as a group chat, and Docker setup.
 - [Project page (Russian)](https://websanya.github.io/ironscribe/ru/): Russian overview, commands, and Docker setup.
 - [English Markdown mirror](https://websanya.github.io/ironscribe/index.md): Plain Markdown mirror of the English landing page.
 - [Russian Markdown mirror](https://websanya.github.io/ironscribe/ru/index.md): Plain Markdown mirror of the Russian landing page.

@@ -5,8 +5,8 @@
   "start_url": "/ironscribe/",
   "scope": "/ironscribe/",
   "display": "standalone",
-  "background_color": "#12100e",
-  "theme_color": "#12100e",
+  "background_color": "#0b1017",
+  "theme_color": "#0b1017",
   "icons": [
     {
       "src": "icon-192.png",
