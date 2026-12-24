@@ -132,15 +132,16 @@ pub(crate) async fn send_started_oneshot(
         "<b>Приключение «{}» началось.</b>",
         escape_html(&campaign.name)
     )];
-    if let Some((title, seed)) = ctx
+    let player_intro = ctx
         .coordinator
         .scene_intro_for_campaign(&campaign.id, &window.scene_id)
         .await
-    {
-        blocks.push(format!("\n<b>Сцена: {}</b>", escape_html(&title)));
-        blocks.extend(render_dm_html_chunks(&seed, TELEGRAM_MAX_UTF16 - 128));
-        blocks.push("\n<b>Что делаете?</b>".to_owned());
-    }
+        .map(|(_, intro)| intro)
+        .unwrap_or_default();
+    let (opening, atmosphere) = crate::short_post::opening_prose(&player_intro);
+    blocks.extend(render_dm_html_chunks(&opening, TELEGRAM_MAX_UTF16 - 128));
+    blocks.extend(render_dm_html_chunks(&atmosphere, TELEGRAM_MAX_UTF16 - 128));
+    blocks.push("\n<b>Что делаете?</b>".to_owned());
     if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
         && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
     {
@@ -1059,5 +1060,171 @@ pub(crate) async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: C
 
         send_deadline_reminders(&bot, &ctx, now_ms()).await;
         ctx.metrics.record_sweeper_tick(t0.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+    use dnd_ai::mock::MockLlmProvider;
+    use dnd_domain::scenario::{SceneId, starter_oneshot_ashen_dawn};
+    use dnd_domain::window::WindowPreset;
+    use dnd_engine::TurnCoordinator;
+    use dnd_storage::{Storage, sqlite::SqliteStorage};
+    use dnd_telemetry::Metrics;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn capture_opening(
+        listener: TcpListener,
+        chat_id: i64,
+        is_private: bool,
+    ) -> serde_json::Value {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(
+            line.to_ascii_lowercase()
+                .starts_with("post /bot123:test/sendmessage "),
+            "{line}"
+        );
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).await.unwrap();
+        let chat = if is_private {
+            json!({"id": chat_id, "type": "private", "first_name": "Test"})
+        } else {
+            json!({"id": chat_id, "type": "supergroup", "title": "Test"})
+        };
+        let response = json!({"ok": true, "result": {
+            "message_id": 41, "date": 1, "chat": chat, "text": "Opening"
+        }})
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn loopback_bot(listener: &TcpListener, metrics: Arc<Metrics>) -> TgBot {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let inner = Bot::with_client("123:test", client.clone()).set_api_url(url.parse().unwrap());
+        let observer = Arc::new(crate::MetricsRawObserver { metrics });
+        let raw = tg_raw::TgRaw::new(client, &url, "123:test", observer);
+        tg_raw::StyledBot::new(inner, raw, Arc::new(crate::IronscribeButtonPolicy))
+            .throttle(teloxide::adaptors::throttle::Limits::default())
+    }
+
+    #[tokio::test]
+    async fn start_delivery_uses_public_opening_in_private_and_group_chats() {
+        let bundled = starter_oneshot_ashen_dawn();
+        let generated_intro = format!(
+            "Река прорвала дамбу. Проверьте шлюз, чтобы спасти причал.\n\n{}",
+            "Ветер поднимает брызги. ".repeat(18)
+        );
+        let legacy_intro = "За окном ливень. У камина спорят о пропавших учениках гильдии.";
+        let bundled_hook = "расспросите собравшихся";
+        let generated_hook = "Проверьте шлюз";
+        let generated_scene = Some((true, generated_intro.as_str()));
+        for (chat_id, short, saved_scene, expected) in [
+            (100, true, None, bundled_hook),
+            (-100, true, generated_scene, generated_hook),
+            (-101, false, Some((false, "")), bundled_hook),
+            (101, false, generated_scene, generated_hook),
+            (
+                -102,
+                true,
+                Some((true, "")),
+                "выясните, что здесь произошло",
+            ),
+            (102, true, Some((false, legacy_intro)), bundled_hook),
+        ] {
+            let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+            storage.migrate().await.unwrap();
+            let coordinator = Arc::new(TurnCoordinator::new(
+                Arc::new(storage),
+                Arc::new(MockLlmProvider::new(Vec::new())),
+                "mock".to_owned(),
+                bundled.clone(),
+            ));
+            let (campaign, window) = coordinator
+                .start_oneshot(
+                    chat_id,
+                    None,
+                    UserId(1),
+                    WindowPreset::LiveEvening15m,
+                    1_000,
+                )
+                .await
+                .unwrap();
+            if let Some((generated, intro)) = saved_scene {
+                let mut graph = bundled.clone();
+                if generated {
+                    graph.id = "gen-test-dam".to_owned();
+                }
+                let scene = graph
+                    .scenes
+                    .get_mut(&SceneId(window.scene_id.clone()))
+                    .unwrap();
+                scene.player_intro = intro.to_owned();
+                scene.title = "HIDDEN_SCENE_TITLE".to_owned();
+                scene.prompt_seed = "HIDDEN_GM_NOTE".to_owned();
+                coordinator
+                    .storage
+                    .save_campaign_scenario(&campaign.id, &graph)
+                    .await
+                    .unwrap();
+            }
+            let metrics = Arc::new(Metrics::new("test", "sqlite"));
+            let ctx = BotContext::new(coordinator, metrics).with_short_delivery_enabled(short);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bot = loopback_bot(&listener, ctx.metrics.clone());
+            let private = chat_id > 0;
+            let server = tokio::spawn(capture_opening(listener, chat_id, private));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                send_started_oneshot(
+                    &bot,
+                    ChatTarget::from_db(chat_id, None),
+                    &ctx,
+                    &campaign,
+                    &window,
+                    private,
+                    1_000,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = server.await.unwrap();
+            let text = request["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{text}");
+            let hint = if private {
+                "напишите действие"
+            } else {
+                "ответьте"
+            };
+            assert!(text.to_lowercase().contains(hint), "{text}");
+            assert!(!text.contains("HIDDEN_"));
+            assert!(request["reply_markup"]["inline_keyboard"].is_array());
+        }
     }
 }
