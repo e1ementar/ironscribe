@@ -13,8 +13,15 @@
   var KEY = "ironscribe-color-scheme";
   var root = document.documentElement;
   var toggle = document.getElementById("theme-toggle");
-  var calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  var calm = motionQuery.matches;
   var world = null;
+  function onMotionChange(ev) {
+    calm = ev.matches;
+    if (world && world.setCalm) world.setCalm(calm);
+  }
+  if (motionQuery.addEventListener) motionQuery.addEventListener("change", onMotionChange);
+  else if (motionQuery.addListener) motionQuery.addListener(onMotionChange);
 
   function applyTheme(mode) {
     root.setAttribute("data-theme", mode);
@@ -160,8 +167,8 @@
   var canvas = document.getElementById("world");
   Promise.all([
     import(new URL(base + "world.mjs", document.baseURI).href),
-    document.fonts.load("900 74px Alegreya", "14"),
-    document.fonts.load("500 29px Alegreya", document.querySelector(".msg.bot").textContent),
+    document.fonts.load("900 74px Alegreya", "14").catch(function () { return null; }),
+    document.fonts.load("500 29px Alegreya", document.querySelector(".msg.bot").textContent).catch(function () { return null; }),
   ])
     .then(function (loaded) {
       var story = Array.prototype.map
@@ -185,7 +192,9 @@
       canvas.classList.add("is-ready");
     })
     .catch(function (err) {
-      console.info("3D view unavailable, showing the still picture.", err);
+      console.warn("3D view unavailable, showing the still picture.", err);
+      if (world && world.stop) world.stop();
+      world = null;
       root.classList.add("no-world");
     });
 

@@ -1545,50 +1545,64 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     const { port1, port2 } = new MessageChannel();
     const pause = () => new Promise((done) => ((port1.onmessage = done), port2.postMessage(0)));
 
-    [false, true].forEach((d) => renderer.initTexture(dieMap(d)));
-    dieMat.map = dieMap(false);
-    before.forEach(([o]) => ((o.visible = true), (o.frustumCulled = false)));
-    await renderer.compileAsync(scene, camera);
-    renderer.setSize(32, 32, false);
-    renderer.shadowMap.needsUpdate = true;
-    renderer.render(scene, camera);
-    await pause();
-    parts.forEach((o) => (o.visible = false));
-    for (const part of new Map(parts.map((o) => [o.material, o])).values()) {
-      part.visible = true;
+    try {
+      [false, true].forEach((d) => renderer.initTexture(dieMap(d)));
+      dieMat.map = dieMap(false);
+      before.forEach(([o]) => ((o.visible = true), (o.frustumCulled = false)));
+      await renderer.compileAsync(scene, camera);
+      renderer.setSize(32, 32, false);
+      renderer.shadowMap.needsUpdate = true;
       renderer.render(scene, camera);
-      part.visible = false;
       await pause();
-    }
-    before.forEach(([o, visible, culled]) => ((o.visible = visible), (o.frustumCulled = culled)));
+      parts.forEach((o) => (o.visible = false));
+      for (const part of new Map(parts.map((o) => [o.material, o])).values()) {
+        part.visible = true;
+        renderer.render(scene, camera);
+        part.visible = false;
+        await pause();
+      }
+      before.forEach(([o, visible, culled]) => ((o.visible = visible), (o.frustumCulled = culled)));
 
-    // Time the town at full size. On the phone it is small and cheap, so a slow laptop would
-    // otherwise only be found out when the town fills the screen, in the middle of the scroll.
-    const gl = renderer.getContext();
-    let cost = Infinity;
-    for (let i = 0; i < 4; i++) {
-      const start = performance.now();
-      at = enter = lit = 1;
-      frame(start, 0);
-      const drawn = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl.flush();
-      do await pause(); while (gl.clientWaitSync(drawn, 0, 0) === gl.TIMEOUT_EXPIRED);
-      gl.deleteSync(drawn);
-      cost = min(cost, performance.now() - start);
+      // Time the town at full size. On the phone it is small and cheap, so a slow laptop would
+      // otherwise only be found out when the town fills the screen, in the middle of the scroll.
+      const gl = renderer.getContext();
+      let cost = Infinity;
+      for (let i = 0; i < 4 && typeof gl.fenceSync === "function" && !gl.isContextLost(); i++) {
+        const start = performance.now();
+        at = enter = lit = 1;
+        frame(start, 0);
+        const drawn = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        if (drawn) {
+          const deadline = start + 250;
+          let status;
+          do {
+            status = gl.clientWaitSync(drawn, 0, 0);
+            if (status === gl.WAIT_FAILED || gl.isContextLost() || performance.now() > deadline) break;
+            await pause();
+          } while (status === gl.TIMEOUT_EXPIRED);
+          gl.deleteSync(drawn);
+        }
+        cost = min(cost, performance.now() - start);
+      }
+      detail = Number.isFinite(cost) ? clamp(Math.sqrt(11 / cost), 0.5, 1) : 1;
+      at = goal;
+      enter = stage.enter;
+      lit = stage.lit;
+      shadowsStale = true;
+      if (!stopped) rafId = requestAnimationFrame(loop);
+    } finally {
+      port1.close();
     }
-    port1.close();
-    detail = clamp(Math.sqrt(11 / cost), 0.5, 1);
-    at = goal;
-    enter = stage.enter;
-    lit = stage.lit;
-    shadowsStale = true;
-    requestAnimationFrame(loop);
   }
 
   let last = 0;
   const gaps = [];
+  let rafId = 0;
+  let stopped = false;
   function loop(now) {
-    requestAnimationFrame(loop);
+    if (stopped) return;
+    rafId = requestAnimationFrame(loop);
     if (document.hidden || (quiet && now - last < 60)) return;
     const gap = now - last;
     last = now;
@@ -1600,11 +1614,22 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     if (typical > 20) detail = max(0.5, detail * max(0.7, Math.sqrt(15 / typical)));
     gaps.length = 0;
   }
-  window.addEventListener("pointermove", (e) => {
+  function onPointerMove(e) {
     if (calm) return;
     pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
     pointer.y = (e.clientY / window.innerHeight) * 2 - 1;
-  }, { passive: true });
+  }
+  window.addEventListener("pointermove", onPointerMove, { passive: true });
+  function onContextLost(ev) {
+    ev.preventDefault();
+    document.documentElement.classList.add("no-world");
+  }
+  function onContextRestored() {
+    document.documentElement.classList.remove("no-world");
+    shadowsStale = true;
+  }
+  canvas.addEventListener("webglcontextlost", onContextLost);
+  canvas.addEventListener("webglcontextrestored", onContextRestored);
   return {
     ready: warmUp(),
     stage: (next) => {
@@ -1624,5 +1649,18 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     },
     roll: () => { rolling = calm ? 1 : 0; },
     unroll: () => { rolling = -1; die.visible = false; shadowsStale = true; },
+    setCalm: (c) => {
+      calm = c;
+      rain.visible = !c && dawnAt < 0.98;
+      motes.visible = !c;
+    },
+    stop: () => {
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      window.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      renderer.dispose();
+    },
   };
 }

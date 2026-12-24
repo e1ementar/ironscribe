@@ -40,6 +40,8 @@
   --bubble-edge: #57402f;
   --bubble-ink: #f0dfc2;
   --chat-ink: #f0dfc2;
+  --focus: #ffcf6b;
+  --focus-halo: rgba(11, 16, 23, 0.82);
 }
 
 [data-theme="light"] {
@@ -71,6 +73,8 @@
   --bubble-edge: #c9d3e4;
   --bubble-ink: #2f2b45;
   --chat-ink: #3a3350;
+  --focus: #7c1f1a;
+  --focus-halo: rgba(255, 248, 232, 0.9);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -87,7 +91,9 @@ h1, h2, h3, p, ol, dl, dd { margin: 0; padding: 0; }
 ol { list-style: none; }
 a { color: inherit; }
 code, pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: .84em; }
-:focus-visible { outline: 3px solid #ffcf6b; outline-offset: 3px; border-radius: 4px; }
+.leaf, .note, .msg.bot, .skip-link { --focus: #7c1f1a; --focus-halo: rgba(255, 248, 232, 0.9); }
+.code { --focus: #ffcf6b; --focus-halo: rgba(11, 16, 23, 0.82); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; border-radius: 4px; box-shadow: 0 0 0 2px var(--focus-halo); }
 [hidden] { display: none !important; }
 
 /* sky behind the world, one layer per theme so they can cross-fade */

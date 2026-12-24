@@ -62,6 +62,9 @@ CONTENT = {
         "nav_install": "Install",
         "nav_faq": "Questions",
         "nav_github": "GitHub",
+        "nav_primary": "Primary",
+        "nav_language": "Language",
+        "nav_footer": "Footer",
         "theme_label": "Switch between night and dawn",
         "h1": "Play D&D\u00a05e in your Telegram group",
         "lead": "An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.",
@@ -228,6 +231,9 @@ CONTENT = {
         "nav_install": "Запуск",
         "nav_faq": "Вопросы",
         "nav_github": "GitHub",
+        "nav_primary": "Основная навигация",
+        "nav_language": "Язык",
+        "nav_footer": "Ссылки в подвале",
         "theme_label": "Переключить ночь и рассвет",
         "h1": "D&D\u00a05e в\u00a0группе Telegram",
         "lead": "ИИ-мастер ведет историю, а кубики бросает код. Каждый ходит, когда есть время.",
@@ -578,13 +584,13 @@ def render_page(lang: str) -> str:
       <img src="{ab}favicon.svg" alt="" width="34" height="34">
       <span>Ironscribe</span>
     </a>
-    <nav class="ribbons" aria-label="Primary">
+    <nav class="ribbons" aria-label="{html.escape(c['nav_primary'])}">
       <a href="#tavern">{html.escape(c['nav_story'])}</a>
       <a href="#install">{html.escape(c['nav_install'])}</a>
       <a href="#faq">{html.escape(c['nav_faq'])}</a>
       <a href="{REPO_URL}">{html.escape(c['nav_github'])}</a>
     </nav>
-    <nav class="lang" aria-label="Language">
+    <nav class="lang" aria-label="{html.escape(c['nav_language'])}">
       <a href="{en_href}" hreflang="en" lang="en"{en_current}>EN</a>
       <a href="{ru_href}" hreflang="ru" lang="ru"{ru_current}>RU</a>
     </nav>
@@ -635,7 +641,7 @@ def render_page(lang: str) -> str:
 
   <footer class="bottom">
     <p>{html.escape(c['footer_note'])}</p>
-    <nav aria-label="Footer">
+    <nav aria-label="{html.escape(c['nav_footer'])}">
 {footer_links_html}
     </nav>
   </footer>
@@ -665,7 +671,7 @@ def render_404() -> str:
   <main class="lost">
     <div class="note">
       <h1>This page is torn out</h1>
-      <p>There is nothing at this address. По этому адресу ничего нет.</p>
+      <p>There is nothing at this address. <span lang="ru">По этому адресу ничего нет.</span></p>
       <p><a href="/ironscribe/">Ironscribe in English</a><br><a href="/ironscribe/ru/" lang="ru">Ironscribe на русском</a></p>
     </div>
   </main>
@@ -709,7 +715,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
-- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond.
+- Rules engine covers CC-BY-4.0 SRD 5.1 (2014), SRD 5.2 (2024), and Rules-Lite, with a 10-monster SRD bestiary (goblin, skeleton, wolf, bandit, orc, cultist, bugbear, ogre, cult_fanatic, wight), deterministic enemy attacks against hero AC, two-phase bosses with telegraphed save attacks, and JSON character import from Foundry VTT and D&D Beyond that lives in the dnd-rules Rust crate (not yet exposed in Telegram, where players use /join pregens); the gameplay UI is in Russian.
 - Hero sheets (`/hero`) include Fighter, Rogue, Cleric, and Wizard signature abilities, spell slots (`●●○`), party Aid and Revive for `0 HP` allies, Inspiration on natural 20 (`2d20kh1`), complications on natural 1, and level 1-3 perks.
 - `/new_oneshot` offers three adventure lengths (Oneshot 1 act, Evening 2 acts, Saga 3 acts) with scene tracks (negotiation, chase, heist flashbacks, investigation), faction standing (`-3..+3`), and `/rest` (short vs long rest advancing the threat clock, blocked in combat).
 - Tactical maps (`dnd-map`) render pure-Rust PNG grids via `tiny-skia 0.12` with 5e Chebyshev distance, line of sight, cover, and AoE templates.
