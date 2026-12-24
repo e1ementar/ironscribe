@@ -152,7 +152,7 @@ pub fn short_msk(ms: u64) -> String {
 }
 
 /// Sanitize Russian typography inside rendered strings (normalize ye, dashes, narrow NBSP).
-fn normalize_ru_text(input: &str) -> String {
+pub(crate) fn normalize_ru_text(input: &str) -> String {
     input
         .replace('\u{0451}', "е")
         .replace('\u{0401}', "Е")
@@ -218,11 +218,15 @@ fn strip_md_markers(input: &str) -> String {
 
 /// Split plain text into complete sentences without ever cutting mid-sentence.
 fn split_sentences(text: &str) -> Vec<String> {
-    let normalized = strip_md_markers(text);
-    if normalized.is_empty() {
-        return Vec::new();
+    let (sentences, _) = split_normalized_sentences(&strip_md_markers(text));
+    sentences
+}
+
+fn split_normalized_sentences(text: &str) -> (Vec<String>, String) {
+    if text.is_empty() {
+        return (Vec::new(), String::new());
     }
-    let chars: Vec<char> = normalized.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
     let mut sentences = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -250,10 +254,7 @@ fn split_sentences(text: &str) -> Vec<String> {
         }
         i += 1;
     }
-    // Drop an unterminated trailing fragment when at least one complete sentence exists
-    // (or return empty when truncated mid-sentence so the caller uses a clean fact fallback).
-    let _ = start;
-    sentences
+    (sentences, chars[start..].iter().collect())
 }
 
 /// Pick leading complete sentences fitting `max_words`.
@@ -436,6 +437,155 @@ fn assemble_html(
     parts.join("\n")
 }
 
+const BUDGET_START_PROSE_CHARS: usize = 360;
+
+fn fits_opening(text: &str) -> bool {
+    count_prose_words(text) <= BUDGET_START_WORDS
+        && text.chars().count() <= BUDGET_START_PROSE_CHARS
+}
+
+/// Whether prose ends with a question mark after trailing whitespace and closing
+/// quotes/brackets (`"`, `»`, `”`, `)`, `]`, `!`).
+pub(crate) fn ends_with_question(text: &str) -> bool {
+    text.trim_end()
+        .trim_end_matches(['"', ' ', '»', '”', ')', ']', '!', '*', '_'])
+        .ends_with('?')
+}
+
+fn clamp_opening_sentence(sentence: &str) -> (String, String) {
+    let word_prefix = sentence
+        .split_whitespace()
+        .take(BUDGET_START_WORDS)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lead = clamp_chars_ellipsis(&word_prefix, BUDGET_START_PROSE_CHARS - 1);
+    if word_prefix.len() < sentence.len() && !lead.ends_with('…') {
+        lead.push('…');
+    }
+    let overflow = sentence[lead.trim_end_matches('…').len()..]
+        .trim_start()
+        .to_owned();
+    (lead, overflow)
+}
+
+/// New scenarios place the playable situation in the first paragraph. Hook-first
+/// intros (two or more paragraphs, or a single `\n` line break inside one paragraph)
+/// keep the leading hook when space is limited; a legacy single unbroken wall of
+/// prose keeps its closing beat instead.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn opening_prose(player_intro: &str) -> (String, String) {
+    let intro = player_intro.replace("\r\n", "\n").trim().to_owned();
+    let paragraphs: Vec<&str> = intro
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let first_prose = paragraphs
+        .iter()
+        .position(|p| count_prose_words(p) > 0)
+        .unwrap_or(paragraphs.len());
+    let kept = &paragraphs[first_prose..];
+    if kept.is_empty() {
+        return (
+            "Осмотритесь: что здесь происходит и что можно проверить сразу.".to_owned(),
+            String::new(),
+        );
+    }
+    if kept.len() == 1 {
+        let collapsed = strip_md_markers(kept[0])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if fits_opening(&collapsed) {
+            return (collapsed, String::new());
+        }
+    }
+    let (opening_paragraph, atmosphere, is_multi) = if kept.len() >= 2 {
+        (kept[0], kept[1..].join("\n\n"), true)
+    } else if kept[0].contains('\n') {
+        let lines: Vec<&str> = kept[0]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let first = lines
+            .iter()
+            .position(|line| count_prose_words(line) > 0)
+            .unwrap_or(0);
+        if first + 1 < lines.len() {
+            (lines[first], lines[first + 1..].join("\n"), true)
+        } else {
+            (lines[first], String::new(), false)
+        }
+    } else {
+        (kept[0], String::new(), false)
+    };
+    let opening = strip_md_markers(opening_paragraph)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if fits_opening(&opening) {
+        return (opening, atmosphere);
+    }
+
+    let (mut sentences, tail) = split_normalized_sentences(&opening);
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    if is_multi {
+        let mut lead = String::new();
+        let mut kept_upto = 0usize;
+        while kept_upto < sentences.len() {
+            let candidate = if lead.is_empty() {
+                sentences[kept_upto].clone()
+            } else {
+                format!("{lead} {}", sentences[kept_upto])
+            };
+            if !fits_opening(&candidate) {
+                break;
+            }
+            lead = candidate;
+            kept_upto += 1;
+        }
+        let mut overflow_parts: Vec<String> = Vec::new();
+        if lead.is_empty() {
+            let (clamped, overflow) = clamp_opening_sentence(&sentences[0]);
+            lead = clamped;
+            overflow_parts.push(overflow);
+            overflow_parts.extend(sentences[1..].iter().cloned());
+        } else {
+            overflow_parts.extend(sentences[kept_upto..].iter().cloned());
+        }
+        if !atmosphere.is_empty() {
+            overflow_parts.push(atmosphere);
+        }
+        let remainder = overflow_parts
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return (lead, remainder);
+    }
+
+    let mut first = sentences.len() - 1;
+    while first > 0 && fits_opening(&sentences[first - 1..].join(" ")) {
+        first -= 1;
+    }
+    let mut lead = sentences[first..].join(" ");
+    let mut overflow = String::new();
+    if !fits_opening(&lead) {
+        let (clamped, tail_overflow) = clamp_opening_sentence(&sentences[first]);
+        lead = clamped;
+        overflow = tail_overflow;
+    }
+    let remainder = [overflow, sentences[..first].join(" "), atmosphere]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (lead, remainder)
+}
+
 /// Render a compact opening post for `/new_oneshot` (Classic tone, no badge).
 #[must_use]
 pub fn render_short_start(
@@ -464,23 +614,15 @@ pub fn render_short_start_with_tone(
     tone: CampaignTone,
 ) -> RenderedShortPost {
     let kind = ShortPostKind::Start;
-    let heading = format!(
-        "<b>Приключение «{}»</b>",
-        escape_html(&normalize_ru_text(campaign_name))
-    );
+    let heading = |name| format!("<b>Приключение «{}»</b>", escape_html(name));
     let badge: Vec<String> = if tone == CampaignTone::Classic {
         Vec::new()
     } else {
         vec![format!("Режим: <i>{}</i>", escape_html(tone.label_ru()))]
     };
-    let mut sentences = split_sentences(player_intro);
-    while sentences.last().is_some_and(|s| s.contains('?')) {
-        sentences.pop();
-    }
-    let mut picked = select_sentences(&sentences, kind.prose_word_budget());
-    if picked.is_empty() {
-        picked.push("История началась, впереди первый шаг отряда.".to_owned());
-    }
+    let (opening, atmosphere) = opening_prose(player_intro);
+    let mut prose = strip_md_markers(&opening);
+    let opening_ends_with_question = ends_with_question(&prose);
     let hint = if is_private {
         "Напишите действие."
     } else {
@@ -488,40 +630,36 @@ pub fn render_short_start_with_tone(
     };
     let footer = vec![
         format!("Срок до {}", short_msk(deadline_ms)),
-        format!("<b>Что делаете?</b> {hint}"),
+        if opening_ends_with_question {
+            hint.to_owned()
+        } else {
+            format!("<b>Что делаете?</b> {hint}")
+        },
     ];
     let char_budget = kind.visible_char_budget();
-    while picked.len() > 1 {
-        let candidate = assemble_html(&heading, &picked.join(" "), &badge, &footer);
-        if count_visible_chars(&candidate) <= char_budget {
-            break;
-        }
-        picked.pop();
-    }
-    let mut prose = picked.join(" ");
-    let mut main_html = assemble_html(&heading, &prose, &badge, &footer);
-    if count_visible_chars(&main_html) > char_budget {
-        prose.clear();
-        prose.push_str("История началась, отряд готов действовать.");
-        main_html = assemble_html(&heading, &prose, &badge, &footer);
-    }
-    if count_visible_chars(&main_html) > char_budget {
-        main_html = assemble_html(&heading, &prose, &[], &footer);
-    }
-    if count_visible_chars(&main_html) > char_budget {
-        let name: Vec<char> = normalize_ru_text(campaign_name).chars().collect();
-        let mut keep = name.len();
-        while keep > 1 {
-            keep -= 1;
-            let short: String = name[..keep].iter().collect();
-            let clamped = format!("<b>Приключение «{}»</b>", escape_html(short.trim_end()));
-            let candidate = assemble_html(&clamped, &prose, &[], &footer);
-            if count_visible_chars(&candidate) <= char_budget {
-                main_html = candidate;
+    let name_budget = char_budget.saturating_sub(count_visible_chars(&assemble_html(
+        &heading(""),
+        &prose,
+        &badge,
+        &footer,
+    )));
+    let heading = heading(&clamp_chars_ellipsis(
+        &normalize_ru_text(campaign_name),
+        name_budget,
+    ));
+    if !opening_ends_with_question {
+        for sentence in split_sentences(&atmosphere) {
+            let candidate = format!("{prose} {sentence}");
+            if !fits_opening(&candidate)
+                || count_visible_chars(&assemble_html(&heading, &candidate, &badge, &footer))
+                    > char_budget
+            {
                 break;
             }
+            prose = candidate;
         }
     }
+    let main_html = assemble_html(&heading, &prose, &badge, &footer);
     let visible_chars = count_visible_chars(&main_html);
     let prose_words = count_prose_words(&prose);
     RenderedShortPost {
@@ -1347,10 +1485,102 @@ mod tests {
         assert!(post.prose_words <= 35);
         assert!(post.visible_chars <= 520);
         assert_eq!(post.main_html.matches('?').count(), 1);
-        assert!(post.main_html.contains("Что делаете?"));
+        assert!(post.main_html.contains("Куда двинетесь сначала?"));
         assert!(post.main_html.contains("Ответьте на этот пост."));
         assert!(post.main_html.contains("МСК"));
         assert!(!post.main_html.contains("bridge-scene"));
+        assert_clean_ru_typography(&post.main_html);
+    }
+
+    #[test]
+    fn opening_keeps_the_playable_hook_within_the_caption_budget() {
+        let hook =
+            "Вода затопила шлюз. Сторож зовет на помощь: осмотрите запор, чтобы открыть сток.";
+        let atmosphere = "С берега слышны чайки. ".repeat(40);
+        let intro = format!("{hook}\r\n\r\n{atmosphere}");
+        let post = render_short_start(&"🎲".repeat(800), &intro, 1_000, false);
+        assert!(post.main_html.contains(hook));
+        assert!(post.prose_words <= BUDGET_START_WORDS);
+        assert!(post.visible_chars <= BUDGET_TURN_CHARS);
+        assert!(decode_visible_text(&post.main_html).encode_utf16().count() <= 1024);
+        let (lead, rest) = opening_prose(&intro);
+        assert_eq!(lead, hook);
+        assert_eq!(rest, atmosphere.trim_end());
+
+        let legacy = format!("{atmosphere}{hook} Кого попросите помочь?");
+        let legacy_post = render_short_start("Шлюз", &legacy, 1_000, true);
+        assert!(legacy_post.main_html.contains(hook));
+        assert!(legacy_post.main_html.contains("Кого попросите помочь?"));
+        assert!(legacy_post.main_html.contains("Напишите действие."));
+        assert!(legacy_post.prose_words <= BUDGET_START_WORDS);
+    }
+
+    #[test]
+    fn hook_first_multi_paragraph_intro_keeps_sentence_one_when_long() {
+        let hook =
+            "Вода затопила шлюз. Сторож зовет на помощь: осмотрите запор, чтобы открыть сток.";
+        let filler = "Ветер поднимает брызги у причала. ".repeat(12);
+        let first_paragraph = format!("{hook} {filler}");
+        assert!(count_prose_words(&first_paragraph) > 36);
+        let atmosphere = "С берега слышны чайки. Пахнет соленой водой и смолой.";
+        let intro = format!("{first_paragraph}\n\n{atmosphere}");
+        let post = render_short_start("Шлюз", &intro, 1_766_258_400_000, false);
+        assert!(post.main_html.contains(hook));
+        assert!(post.prose_words <= BUDGET_START_WORDS);
+        assert!(post.visible_chars <= BUDGET_TURN_CHARS);
+        assert!(decode_visible_text(&post.main_html).encode_utf16().count() <= 1024);
+        let (lead, rest) = opening_prose(&intro);
+        assert!(lead.starts_with(hook));
+        assert_ne!(rest, "");
+        assert_clean_ru_typography(&post.main_html);
+    }
+
+    #[test]
+    fn single_newline_two_line_hook_first_intro_keeps_leading_hook() {
+        let hook =
+            "Вода затопила шлюз. Сторож зовет на помощь: осмотрите запор, чтобы открыть сток.";
+        let filler = "Ветер поднимает брызги у причала. ".repeat(12);
+        let intro = format!("{hook}\n{filler}С берега слышны чайки.");
+        let post = render_short_start("Шлюз", &intro, 1_766_258_400_000, false);
+        assert!(post.main_html.contains(hook));
+        assert!(post.prose_words <= BUDGET_START_WORDS);
+        assert!(post.visible_chars <= BUDGET_TURN_CHARS);
+        let (lead, rest) = opening_prose(&intro);
+        assert!(lead.starts_with(hook));
+        assert_ne!(rest, "");
+        assert_clean_ru_typography(&post.main_html);
+    }
+
+    #[test]
+    fn separator_paragraph_is_skipped_and_hook_survives() {
+        let hook =
+            "Вода затопила шлюз. Сторож зовет на помощь: осмотрите запор, чтобы открыть сток.";
+        let intro = format!("---\n\n{hook}");
+        assert_eq!(count_prose_words("---"), 0);
+        let post = render_short_start("Шлюз", &intro, 1_000, false);
+        assert!(post.main_html.contains(hook));
+        assert!(!post.main_html.contains("Осмотритесь"));
+        let (lead, rest) = opening_prose(&intro);
+        assert_eq!(lead, hook);
+        assert_eq!(rest, "");
+        let wrapped = "Сторож зовет\nна помощь.";
+        assert_eq!(
+            opening_prose(wrapped),
+            ("Сторож зовет на помощь.".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn trailing_quoted_question_suppresses_duplicate_action_prompt() {
+        assert!(ends_with_question("Кто первым бросится к лебедке?»"));
+        assert!(ends_with_question("Куда двинетесь? "));
+        assert!(ends_with_question("Что делаете?!"));
+        assert!(!ends_with_question("Вода затопила шлюз."));
+        let intro = "Створка шлюза дрожит. Кто первым бросится к лебедке?»";
+        let post = render_short_start("Шлюз", intro, 1_000, true);
+        assert!(post.main_html.contains("Кто первым бросится к лебедке?"));
+        assert!(!post.main_html.contains("Что делаете?"));
+        assert_eq!(post.main_html.matches('?').count(), 1);
         assert_clean_ru_typography(&post.main_html);
     }
 
