@@ -1,4 +1,4 @@
-# Иллюстрации для стартовой карточки Ironscribe
+# Иллюстрации для стартовых и сценовых карточек Ironscribe
 
 Proposal, первый этап [#42](https://github.com/websanya/ironscribe/issues/42).
 

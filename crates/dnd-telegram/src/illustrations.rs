@@ -1,4 +1,4 @@
-//! Reviewed local covers for the compact opening post.
+//! Reviewed local illustrations for compact opening and scene-entry posts.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -57,21 +57,86 @@ impl Cover {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn for_scene_intro(public_intro: &str) -> Option<Self> {
         fn is_arch(t: &str) -> bool {
-            t.starts_with("арк") || t.starts_with("ароч")
+            matches!(
+                t,
+                "арка"
+                    | "арки"
+                    | "арке"
+                    | "арку"
+                    | "аркой"
+                    | "аркою"
+                    | "арок"
+                    | "аркам"
+                    | "арками"
+                    | "арках"
+            ) || t.starts_with("ароч")
         }
         fn is_fork(t: &str) -> bool {
             t.starts_with("развилк")
         }
         fn is_dark(t: &str) -> bool {
-            t.starts_with("темн")
+            matches!(
+                t,
+                "темный"
+                    | "темного"
+                    | "темному"
+                    | "темным"
+                    | "темном"
+                    | "темная"
+                    | "темной"
+                    | "темную"
+                    | "темное"
+                    | "темные"
+                    | "темных"
+                    | "темными"
+            )
         }
         fn is_passage(t: &str) -> bool {
-            matches!(t, "ход" | "хода" | "ходу" | "ходом" | "ходе") || t.starts_with("проход")
+            matches!(
+                t,
+                "ход"
+                    | "хода"
+                    | "ходу"
+                    | "ходом"
+                    | "ходе"
+                    | "ходы"
+                    | "проход"
+                    | "прохода"
+                    | "проходу"
+                    | "проходом"
+                    | "проходе"
+                    | "проходы"
+            )
         }
         fn is_bridge(t: &str) -> bool {
-            matches!(t, "мост" | "моста" | "мосту" | "мостом" | "мосте") || t.starts_with("мостик")
+            matches!(
+                t,
+                "мост"
+                    | "моста"
+                    | "мосту"
+                    | "мостом"
+                    | "мосте"
+                    | "мосты"
+                    | "мостик"
+                    | "мостика"
+                    | "мостику"
+                    | "мостиком"
+                    | "мостике"
+            )
+        }
+        fn is_left(t: &str) -> bool {
+            matches!(t, "слева" | "налево" | "влево") || t.starts_with("лев")
+        }
+        fn is_right(t: &str) -> bool {
+            matches!(t, "справа" | "направо" | "вправо") || t.starts_with("прав")
+        }
+        fn token_words(s: &str) -> Vec<&str> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect()
         }
         let intro: String = public_intro
             .to_lowercase()
@@ -79,10 +144,7 @@ impl Cover {
             .chars()
             .filter(|c| *c != '\u{0308}')
             .collect();
-        let tokens: Vec<&str> = intro
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
+        let tokens = token_words(&intro);
         if !tokens.iter().any(|t| is_arch(t))
             || !tokens.iter().any(|t| is_fork(t))
             || !tokens.iter().any(|t| is_dark(t))
@@ -91,35 +153,42 @@ impl Cover {
         {
             return None;
         }
-        let negated = intro
+        let clauses: Vec<&str> = intro
             .split(['.', ',', ';', ':', '!', '?', '\u{2014}'])
-            .any(|clause| {
-                let words: Vec<&str> = clause
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|word| !word.is_empty())
-                    .collect();
-                words.iter().any(|w| matches!(*w, "нет" | "без" | "не"))
-                    && words
-                        .iter()
-                        .any(|w| is_arch(w) || is_passage(w) || is_bridge(w))
+            .collect();
+        let dark_passage_together = clauses.iter().any(|clause| {
+            let words = token_words(clause);
+            words.iter().any(|w| is_dark(w)) && words.iter().any(|w| is_passage(w))
+        });
+        if !dark_passage_together {
+            return None;
+        }
+        let negated = intro.split(['.', ';', '!', '?']).any(|sentence| {
+            let words = token_words(sentence);
+            let has_subject = words
+                .iter()
+                .any(|w| is_arch(w) || is_fork(w) || is_passage(w) || is_bridge(w));
+            let has_negation = words.iter().any(|w| {
+                matches!(
+                    *w,
+                    "нет" | "нету" | "без" | "ни" | "разрушен" | "обрушился" | "сломан"
+                )
+            }) || words.windows(2).any(|w| {
+                w[0] == "не"
+                    && (is_arch(w[1]) || is_fork(w[1]) || is_passage(w[1]) || is_bridge(w[1]))
             });
+            has_subject && has_negation
+        });
         if negated {
             return None;
         }
-        if let (Some(left), Some(right)) = (
-            tokens.iter().position(|&t| t == "слева"),
-            tokens.iter().position(|&t| t == "справа"),
-        ) {
-            let bridge_closer_to_left = tokens.iter().enumerate().any(|(i, t)| {
-                is_bridge(t) && left < i && (i < right || i - left < right.abs_diff(i))
-            });
-            let passage_after_right = tokens
-                .iter()
-                .enumerate()
-                .any(|(i, t)| i > right && is_passage(t));
-            if bridge_closer_to_left && passage_after_right {
-                return None;
-            }
+        let misoriented = clauses.iter().any(|clause| {
+            let words = token_words(clause);
+            (words.iter().any(|w| is_left(w)) && words.iter().any(|w| is_bridge(w)))
+                || (words.iter().any(|w| is_right(w)) && words.iter().any(|w| is_passage(w)))
+        });
+        if misoriented {
+            return None;
         }
         Some(Self::StoneArch)
     }
@@ -248,21 +317,17 @@ pub(crate) async fn decorate_scene_entry(
     let Some(next) = &resolution.next_window else {
         return;
     };
-    let active = match ctx
+    let Ok(active) = ctx
         .coordinator
         .storage
         .get_open_window(&next.campaign_id)
         .await
-    {
-        Ok(active) => active,
-        Err(err) => {
-            tracing::warn!(
-                outcome = "storage_error",
-                error = %err,
-                "scene cover window lookup failed"
-            );
-            return;
-        }
+    else {
+        tracing::warn!(
+            outcome = "storage_error",
+            "scene cover window lookup failed"
+        );
+        return;
     };
     if !active
         .as_ref()
@@ -270,22 +335,21 @@ pub(crate) async fn decorate_scene_entry(
     {
         return;
     }
-    decorate(ctx, bot, sent, caption, keyboard, cover).await;
-    let active = match ctx
+    let outcome = decorate(ctx, bot, sent, caption, keyboard, cover).await;
+    if !matches!(outcome, Some(CoverOutcome::Applied | CoverOutcome::Timeout)) {
+        return;
+    }
+    let Ok(active) = ctx
         .coordinator
         .storage
         .get_open_window(&next.campaign_id)
         .await
-    {
-        Ok(active) => active,
-        Err(err) => {
-            tracing::warn!(
-                outcome = "storage_error",
-                error = %err,
-                "scene cover window recheck failed"
-            );
-            return;
-        }
+    else {
+        tracing::warn!(
+            outcome = "storage_error",
+            "scene cover window recheck failed"
+        );
+        return;
     };
     let still_open = active
         .as_ref()
@@ -293,14 +357,24 @@ pub(crate) async fn decorate_scene_entry(
     if still_open {
         return;
     }
+    let closed_kb = if let Some(rec_id) = resolution.turn_record_id.as_deref() {
+        InlineKeyboardMarkup::new(vec![vec![crate::short_post::details_button(rec_id)]])
+    } else {
+        InlineKeyboardMarkup::default()
+    };
     let cleared = observe_tg(
         &ctx.metrics,
         "editMessageReplyMarkup",
-        bot.edit_message_reply_markup(sent.chat.id, sent.id).send(),
+        bot.edit_message_reply_markup(sent.chat.id, sent.id)
+            .reply_markup(closed_kb)
+            .send(),
     )
     .await;
-    if let Err(err) = cleared {
-        tracing::warn!(error = %err, "failed to clear scene cover buttons");
+    if cleared.is_err() {
+        tracing::warn!(
+            outcome = "clear_markup_failed",
+            "failed to update closed scene cover buttons"
+        );
     }
 }
 
@@ -311,13 +385,11 @@ async fn decorate(
     caption: &str,
     keyboard: InlineKeyboardMarkup,
     cover: Cover,
-) {
+) -> Option<CoverOutcome> {
     if !ctx.illustrations.chats.contains(&sent.chat.id.0) {
-        return;
+        return None;
     }
-    let Some(bot_id) = ctx.bot_id() else {
-        return;
-    };
+    let bot_id = ctx.bot_id()?;
     let outcome = ctx
         .illustrations
         .apply(bot_id.0, cover, |file| {
@@ -341,6 +413,7 @@ async fn decorate(
             "illustration cover was not applied"
         );
     }
+    Some(outcome)
 }
 
 #[cfg(test)]
@@ -384,6 +457,20 @@ mod tests {
         );
         assert_eq!(Cover::for_scene_intro("Герои увидели мост в долине."), None);
         assert_eq!(Cover::for_scene_intro(""), None);
+    }
+
+    #[test]
+    fn scene_intro_rejects_orientation_conflicts_and_negation() {
+        for intro in [
+            "Под аркой развилка: мост слева, темный ход справа.",
+            "Под аркой развилка. Слева мост, внизу темный ход.",
+            "Под аркой развилка. Налево мост, направо темный ход.",
+            "Через арку проходит караван. На развилке темнеет, у моста стража.",
+            "Под аркой развилка. Слева темный ход, а моста, увы, нет.",
+            "Арка и развилка, слева темный ход, справа мост, но развилки здесь нет.",
+        ] {
+            assert_eq!(Cover::for_scene_intro(intro), None);
+        }
     }
 
     #[test]
@@ -474,6 +561,12 @@ mod tests {
             assert!(bytes.ends_with(&[0xFF, 0xD9]));
             assert!(bytes.len() < 500_000);
             assert!(!bytes.windows(6).any(|w| w == b"Exif\0\0"));
+            assert!(
+                !bytes
+                    .windows(b"http://ns.adobe.com/xap".len())
+                    .any(|w| w == b"http://ns.adobe.com/xap")
+            );
+            assert!(!bytes.windows(4).any(|w| w == b"jumb"));
         }
     }
 }
