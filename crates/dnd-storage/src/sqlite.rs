@@ -1715,6 +1715,7 @@ impl Storage for SqliteStorage {
               WHERE campaign_id = ?1
                 AND action_kind IN (
                     'roll_now', 'safe_fallback', 'confirm_action',
+                    'scene_menu', 'scene_stakes',
                     'vote', 'vote_option',
                     'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
                 )",
@@ -3893,7 +3894,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extend_window_callbacks_updates_vote_and_join_tokens() {
+    async fn extend_window_callbacks_updates_gameplay_tokens() {
         let storage = memory_storage().await;
         let camp = storage
             .upsert_campaign(&campaign_fixture("c-ext", -902))
@@ -3903,6 +3904,8 @@ mod tests {
             ("t-vote", "vote"),
             ("t-join", "join_fighter"),
             ("t-roll", "roll_now"),
+            ("t-scene", "scene_menu"),
+            ("t-scene-stakes", "scene_stakes"),
             ("t-repl", "replace_oneshot"),
         ] {
             storage
@@ -3921,7 +3924,18 @@ mod tests {
             .extend_window_callbacks(&camp.id, 9_000)
             .await
             .unwrap();
-        assert_eq!(updated, 3);
+        assert_eq!(updated, 5);
+        for token in ["t-scene", "t-scene-stakes"] {
+            assert_eq!(
+                storage
+                    .get_ui_callback(token, 5_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expires_at_ms,
+                9_000
+            );
+        }
         assert_eq!(
             storage
                 .get_ui_callback("t-vote", 5_000)

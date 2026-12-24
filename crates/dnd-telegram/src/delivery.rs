@@ -77,7 +77,7 @@ pub(crate) async fn send_started_oneshot(
         .await
         .unwrap_or_default();
     if let Some(actions) =
-        crate::scene_controls::published::publish_keyboard(ctx, window, &chars).await
+        crate::scene_controls::published::publish_keyboard(ctx, window, &chars, None).await
     {
         keyboard.inline_keyboard.extend(actions.inline_keyboard);
     }
@@ -265,7 +265,13 @@ pub(crate) async fn send_resolution_parts(
             .list_characters(&next.campaign_id)
             .await
             .unwrap_or_default();
-        crate::scene_controls::published::publish_keyboard(ctx, next, &chars).await
+        crate::scene_controls::published::publish_keyboard(
+            ctx,
+            next,
+            &chars,
+            chunks.first().map(String::as_str),
+        )
+        .await
     } else {
         None
     };
@@ -475,8 +481,13 @@ pub(crate) async fn send_short_resolution_parts(
                 .list_characters(&next.campaign_id)
                 .await
                 .unwrap_or_default();
-            if let Some(scene_kb) =
-                crate::scene_controls::published::publish_keyboard(ctx, next, &chars).await
+            if let Some(scene_kb) = crate::scene_controls::published::publish_keyboard(
+                ctx,
+                next,
+                &chars,
+                Some(&post.main_html),
+            )
+            .await
             {
                 rows.extend(scene_kb.inline_keyboard);
             }

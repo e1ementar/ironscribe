@@ -1631,6 +1631,7 @@ impl Storage for PostgresStorage {
               WHERE campaign_id = $1
                 AND action_kind IN (
                     'roll_now', 'safe_fallback', 'confirm_action',
+                    'scene_menu', 'scene_stakes',
                     'vote', 'vote_option',
                     'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
                 )",
@@ -2927,6 +2928,37 @@ mod tests {
 
         let saved = storage.upsert_campaign(&campaign).await.expect("insert");
         assert_eq!(saved.version, 1);
+
+        let tokens =
+            ["scene_menu", "scene_stakes"].map(|kind| (uuid::Uuid::new_v4().to_string(), kind));
+        for (token, kind) in &tokens {
+            storage
+                .put_ui_callback(&UiCallback {
+                    token: token.clone(),
+                    campaign_id: cid.clone(),
+                    user_id: UserId(10),
+                    action_kind: (*kind).into(),
+                    payload: serde_json::json!({}),
+                    expires_at_ms: 1_000,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            storage.extend_window_callbacks(&cid, 9_000).await.unwrap(),
+            2
+        );
+        for (token, _) in &tokens {
+            assert_eq!(
+                storage
+                    .get_ui_callback(token, 5_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expires_at_ms,
+                9_000
+            );
+        }
 
         let w1 = ActionWindow {
             id: WindowId(format!("pg-w-{}", uuid::Uuid::new_v4())),

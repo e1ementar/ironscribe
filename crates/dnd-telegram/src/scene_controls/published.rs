@@ -6,6 +6,7 @@ use crate::bot::{BotContext, SHARED_BUTTON_USER, now_ms, short_token, stakes_but
 use crate::delivery::callback_expiry_for_window;
 use crate::render::{escape_html, friendly_error_message};
 use crate::target::{ChatTarget, send_text_html_reply};
+use dnd_domain::memory::{EntryKind, EpistemicEntry, EpistemicStatus};
 use dnd_domain::model::{CharacterSheet, UserId};
 use dnd_domain::scenario::{SceneId, SceneKind};
 use dnd_domain::window::{ActionWindow, PlayerSlotState, WindowKind, WindowStatus};
@@ -32,6 +33,7 @@ struct PublishedMenu {
     scene_id: String,
     shared_count: usize,
     actions: Vec<SceneAction>,
+    lead_id: Option<String>,
 }
 
 fn contextual_input(
@@ -131,10 +133,47 @@ fn button(token: &str, index: usize, action: &SceneAction) -> InlineKeyboardButt
     InlineKeyboardButton::callback(label, format!("{ACTION_PREFIX}{token}:{index}"))
 }
 
+async fn public_lead(
+    ctx: &BotContext,
+    window: &ActionWindow,
+    matches: impl Fn(&EpistemicEntry) -> bool,
+) -> Option<EpistemicEntry> {
+    ctx.coordinator
+        .storage
+        .get_latest_episode_summary(&window.campaign_id)
+        .await
+        .ok()??
+        .entries
+        .into_iter()
+        .rev()
+        .find(|entry| {
+            entry.status == EpistemicStatus::ObservedFact
+                && entry.pinned
+                && !entry.resolved
+                && !entry.contested
+                && matches!(entry.kind, EntryKind::Intel | EntryKind::Lead)
+                && !entry.text.trim().is_empty()
+                && matches(entry)
+        })
+}
+
+fn add_public_lead(input: &mut SceneActionInput, entry: &EpistemicEntry) {
+    input.fresh_leads.push(FreshLeadFact {
+        lead_id: format!("l{}", dnd_storage::short_window_hash(&entry.id)),
+        label: "Проверить улику".into(),
+        effect_tag: "check_lead".into(),
+        action_text: format!("Проверяю открытую зацепку: {}", entry.text),
+        one_shot: false,
+        no_risk: false,
+        condition_version: 1,
+    });
+}
+
 pub(crate) async fn publish_keyboard(
     ctx: &BotContext,
     window: &ActionWindow,
     party: &[CharacterSheet],
+    public_html: Option<&str>,
 ) -> Option<InlineKeyboardMarkup> {
     if window.kind != WindowKind::Action
         || window.status != WindowStatus::Open
@@ -142,13 +181,25 @@ pub(crate) async fn publish_keyboard(
     {
         return None;
     }
-    let input = load_input(ctx, window, party).await?;
+    let mut input = load_input(ctx, window, party).await?;
+    let lead_id = if let Some(html) = public_html
+        && let Some(entry) = public_lead(ctx, window, |entry| {
+            html.contains(&escape_html(&entry.text))
+        })
+        .await
+    {
+        add_public_lead(&mut input, &entry);
+        Some(entry.id)
+    } else {
+        None
+    };
     let part = partition_scene_actions(None, build_scene_actions(&input));
     let shared_count = usize::from(part.urgent_defense.is_some()) + part.shared_top.len();
     let menu = PublishedMenu {
         window_id: window.id.0.clone(),
         scene_id: window.scene_id.clone(),
         shared_count,
+        lead_id,
         actions: part
             .urgent_defense
             .into_iter()
@@ -297,10 +348,15 @@ pub(super) async fn handle_callback(
         .await;
         return true;
     };
-    let Some(input) = load_input(ctx, &window, &party).await else {
+    let Some(mut input) = load_input(ctx, &window, &party).await else {
         answer_toast(bot, ctx, q, "Эта сцена недоступна.", false).await;
         return true;
     };
+    if let Some(lead_id) = &menu.lead_id
+        && let Some(entry) = public_lead(ctx, &window, |entry| &entry.id == lead_id).await
+    {
+        add_public_lead(&mut input, &entry);
+    }
     let current = build_scene_actions(&input);
     let available =
         |action: &SceneAction| can_use(action, user, &input) && current.contains(action);

@@ -42,6 +42,8 @@ async fn telegram_stub(
             message_id += 1;
             payload["sent_id"] = json!(message_id);
             json!({"message_id": message_id, "date": 1, "chat": chat, "text": payload["text"]})
+        } else if path.ends_with("/editmessagereplymarkup") {
+            json!({"message_id": payload["message_id"], "date": 1, "chat": chat, "text": "Карточка"})
         } else {
             assert!(path.ends_with("/answercallbackquery"), "{path}");
             json!(true)
@@ -116,8 +118,9 @@ impl TestBot {
         }
     }
 
-    fn query(&self, user: i64, data: &str, topic: Option<i32>) -> CallbackQuery {
-        let mut message = json!({"message_id":21, "date":1, "chat": self.chat, "text":"Сцена"});
+    fn query(&self, user: i64, data: &str, topic: Option<i32>, message_id: i64) -> CallbackQuery {
+        let mut message =
+            json!({"message_id":message_id, "date":1, "chat": self.chat, "text":"Сцена"});
         if let Some(topic) = topic {
             message["is_topic_message"] = json!(true);
             message["message_thread_id"] = json!(topic);
@@ -129,7 +132,7 @@ impl TestBot {
     }
 
     async fn click(&self, data: &str, user: i64, topic: Option<i32>) {
-        let query = self.query(user, data, topic);
+        let query = self.query(user, data, topic, 21);
         crate::bot::handle_callback(self.bot.clone(), query, self.ctx.clone())
             .await
             .unwrap();
@@ -256,10 +259,46 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
                 .iter()
                 .all(|request| request.get("sent_id").is_none())
         );
+        if chat_id < 0 {
+            api.ctx
+                .coordinator
+                .join_with_pregen(
+                    &campaign.id,
+                    UserId(11),
+                    dnd_rules::pregens::PregenArchetype::Fighter,
+                )
+                .await
+                .unwrap();
+            let safe = find_button(card, "🛡 Безопасно");
+            let query = api.query(10, safe, None, card["sent_id"].as_i64().unwrap());
+            crate::bot::handle_callback(api.bot.clone(), query, api.ctx.clone())
+                .await
+                .unwrap();
+            let result = api.requests();
+            assert!(result.iter().any(|request| {
+                request["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Выбран безопасный вариант"))
+            }));
+            assert!(!format!("{result:?}").contains("ЛИЧНЫЙ ОБХОД"));
+            let window = api
+                .ctx
+                .coordinator
+                .storage
+                .get_open_window(&campaign.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                window.slots.get(&UserId(10)),
+                Some(PlayerSlotState::ActionRecorded { ready: true, .. })
+            ));
+        }
     }
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn scene_buttons_recheck_the_window_scene_and_hero() {
     let mut api = TestBot::new(json!({"id":10,"type":"private","first_name":"Test"})).await;
     let coordinator = api.ctx.coordinator.clone();
@@ -269,7 +308,9 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
         .unwrap();
     let storage = &coordinator.storage;
     let mut party = storage.list_characters(&campaign.id).await.unwrap();
-    let actions = publish_keyboard(&api.ctx, &original, &party).await.unwrap();
+    let actions = publish_keyboard(&api.ctx, &original, &party, None)
+        .await
+        .unwrap();
     let label = |row: &InlineKeyboardButton| row.text.clone();
     let social = actions.inline_keyboard[0]
         .iter()
@@ -284,8 +325,21 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
     let mut window = original.clone();
     window.scene_id = "ambush".into();
     let changed = storage.upsert_window(&window).await.unwrap();
+    let mut entry = EpistemicEntry::new(
+        "trail",
+        campaign.id.clone(),
+        EpistemicStatus::ObservedFact,
+        "Следы ведут к люку.",
+        campaign.turn,
+    );
+    entry.kind = EntryKind::Intel;
+    entry.pinned = true;
+    let mut summary =
+        dnd_domain::memory::EpisodeSummary::new("public-trail", campaign.id.clone(), 1);
+    summary.entries.push(entry);
+    storage.save_episode_summary(&summary).await.unwrap();
     let resolution = serde_json::from_value(json!({
-        "window_id":"previous", "campaign_id":campaign.id, "narration":"Начался бой.",
+        "window_id":"previous", "campaign_id":campaign.id, "narration":"Начался бой. Следы ведут к люку.",
         "roll_summaries":[], "next_scene_id":changed.scene_id, "next_window":changed,
         "is_campaign_finished":false, "state_changes":[]
     }))
@@ -306,7 +360,15 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
         .find(|msg| !msg["reply_markup"].is_null())
         .unwrap();
     let cover = find_button(&combat, "Искать укрытие");
-    assert!(find_button(&combat, "Оценить угрозу").len() <= 64);
+    let clue = find_button(&combat, "Проверить улику");
+    assert!(clue.len() <= 64);
+    summary.entries[0].resolved = true;
+    storage.save_episode_summary(&summary).await.unwrap();
+    api.click(clue, 10, None).await;
+    assert_eq!(
+        api.requests()[0]["text"],
+        "Эта возможность больше недоступна."
+    );
     let (prefix, _) = cover.rsplit_once(':').unwrap();
     api.click(&format!("{prefix}:999"), 10, None).await;
     assert_eq!(api.requests()[0]["text"], "Это действие недоступно.");
