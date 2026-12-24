@@ -124,10 +124,9 @@ struct Cli {
     #[arg(
         long,
         env = "ILLUSTRATED_CHAT_IDS",
-        value_delimiter = ',',
         allow_hyphen_values = true
     )]
-    illustrated_chat_ids: Vec<i64>,
+    illustrated_chat_ids: Option<String>,
 
     /// Enable opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` with automatic HTML fallback
     #[arg(
@@ -218,6 +217,55 @@ struct Cli {
     /// Probe local `/healthz` endpoint and exit 0 (healthy) or 1 (unhealthy) for container `HEALTHCHECK`
     #[arg(long, default_value_t = false)]
     healthcheck: bool,
+}
+
+/// Parses `ILLUSTRATED_CHAT_IDS`: comma-separated i64 group ids, empties skipped.
+fn parse_illustrated_chat_ids(raw: Option<&str>) -> Result<Vec<i64>> {
+    let mut ids = Vec::new();
+    let Some(raw) = raw else {
+        return Ok(ids);
+    };
+    for (position, item) in raw.split(',').enumerate() {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let id = item.parse::<i64>().map_err(|error| {
+            anyhow::anyhow!(
+                "invalid ILLUSTRATED_CHAT_IDS entry {item:?} at position {position}: {error}"
+            )
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod illustrated_chat_ids_tests {
+    use super::parse_illustrated_chat_ids;
+
+    #[test]
+    fn none_blank_and_whitespace_parse_to_empty() {
+        assert_eq!(parse_illustrated_chat_ids(None).unwrap(), Vec::new());
+        assert_eq!(parse_illustrated_chat_ids(Some("")).unwrap(), Vec::new());
+        assert_eq!(parse_illustrated_chat_ids(Some("   ")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn trims_items_and_skips_empty_ones() {
+        assert_eq!(
+            parse_illustrated_chat_ids(Some("-1001, -1002,")).unwrap(),
+            vec![-1001, -1002]
+        );
+    }
+
+    #[test]
+    fn invalid_token_error_keeps_context() {
+        let error = parse_illustrated_chat_ids(Some("-1001, oops")).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("oops"), "{message}");
+        assert!(message.contains("ILLUSTRATED_CHAT_IDS"), "{message}");
+    }
 }
 
 impl fmt::Debug for Cli {
@@ -1633,13 +1681,22 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         anyhow::anyhow!("failed to build Telegram HTTP client: {}", e.without_url())
     })?;
     let bot = build_styled_bot(bot_token, tg_http_client, metrics.clone());
+    let illustrated_chat_ids = parse_illustrated_chat_ids(cli.illustrated_chat_ids.as_deref())?;
+    for chat_id in &illustrated_chat_ids {
+        if *chat_id >= 0 {
+            tracing::warn!(
+                chat_id = *chat_id,
+                "illustrated chat id is non-negative; expected a negative group id"
+            );
+        }
+    }
     let ctx = Arc::new(
         BotContext::new(coordinator, metrics)
             .with_donate_url(cli.donate_url)
             .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
             .with_monetization(monetization)
             .with_short_delivery_enabled(cli.short_delivery_enabled)
-            .with_illustrated_chats(cli.illustrated_chat_ids)
+            .with_illustrated_chats(illustrated_chat_ids)
             .with_rich_messages_enabled(cli.rich_messages_enabled),
     );
 

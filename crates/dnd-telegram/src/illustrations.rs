@@ -17,6 +17,23 @@ use crate::{TgBot, observe_tg};
 
 const COVER_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CoverOutcome {
+    Applied,
+    Timeout,
+    ApiError,
+}
+
+impl CoverOutcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Timeout => "timeout",
+            Self::ApiError => "api_error",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Cover {
     HarborTavern,
@@ -60,7 +77,7 @@ pub(crate) struct OpeningCovers {
 }
 
 impl OpeningCovers {
-    async fn apply<F, Fut>(&self, bot: u64, cover: Cover, mut edit: F)
+    async fn apply<F, Fut>(&self, bot: u64, cover: Cover, mut edit: F) -> CoverOutcome
     where
         F: FnMut(InputFile) -> Fut,
         Fut: Future<Output = ResponseResult<Message>>,
@@ -75,11 +92,17 @@ impl OpeningCovers {
             if let Some(id) = cached {
                 match edit(InputFile::file_id(id.clone())).await {
                     Ok(sent) => return Ok(sent),
-                    Err(RequestError::Api(
-                        ApiError::WrongFileId
-                        | ApiError::WrongFileIdOrUrl
-                        | ApiError::FileIdInvalid,
-                    )) => {
+                    Err(RequestError::Api(err)) => {
+                        if matches!(
+                            &err,
+                            ApiError::MessageNotModified
+                                | ApiError::MessageToEditNotFound
+                                | ApiError::MessageCantBeEdited
+                                | ApiError::ChatNotFound
+                                | ApiError::BotKicked
+                        ) {
+                            return Err(RequestError::Api(err));
+                        }
                         if let Ok(mut files) = self.files.lock()
                             && files.get(&key) == Some(&id)
                         {
@@ -91,11 +114,17 @@ impl OpeningCovers {
             }
             edit(cover.upload()).await
         };
-        if let Ok(Ok(sent)) = tokio::time::timeout(COVER_TIMEOUT, attempt).await
-            && let Some(size) = sent.photo().and_then(|sizes| sizes.last())
-            && let Ok(mut files) = self.files.lock()
-        {
-            files.insert(key, size.file.id.clone());
+        match tokio::time::timeout(COVER_TIMEOUT, attempt).await {
+            Err(_elapsed) => CoverOutcome::Timeout,
+            Ok(Ok(sent)) => {
+                if let Some(size) = sent.photo().and_then(|sizes| sizes.last())
+                    && let Ok(mut files) = self.files.lock()
+                {
+                    files.insert(key, size.file.id.clone());
+                }
+                CoverOutcome::Applied
+            }
+            Ok(Err(_)) => CoverOutcome::ApiError,
         }
     }
 }
@@ -117,8 +146,10 @@ pub(crate) async fn decorate_opening(
     let Some(bot_id) = ctx.bot_id() else {
         return;
     };
-    ctx.opening_covers
-        .apply(bot_id.0, Cover::for_opening(public_intro), |file| {
+    let cover = Cover::for_opening(public_intro);
+    let outcome = ctx
+        .opening_covers
+        .apply(bot_id.0, cover, |file| {
             let photo = InputMediaPhoto::new(file)
                 .caption(caption)
                 .parse_mode(ParseMode::Html)
@@ -132,6 +163,13 @@ pub(crate) async fn decorate_opening(
             )
         })
         .await;
+    if outcome != CoverOutcome::Applied {
+        tracing::warn!(
+            cover = ?cover,
+            outcome = outcome.as_str(),
+            "opening cover was not applied"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +224,47 @@ mod tests {
         assert_eq!(requests[3], "second");
         for index in [0, 2, 4] {
             assert!(requests[index].as_str().unwrap().starts_with("attach://"));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_api_error_evicts_cache_and_reuploads_once() {
+        let catalog = OpeningCovers::default();
+        let mut requests = Vec::new();
+        let photo = |id: &str| {
+            serde_json::from_value(json!({
+                "message_id": 1, "date": 1, "chat": {"id": 9, "type": "private", "first_name": "A"},
+                "photo": [{"file_id": id, "file_unique_id": "unique", "width": 10, "height": 10}]
+            }))
+            .unwrap()
+        };
+        let mut responses = VecDeque::from([
+            Ok(photo("cached")),
+            Err(RequestError::Api(ApiError::Unknown(
+                "wrong remote file identifier specified".into(),
+            ))),
+            Ok(photo("fresh")),
+        ]);
+        let mut edit = |file: InputFile| {
+            requests.push(serde_json::to_value(file).unwrap());
+            ready(responses.pop_front().unwrap())
+        };
+        catalog.apply(1, Cover::HarborTavern, &mut edit).await;
+        catalog.apply(1, Cover::HarborTavern, &mut edit).await;
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].as_str().unwrap().starts_with("attach://"));
+        assert_eq!(requests[1], "cached");
+        assert!(requests[2].as_str().unwrap().starts_with("attach://"));
+    }
+
+    #[test]
+    fn embedded_jpegs_use_jpeg_markers_and_stay_under_the_size_budget() {
+        let harbor: &[u8] = include_bytes!("../assets/illustrations/harbor-tavern-v1.jpg");
+        let fantasy: &[u8] = include_bytes!("../assets/illustrations/fantasy-road-v1.jpg");
+        for bytes in [harbor, fantasy] {
+            assert!(bytes.starts_with(&[0xFF, 0xD8]));
+            assert!(bytes.ends_with(&[0xFF, 0xD9]));
+            assert!(bytes.len() < 500_000);
         }
     }
 }

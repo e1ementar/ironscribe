@@ -5,10 +5,10 @@ ImageGen tool, then encoded as JPEGs without source metadata. They are contribut
 under the repository's MIT OR Apache-2.0 terms. There are no third-party source
 images. The filename version identifies the exact artwork.
 
-| Asset | Version | Public tags |
-| --- | --- | --- |
-| `harbor-tavern-v1.jpg` | 1 | Fantasy, harbor, tavern, rain |
-| `fantasy-road-v1.jpg` | 1 | Fantasy, road, foothills |
+| Asset | Version | Dimensions | SHA-256 | Public tags |
+| --- | --- | --- | --- | --- |
+| `harbor-tavern-v1.jpg` | 1 | 1536x1024 | 2cfbd44a064630443354fe0d47a1ccbc02584afef5ad001deb74b46070c0bdae | Fantasy, harbor, tavern, rain |
+| `fantasy-road-v1.jpg` | 1 | 1536x1024 | 16fbf54d7f8c05aaefbffac03e4c886411443521114253ed51b40beb220af995 | Fantasy, road, foothills |
 
 ## Generation prompts
 
