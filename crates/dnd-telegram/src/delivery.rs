@@ -56,6 +56,7 @@ pub(crate) async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> 
             .map_or(true, |s| s.short_delivery_enabled)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn send_started_oneshot(
     bot: &TgBot,
     target: ChatTarget,
@@ -138,10 +139,38 @@ pub(crate) async fn send_started_oneshot(
         .await
         .map(|(_, intro)| intro)
         .unwrap_or_default();
-    let (opening, atmosphere) = crate::short_post::opening_prose(&player_intro);
-    blocks.extend(render_dm_html_chunks(&opening, TELEGRAM_MAX_UTF16 - 128));
-    blocks.extend(render_dm_html_chunks(&atmosphere, TELEGRAM_MAX_UTF16 - 128));
-    blocks.push("\n<b>Что делаете?</b>".to_owned());
+    // Full delivery keeps the intro's original paragraph order: normalize typography
+    // per paragraph, skip leading prose-less paragraphs, and never reorder sentences.
+    let mut intro_paragraphs: Vec<String> = player_intro
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(crate::short_post::normalize_ru_text)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let first_prose = intro_paragraphs
+        .iter()
+        .position(|p| crate::short_post::count_prose_words(p) > 0)
+        .unwrap_or(intro_paragraphs.len());
+    intro_paragraphs.drain(..first_prose);
+    if intro_paragraphs.is_empty() {
+        intro_paragraphs
+            .push("Осмотритесь: что здесь происходит и что можно проверить сразу.".to_owned());
+    }
+    let rendered_intro = intro_paragraphs.join("\n\n");
+    for (idx, para) in intro_paragraphs.iter().enumerate() {
+        let mut chunks = render_dm_html_chunks(para, TELEGRAM_MAX_UTF16 - 128);
+        if idx > 0
+            && let Some(first_chunk) = chunks.first_mut()
+        {
+            first_chunk.insert(0, '\n');
+        }
+        blocks.extend(chunks);
+    }
+    if !crate::short_post::ends_with_question(&rendered_intro) {
+        blocks.push("\n<b>Что делаете?</b>".to_owned());
+    }
     if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
         && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
     {
@@ -1225,6 +1254,80 @@ mod opening_tests {
             assert!(text.to_lowercase().contains(hint), "{text}");
             assert!(!text.contains("HIDDEN_"));
             assert!(request["reply_markup"]["inline_keyboard"].is_array());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_delivery_keeps_single_paragraph_intro_order() {
+        let bundled = starter_oneshot_ashen_dawn();
+        let first_sentence = "Первая строка ливня стучит по крыше гильдии.";
+        let last_sentence = "У камина спорят о пропавших учениках и цене молчания.";
+        let long_intro = format!(
+            "{first_sentence} {}{last_sentence}",
+            "Между строк повторяется одна и та же тревога. ".repeat(12)
+        );
+        for added in [first_sentence, last_sentence, long_intro.as_str()] {
+            assert!(!added.contains('ё'), "added string has ё: {added}");
+            assert!(!added.contains('Ё'), "added string has Ё: {added}");
+            assert!(!added.contains('—'), "added string has em dash: {added}");
+        }
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+        let coordinator = Arc::new(TurnCoordinator::new(
+            Arc::new(storage),
+            Arc::new(MockLlmProvider::new(Vec::new())),
+            "mock".to_owned(),
+            bundled.clone(),
+        ));
+        let (campaign, window) = coordinator
+            .start_oneshot(103, None, UserId(1), WindowPreset::LiveEvening15m, 1_000)
+            .await
+            .unwrap();
+        let mut graph = bundled.clone();
+        let scene = graph
+            .scenes
+            .get_mut(&SceneId(window.scene_id.clone()))
+            .unwrap();
+        scene.player_intro = long_intro.clone();
+        coordinator
+            .storage
+            .save_campaign_scenario(&campaign.id, &graph)
+            .await
+            .unwrap();
+        let metrics = Arc::new(Metrics::new("test", "sqlite"));
+        let ctx = BotContext::new(coordinator, metrics).with_short_delivery_enabled(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bot = loopback_bot(&listener, ctx.metrics.clone());
+        let server = tokio::spawn(capture_opening(listener, 103, true));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send_started_oneshot(
+                &bot,
+                ChatTarget::from_db(103, None),
+                &ctx,
+                &campaign,
+                &window,
+                true,
+                1_000,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = server.await.unwrap();
+        let text = request["text"].as_str().unwrap();
+        let first_pos = text
+            .find(first_sentence)
+            .expect("first sentence was lost in full delivery");
+        let last_pos = text
+            .find(last_sentence)
+            .expect("last sentence was lost in full delivery");
+        assert!(first_pos < last_pos, "intro order was reordered: {text}");
+        assert!(text.contains("Что делаете?"));
+        if let Some((intro_region, _)) = text.split_once("\n<b>Что делаете?</b>") {
+            assert!(!intro_region.contains('ё'), "{intro_region}");
+            assert!(!intro_region.contains('Ё'), "{intro_region}");
+            assert!(!intro_region.contains('—'), "{intro_region}");
         }
     }
 }
