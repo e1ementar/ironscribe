@@ -120,7 +120,7 @@ struct Cli {
     )]
     short_delivery_enabled: bool,
 
-    /// Comma-separated Telegram group IDs that opt into illustrated opening posts.
+    /// Comma-separated Telegram group IDs that opt into illustrated openings and scenes.
     #[arg(long, env = "ILLUSTRATED_CHAT_IDS", allow_hyphen_values = true)]
     illustrated_chat_ids: Option<String>,
 
@@ -860,6 +860,14 @@ impl Storage for InstrumentedStorage {
             "mark_delivery_succeeded",
             t0,
             self.inner.mark_delivery_succeeded(id, now_ms).await,
+        )
+    }
+    async fn mark_first_delivery_part(&self, id: &str) -> dnd_storage::Result<bool> {
+        let t0 = Instant::now();
+        self.observe(
+            "mark_first_delivery_part",
+            t0,
+            self.inner.mark_first_delivery_part(id).await,
         )
     }
     async fn mark_delivery_failed(
