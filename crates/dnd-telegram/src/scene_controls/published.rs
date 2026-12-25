@@ -18,7 +18,7 @@ use dnd_engine::scene_actions::{
 use dnd_storage::UiCallback;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use teloxide::prelude::Request as _;
+use teloxide::prelude::{Request as _, Requester as _};
 use teloxide::types::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
 };
@@ -418,7 +418,7 @@ pub(super) async fn handle_callback(
             lead_id: menu.lead_id.clone(),
             actions: extra,
         };
-        let _ = storage
+        if storage
             .put_ui_callback(&UiCallback {
                 token: fresh_token.clone(),
                 campaign_id: window.campaign_id.clone(),
@@ -427,7 +427,19 @@ pub(super) async fn handle_callback(
                 payload: serde_json::to_value(&fresh_menu).unwrap_or_default(),
                 expires_at_ms: callback_expiry_for_window(&window, now),
             })
+            .await
+            .is_err()
+        {
+            answer_toast(
+                bot,
+                ctx,
+                q,
+                "Не удалось открыть меню. Попробуйте еще раз.",
+                false,
+            )
             .await;
+            return true;
+        }
         let kb = InlineKeyboardMarkup::new(
             fresh_menu
                 .actions
@@ -447,7 +459,23 @@ pub(super) async fn handle_callback(
                 .reply_markup(kb.clone())
                 .send()
                 .await;
-            if sent.is_ok() {
+            let delivered = match sent {
+                Ok(m) if m.is_ephemeral() => true,
+                Ok(non_eph) => {
+                    if non_eph.message_id.0 > 0 {
+                        let _ = crate::observe_tg(
+                            &ctx.metrics,
+                            "deleteMessage",
+                            bot.delete_message(target.chat_id, non_eph.message_id)
+                                .send(),
+                        )
+                        .await;
+                    }
+                    false
+                }
+                Err(_) => false,
+            };
+            if delivered {
                 answer_toast(bot, ctx, q, "", false).await;
             } else if let Ok(sent) = send_text_html_reply(
                 bot,
@@ -729,7 +757,23 @@ async fn show_stakes(
                 .parse_mode(ParseMode::Html)
                 .send()
                 .await;
-            if sent.is_ok() {
+            let delivered = match sent {
+                Ok(m) if m.is_ephemeral() => true,
+                Ok(non_eph) => {
+                    if non_eph.message_id.0 > 0 {
+                        let _ = crate::observe_tg(
+                            &ctx.metrics,
+                            "deleteMessage",
+                            bot.delete_message(target.chat_id, non_eph.message_id)
+                                .send(),
+                        )
+                        .await;
+                    }
+                    false
+                }
+                Err(_) => false,
+            };
+            if delivered {
                 answer_toast(bot, ctx, q, "", false).await;
             } else {
                 answer_toast(bot, ctx, q, &plain, true).await;
