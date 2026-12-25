@@ -505,18 +505,12 @@ pub async fn send_secret_teasers(
 }
 
 fn compact_secret(title: &str, body: &str) -> Option<String> {
-    let budget = dnd_engine::storyteller::prose_words(
-        dnd_engine::post_decision::PrimaryPostKind::PrivateSecret,
+    let html = format!(
+        "🔒 <b>Личная тайна: {}</b>\n\n{}",
+        crate::bot::escape_html(title),
+        crate::bot::escape_html(body),
     );
-    (body.split_whitespace().count() <= budget
-        && title.encode_utf16().count() + body.encode_utf16().count() <= 490)
-        .then(|| {
-            format!(
-                "🔒 <b>Личная тайна: {}</b>\n\n{}",
-                crate::bot::escape_html(title),
-                crate::bot::escape_html(body),
-            )
-        })
+    (html.encode_utf16().count() <= 3_800).then_some(html)
 }
 
 async fn secret_private_link(

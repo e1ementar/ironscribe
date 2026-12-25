@@ -56,6 +56,68 @@ pub(crate) async fn is_short_delivery_active(ctx: &BotContext, chat_id: i64) -> 
             .map_or(true, |s| s.short_delivery_enabled)
 }
 
+async fn send_short_start(
+    bot: &TgBot,
+    target: ChatTarget,
+    ctx: &BotContext,
+    campaign: &Campaign,
+    window: &ActionWindow,
+    is_private: bool,
+    keyboard: InlineKeyboardMarkup,
+) -> ResponseResult<()> {
+    let player_intro = ctx
+        .coordinator
+        .scene_intro_for_campaign(&campaign.id, &window.scene_id)
+        .await
+        .map(|(_, intro)| intro)
+        .unwrap_or_default();
+    let post = crate::short_post::render_short_start_with_tone(
+        &campaign.name,
+        &player_intro,
+        window.deadline_ms,
+        is_private,
+        campaign.settings.tone,
+    );
+    let detail = format!(
+        "kind={} prose_words={} visible_chars={} has_journal={}",
+        post.kind.as_str(),
+        post.prose_words,
+        post.visible_chars,
+        post.journal_html.is_some()
+    );
+    dnd_telemetry::log_biz_event(
+        "short_post_rendered",
+        target.chat_id.0,
+        None,
+        Some(&campaign.id.0),
+        &detail,
+    );
+    let combined_keyboard = keyboard;
+    let sent = send_text_html(
+        bot,
+        &ctx.metrics,
+        target,
+        &post.main_html,
+        Some(combined_keyboard.clone()),
+    )
+    .await?;
+    record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id).await;
+    if !is_private {
+        crate::illustrations::decorate_opening(
+            ctx,
+            bot,
+            &sent,
+            &post,
+            combined_keyboard,
+            &player_intro,
+            window,
+        )
+        .await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn send_started_oneshot(
     bot: &TgBot,
     target: ChatTarget,
@@ -66,84 +128,67 @@ pub(crate) async fn send_started_oneshot(
     now: u64,
 ) -> ResponseResult<()> {
     let expires_at = callback_expiry_for_window(window, now);
-    let keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
+    let mut keyboard = match build_join_keyboard(ctx, &campaign.id, expires_at).await {
         Ok(keyboard) => keyboard,
         Err(err) => return report_error_with_ctx(bot, target, ctx, err).await,
     };
+    let chars = ctx
+        .coordinator
+        .storage
+        .list_characters(&campaign.id)
+        .await
+        .unwrap_or_default();
+    if let Some(actions) =
+        crate::scene_controls::published::publish_keyboard(ctx, window, &chars, None).await
+    {
+        keyboard.inline_keyboard.extend(actions.inline_keyboard);
+    }
     if is_short_delivery_active(ctx, target.chat_id.0).await {
-        let player_intro = ctx
-            .coordinator
-            .scene_intro_for_campaign(&campaign.id, &window.scene_id)
-            .await
-            .map(|(_, intro)| intro)
-            .unwrap_or_default();
-        let post = crate::short_post::render_short_start_with_tone(
-            &campaign.name,
-            &player_intro,
-            window.deadline_ms,
-            is_private,
-            campaign.settings.tone,
-        );
-        let detail = format!(
-            "kind={} prose_words={} visible_chars={} has_journal={}",
-            post.kind.as_str(),
-            post.prose_words,
-            post.visible_chars,
-            post.journal_html.is_some()
-        );
-        dnd_telemetry::log_biz_event(
-            "short_post_rendered",
-            target.chat_id.0,
-            None,
-            Some(&campaign.id.0),
-            &detail,
-        );
-        let mut combined_keyboard = keyboard;
-        if window.status == dnd_domain::window::WindowStatus::Open
-            && window.kind == dnd_domain::window::WindowKind::Action
-        {
-            let w_hash = crate::scene_controls::window_short_hash(&window.id.0);
-            if combined_keyboard.inline_keyboard.len() < 3 {
-                combined_keyboard.inline_keyboard.push(vec![
-                    InlineKeyboardButton::callback(
-                        "Свой ход ↩",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_FREE),
-                    ),
-                    InlineKeyboardButton::callback(
-                        "Еще",
-                        format!("{}{w_hash}", crate::CB_PREFIX_SCENE_MORE),
-                    ),
-                ]);
-            }
-        }
-        let sent = send_text_html(
-            bot,
-            &ctx.metrics,
-            target,
-            &post.main_html,
-            Some(combined_keyboard),
-        )
-        .await?;
-        record_window_prompt_message(&ctx.coordinator.storage, &campaign.id, &window.id, sent.id)
-            .await;
-        return Ok(());
+        return send_short_start(bot, target, ctx, campaign, window, is_private, keyboard).await;
     }
     let mut blocks = vec![format!(
         "<b>Приключение «{}» началось.</b>",
         escape_html(&campaign.name)
     )];
-    if let Some((title, seed)) = ctx
+    let player_intro = ctx
         .coordinator
         .scene_intro_for_campaign(&campaign.id, &window.scene_id)
         .await
-    {
-        blocks.push(format!("\n<b>Сцена: {}</b>", escape_html(&title)));
-        blocks.extend(render_dm_html_chunks(&seed, TELEGRAM_MAX_UTF16 - 128));
+        .map(|(_, intro)| intro)
+        .unwrap_or_default();
+    // Full delivery keeps the intro's original paragraph order: normalize typography
+    // per paragraph, skip leading prose-less paragraphs, and never reorder sentences.
+    let mut intro_paragraphs: Vec<String> = player_intro
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(crate::short_post::normalize_ru_text)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let first_prose = intro_paragraphs
+        .iter()
+        .position(|p| crate::short_post::count_prose_words(p) > 0)
+        .unwrap_or(intro_paragraphs.len());
+    intro_paragraphs.drain(..first_prose);
+    if intro_paragraphs.is_empty() {
+        intro_paragraphs
+            .push("Осмотритесь: что здесь происходит и что можно проверить сразу.".to_owned());
+    }
+    let rendered_intro = intro_paragraphs.join("\n\n");
+    for (idx, para) in intro_paragraphs.iter().enumerate() {
+        let mut chunks = render_dm_html_chunks(para, TELEGRAM_MAX_UTF16 - 128);
+        if idx > 0
+            && let Some(first_chunk) = chunks.first_mut()
+        {
+            first_chunk.insert(0, '\n');
+        }
+        blocks.extend(chunks);
+    }
+    if !crate::short_post::ends_with_question(&rendered_intro) {
         blocks.push("\n<b>Что делаете?</b>".to_owned());
     }
-    if let Ok(chars) = ctx.coordinator.storage.list_characters(&campaign.id).await
-        && let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner)
-    {
+    if let Some(owner_hero) = chars.iter().find(|c| c.owner == campaign.owner) {
         blocks.push(format!("\n{}", format_hero_card(owner_hero)));
     }
     let hint = if is_private {
@@ -267,7 +312,31 @@ pub(crate) async fn send_resolution_parts(
         .await;
     }
     let chunks = format_resolution_chunks(res, is_private);
+    let action_keyboard = if start_part == 0
+        && !res.is_campaign_finished
+        && let Some(next) = &res.next_window
+        && next.kind == WindowKind::Action
+        && res
+            .post_decision
+            .as_ref()
+            .is_none_or(|d| d.allows_action_keyboard)
+    {
+        let chars = storage
+            .list_characters(&next.campaign_id)
+            .await
+            .unwrap_or_default();
+        crate::scene_controls::published::publish_keyboard(
+            ctx,
+            next,
+            &chars,
+            chunks.first().map(String::as_str),
+        )
+        .await
+    } else {
+        None
+    };
     let mut recorded_prompt = false;
+    let last_non_empty = chunks.iter().rposition(|c| !c.trim().is_empty());
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let part_idx = u32::try_from(idx).unwrap_or(u32::MAX);
@@ -280,12 +349,15 @@ pub(crate) async fn send_resolution_parts(
             }
             continue;
         }
-        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, None).await {
+        let keyboard = (Some(idx) == last_non_empty)
+            .then(|| action_keyboard.clone())
+            .flatten();
+        let sent = match send_text_html(bot, &ctx.metrics, target, chunk, keyboard.clone()).await {
             Ok(msg) => msg,
             Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
                 let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
                 target.chat_id = new_id;
-                send_text_html(bot, &ctx.metrics, target, chunk, None).await?
+                send_text_html(bot, &ctx.metrics, target, chunk, keyboard).await?
             }
             Err(err) => return Err(err),
         };
@@ -426,6 +498,8 @@ pub(crate) async fn send_short_resolution_parts(
     );
 
     let mut main_sent_id: Option<MessageId> = None;
+    let mut sent_main: Option<Message> = None;
+    let mut kb_for_cover: Option<InlineKeyboardMarkup> = None;
     if start_part == 0 {
         let mut rows = Vec::new();
         if !res.is_campaign_finished
@@ -472,8 +546,13 @@ pub(crate) async fn send_short_resolution_parts(
                 .list_characters(&next.campaign_id)
                 .await
                 .unwrap_or_default();
-            if let Some(scene_kb) =
-                crate::scene_controls::build_shared_scene_keyboard_from_state(next, &chars, false)
+            if let Some(scene_kb) = crate::scene_controls::published::publish_keyboard(
+                ctx,
+                next,
+                &chars,
+                Some(&post.main_html),
+            )
+            .await
             {
                 let reserve_details = usize::from(res.turn_record_id.is_some());
                 let max_scene_rows = 3usize.saturating_sub(rows.len() + reserve_details);
@@ -490,18 +569,40 @@ pub(crate) async fn send_short_resolution_parts(
                 Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
                     let _ = storage.migrate_chat(target.chat_id.0, new_id.0).await;
                     target.chat_id = new_id;
-                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb).await?
+                    send_text_html(bot, &ctx.metrics, target, &post.main_html, kb.clone()).await?
                 }
                 Err(err) => return Err(err),
             };
         main_sent_id = Some(sent.id);
-        if let Some(id) = delivery_id
-            && let Err(err) = storage.mark_delivery_progress(id, 1).await
-        {
-            tracing::warn!(delivery_id = id, error = %err, "mark_delivery_progress(1) failed");
-        }
+        let first_part_recorded = if let Some(id) = delivery_id {
+            match storage.mark_first_delivery_part(id).await {
+                Ok(recorded) => {
+                    if !recorded {
+                        tracing::warn!(
+                            delivery_id = id,
+                            outcome = "cas_lost",
+                            "mark_first_delivery_part returned false after initial send"
+                        );
+                    }
+                    recorded
+                }
+                Err(err) => {
+                    tracing::warn!(delivery_id = id, error = %err, "mark_first_delivery_part failed");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if let Some(next) = res.next_window.as_ref() {
             record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
+        }
+        if first_part_recorded
+            && !is_private
+            && let Some(keyboard) = kb
+        {
+            sent_main = Some(sent);
+            kb_for_cover = Some(keyboard);
         }
     }
 
@@ -530,6 +631,11 @@ pub(crate) async fn send_short_resolution_parts(
         {
             record_window_prompt_message(storage, &next.campaign_id, &next.id, sent.id).await;
         }
+    }
+
+    if let (Some(sent_main), Some(kb_for_cover)) = (sent_main, kb_for_cover) {
+        crate::illustrations::decorate_scene_entry(ctx, bot, &sent_main, &post, kb_for_cover, res)
+            .await;
     }
 
     let side_effect_boundary = if post.journal_html.is_some() { 2 } else { 1 };
@@ -1059,5 +1165,245 @@ pub(crate) async fn deadline_sweeper(bot: TgBot, ctx: Arc<BotContext>, cancel: C
 
         send_deadline_reminders(&bot, &ctx, now_ms()).await;
         ctx.metrics.record_sweeper_tick(t0.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+    use dnd_ai::mock::MockLlmProvider;
+    use dnd_domain::scenario::{SceneId, starter_oneshot_ashen_dawn};
+    use dnd_domain::window::WindowPreset;
+    use dnd_engine::TurnCoordinator;
+    use dnd_storage::{Storage, sqlite::SqliteStorage};
+    use dnd_telemetry::Metrics;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn capture_opening(
+        listener: TcpListener,
+        chat_id: i64,
+        is_private: bool,
+    ) -> serde_json::Value {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(
+            line.to_ascii_lowercase()
+                .starts_with("post /bot123:test/sendmessage "),
+            "{line}"
+        );
+        let mut content_length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body).await.unwrap();
+        let chat = if is_private {
+            json!({"id": chat_id, "type": "private", "first_name": "Test"})
+        } else {
+            json!({"id": chat_id, "type": "supergroup", "title": "Test"})
+        };
+        let response = json!({"ok": true, "result": {
+            "message_id": 41, "date": 1, "chat": chat, "text": "Opening"
+        }})
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        );
+        reader
+            .get_mut()
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn loopback_bot(listener: &TcpListener, metrics: Arc<Metrics>) -> TgBot {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let inner = Bot::with_client("123:test", client.clone()).set_api_url(url.parse().unwrap());
+        let observer = Arc::new(crate::MetricsRawObserver { metrics });
+        let raw = tg_raw::TgRaw::new(client, &url, "123:test", observer);
+        tg_raw::StyledBot::new(inner, raw, Arc::new(crate::IronscribeButtonPolicy))
+            .throttle(teloxide::adaptors::throttle::Limits::default())
+    }
+
+    #[tokio::test]
+    async fn start_delivery_uses_public_opening_in_private_and_group_chats() {
+        let bundled = starter_oneshot_ashen_dawn();
+        let generated_intro = format!(
+            "Река прорвала дамбу. Проверьте шлюз, чтобы спасти причал.\n\n{}",
+            "Ветер поднимает брызги. ".repeat(18)
+        );
+        let legacy_intro = "За окном ливень. У камина спорят о пропавших учениках гильдии.";
+        let bundled_hook = "расспросите собравшихся";
+        let generated_hook = "Проверьте шлюз";
+        let generated_scene = Some((true, generated_intro.as_str()));
+        for (chat_id, short, saved_scene, expected) in [
+            (100, true, None, bundled_hook),
+            (-100, true, generated_scene, generated_hook),
+            (-101, false, Some((false, "")), bundled_hook),
+            (101, false, generated_scene, generated_hook),
+            (
+                -102,
+                true,
+                Some((true, "")),
+                "выясните, что здесь произошло",
+            ),
+            (102, true, Some((false, legacy_intro)), bundled_hook),
+        ] {
+            let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+            storage.migrate().await.unwrap();
+            let coordinator = Arc::new(TurnCoordinator::new(
+                Arc::new(storage),
+                Arc::new(MockLlmProvider::new(Vec::new())),
+                "mock".to_owned(),
+                bundled.clone(),
+            ));
+            let (campaign, window) = coordinator
+                .start_oneshot(
+                    chat_id,
+                    None,
+                    UserId(1),
+                    WindowPreset::LiveEvening15m,
+                    1_000,
+                )
+                .await
+                .unwrap();
+            if let Some((generated, intro)) = saved_scene {
+                let mut graph = bundled.clone();
+                if generated {
+                    graph.id = "gen-test-dam".to_owned();
+                }
+                let scene = graph
+                    .scenes
+                    .get_mut(&SceneId(window.scene_id.clone()))
+                    .unwrap();
+                scene.player_intro = intro.to_owned();
+                scene.title = "HIDDEN_SCENE_TITLE".to_owned();
+                scene.prompt_seed = "HIDDEN_GM_NOTE".to_owned();
+                coordinator
+                    .storage
+                    .save_campaign_scenario(&campaign.id, &graph)
+                    .await
+                    .unwrap();
+            }
+            let metrics = Arc::new(Metrics::new("test", "sqlite"));
+            let ctx = BotContext::new(coordinator, metrics).with_short_delivery_enabled(short);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bot = loopback_bot(&listener, ctx.metrics.clone());
+            let private = chat_id > 0;
+            let server = tokio::spawn(capture_opening(listener, chat_id, private));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                send_started_oneshot(
+                    &bot,
+                    ChatTarget::from_db(chat_id, None),
+                    &ctx,
+                    &campaign,
+                    &window,
+                    private,
+                    1_000,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = server.await.unwrap();
+            let text = request["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{text}");
+            let hint = if private {
+                "напишите действие"
+            } else {
+                "ответьте"
+            };
+            assert!(text.to_lowercase().contains(hint), "{text}");
+            assert!(!text.contains("HIDDEN_"));
+            assert!(request["reply_markup"]["inline_keyboard"].is_array());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_delivery_keeps_single_paragraph_intro_order() {
+        let bundled = starter_oneshot_ashen_dawn();
+        let first_sentence = "Первая строка ливня стучит по крыше гильдии.";
+        let last_sentence = "У камина спорят о пропавших учениках и цене молчания.";
+        let long_intro = format!(
+            "{first_sentence} {}{last_sentence}",
+            "Между строк повторяется одна и та же тревога. ".repeat(12)
+        );
+        for added in [first_sentence, last_sentence, long_intro.as_str()] {
+            assert!(!added.contains('ё'), "added string has ё: {added}");
+            assert!(!added.contains('Ё'), "added string has Ё: {added}");
+            assert!(!added.contains('—'), "added string has em dash: {added}");
+        }
+        let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        storage.migrate().await.unwrap();
+        let coordinator = Arc::new(TurnCoordinator::new(
+            Arc::new(storage),
+            Arc::new(MockLlmProvider::new(Vec::new())),
+            "mock".to_owned(),
+            bundled.clone(),
+        ));
+        let (campaign, window) = coordinator
+            .start_oneshot(103, None, UserId(1), WindowPreset::LiveEvening15m, 1_000)
+            .await
+            .unwrap();
+        let mut graph = bundled.clone();
+        let scene = graph
+            .scenes
+            .get_mut(&SceneId(window.scene_id.clone()))
+            .unwrap();
+        scene.player_intro = long_intro.clone();
+        coordinator
+            .storage
+            .save_campaign_scenario(&campaign.id, &graph)
+            .await
+            .unwrap();
+        let metrics = Arc::new(Metrics::new("test", "sqlite"));
+        let ctx = BotContext::new(coordinator, metrics).with_short_delivery_enabled(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bot = loopback_bot(&listener, ctx.metrics.clone());
+        let server = tokio::spawn(capture_opening(listener, 103, true));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            send_started_oneshot(
+                &bot,
+                ChatTarget::from_db(103, None),
+                &ctx,
+                &campaign,
+                &window,
+                true,
+                1_000,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let request = server.await.unwrap();
+        let text = request["text"].as_str().unwrap();
+        let first_pos = text
+            .find(first_sentence)
+            .expect("first sentence was lost in full delivery");
+        let last_pos = text
+            .find(last_sentence)
+            .expect("last sentence was lost in full delivery");
+        assert!(first_pos < last_pos, "intro order was reordered: {text}");
+        assert!(text.contains("Что делаете?"));
+        if let Some((intro_region, _)) = text.split_once("\n<b>Что делаете?</b>") {
+            assert!(!intro_region.contains('ё'), "{intro_region}");
+            assert!(!intro_region.contains('Ё'), "{intro_region}");
+            assert!(!intro_region.contains('—'), "{intro_region}");
+        }
     }
 }

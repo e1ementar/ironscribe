@@ -4,6 +4,7 @@
 pub mod bot;
 pub mod cleanup;
 pub(crate) mod delivery;
+mod illustrations;
 pub mod private_delivery;
 pub mod releases;
 pub(crate) mod render;

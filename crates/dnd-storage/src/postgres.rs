@@ -1631,6 +1631,7 @@ impl Storage for PostgresStorage {
               WHERE campaign_id = $1
                 AND action_kind IN (
                     'roll_now', 'safe_fallback', 'confirm_action',
+                    'scene_menu', 'scene_stakes',
                     'vote', 'vote_option',
                     'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
                 )",
@@ -2169,6 +2170,17 @@ impl Storage for PostgresStorage {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn mark_first_delivery_part(&self, id: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pending_deliveries SET sent_parts = 1
+              WHERE id = $1 AND status = 'pending' AND sent_parts = 0",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
@@ -2927,6 +2939,51 @@ mod tests {
 
         let saved = storage.upsert_campaign(&campaign).await.expect("insert");
         assert_eq!(saved.version, 1);
+        crate::assert_initial_delivery_part_survives_retry(
+            &storage,
+            &PendingDelivery {
+                id: format!("scene-photo-{}", cid.0),
+                campaign_id: cid.clone(),
+                chat_id,
+                thread_id: None,
+                payload_json: serde_json::json!({}),
+                attempts: 0,
+                next_attempt_at_ms: 100,
+                sent_parts: 0,
+            },
+        )
+        .await;
+
+        let tokens =
+            ["scene_menu", "scene_stakes"].map(|kind| (uuid::Uuid::new_v4().to_string(), kind));
+        for (token, kind) in &tokens {
+            storage
+                .put_ui_callback(&UiCallback {
+                    token: token.clone(),
+                    campaign_id: cid.clone(),
+                    user_id: UserId(10),
+                    action_kind: (*kind).into(),
+                    payload: serde_json::json!({}),
+                    expires_at_ms: 1_000,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            storage.extend_window_callbacks(&cid, 9_000).await.unwrap(),
+            2
+        );
+        for (token, _) in &tokens {
+            assert_eq!(
+                storage
+                    .get_ui_callback(token, 5_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expires_at_ms,
+                9_000
+            );
+        }
 
         let w1 = ActionWindow {
             id: WindowId(format!("pg-w-{}", uuid::Uuid::new_v4())),

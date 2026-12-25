@@ -53,6 +53,7 @@ pub(crate) struct StoryInput {
     actions: Vec<String>,
     mechanics: Vec<String>,
     setting_fact: Option<usize>,
+    required_fact: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -84,10 +85,10 @@ fn mechanics_fact(
         } => {
             let name = name(character)?;
             if *temp_hp_delta == 0 {
-                format!("{name}: {delta:+} HP, ???????? {new_current}.")
+                format!("{name}: {delta:+} HP, осталось {new_current}.")
             } else {
                 format!(
-                    "{name}: {delta:+} HP, ???????? {new_current}, ????????? HP {temp_hp_delta:+}."
+                    "{name}: {delta:+} HP, осталось {new_current}, временные HP {temp_hp_delta:+}."
                 )
             }
         }
@@ -97,13 +98,13 @@ fn mechanics_fact(
             remaining,
             ..
         } => format!(
-            "{}: ???????? ???? {slot_level}, ???????? {remaining}.",
+            "{}: потрачен слот {slot_level}, осталось {remaining}.",
             name(character)?
         ),
         GameEvent::ItemRemoved {
             character, item, ..
         } => format!(
-            "{}: ????????????? ?{}?.",
+            "{}: использовано «{}».",
             name(character)?,
             clean(&item.name, 54)?
         ),
@@ -112,7 +113,7 @@ fn mechanics_fact(
             condition,
             ..
         } if *condition == dnd_domain::model::Condition::Exhaustion => format!(
-            "{}: ????????? {}/6.",
+            "{}: истощение {}/6.",
             name(character)?,
             hero(character)?.effective_exhaustion()
         ),
@@ -130,10 +131,13 @@ fn mechanics_fact(
             condition,
             ..
         } => format!(
-            "{}: ????? ????????? ?{}?.",
+            "{}: снято состояние «{}».",
             name(character)?,
             crate::dm_prompt::condition_label_ru(*condition)
         ),
+        GameEvent::BossPhaseChanged {
+            enemy_name, phase, ..
+        } => format!("{}: началась фаза {phase}.", clean(enemy_name, 48)?),
         GameEvent::ClockAdvanced {
             clock_name,
             new_value,
@@ -164,11 +168,11 @@ fn event_fact(
         } if *damage > 0 => {
             let name = clean(enemy_name, 48)?;
             let aftermath = if *defeated {
-                ", ????????? ????????"
+                ", противник повержен"
             } else {
                 ""
             };
-            (format!("{name}: {damage} ?????{aftermath}."), None)
+            (format!("{name}: {damage} урона{aftermath}."), None)
         }
         GameEvent::ItemGranted {
             character, item, ..
@@ -177,15 +181,15 @@ fn event_fact(
             let name = clean(&hero.name, 45)?;
             let item = clean(&item.name, 54)?;
             (
-                format!("{name} ???????? ?{item}?."),
+                format!("{name} получает «{item}»."),
                 actors.contains(&hero.owner).then_some(name),
             )
         }
         GameEvent::PartyRested { long_rest, .. } => (
             if *long_rest {
-                "????? ???????? ?????? ?????."
+                "Отряд завершил долгий отдых."
             } else {
-                "????? ???????? ??????."
+                "Отряд завершил привал."
             }
             .to_owned(),
             None,
@@ -194,7 +198,7 @@ fn event_fact(
             enemy_name, phase, ..
         } => {
             let name = clean(enemy_name, 48)?;
-            (format!("{name}: ???????? ???? {phase}."), None)
+            (format!("{name}: началась фаза {phase}."), None)
         }
         // Both allowlists exclude raw narration, private events, and free-form reasons.
         _ => (mechanics_fact(event, party)?, None),
@@ -223,6 +227,7 @@ fn story_kind(result: &WindowResolution) -> PrimaryPostKind {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn from_turn(
     result: &WindowResolution,
     closed: &ActionWindow,
@@ -237,15 +242,50 @@ pub(crate) fn from_turn(
             matches!(slot, PlayerSlotState::ActionRecorded { ready: true, .. }).then_some(user)
         })
         .collect();
-    let mechanics = events
+    let mut seen_exhaustion = HashSet::new();
+    let mechanics: Vec<String> = events
         .iter()
+        .filter(|(event, _)| {
+            if let GameEvent::ConditionApplied {
+                character,
+                condition: dnd_domain::model::Condition::Exhaustion,
+                ..
+            } = event
+            {
+                return seen_exhaustion.insert(character.clone());
+            }
+            true
+        })
         .filter_map(|(event, _)| mechanics_fact(event, party))
         .collect();
-    let mut facts: Vec<_> = events
-        .iter()
-        .filter_map(|(event, _)| event_fact(event, party, &actors))
-        .take(8)
-        .collect();
+    let mut seen_fact_exhaustion = HashSet::new();
+    let mut facts: Vec<_> = Vec::new();
+    let mut required_event_idx: Option<usize> = None;
+    for (event, _) in events {
+        if let GameEvent::ConditionApplied {
+            character,
+            condition: dnd_domain::model::Condition::Exhaustion,
+            ..
+        } = event
+            && !seen_fact_exhaustion.insert(character.clone())
+        {
+            continue;
+        }
+        if facts.len() >= 8 {
+            break;
+        }
+        if let Some(fact) = event_fact(event, party, &actors) {
+            let idx = facts.len();
+            let is_required = (kind == PrimaryPostKind::Reward
+                && matches!(event, GameEvent::ItemGranted { .. }))
+                || (kind == PrimaryPostKind::Twist
+                    && matches!(event, GameEvent::BossPhaseChanged { .. }));
+            if is_required && required_event_idx.is_none() {
+                required_event_idx = Some(idx);
+            }
+            facts.push(fact);
+        }
+    }
     if let Some(vote) = &closed.vote
         && let Some(winner) = &vote.resolved_winner
         && let Some(option) = vote.options.iter().find(|option| &option.id == winner)
@@ -258,6 +298,7 @@ pub(crate) fn from_turn(
                 actor: None,
             },
         );
+        required_event_idx = required_event_idx.map(|i| i + 1);
     }
     let leading = match (kind, result.finish_outcome.as_deref()) {
         (PrimaryPostKind::Finale, Some("victory")) => Some("Отряд добился победы."),
@@ -282,6 +323,7 @@ pub(crate) fn from_turn(
                 actor: None,
             },
         );
+        required_event_idx = required_event_idx.map(|i| i + 1);
     }
     let setting_fact = result
         .next_scene_intro
@@ -305,6 +347,11 @@ pub(crate) fn from_turn(
             actor: None,
         });
     }
+    let required_fact = if kind == PrimaryPostKind::Location {
+        setting_fact
+    } else {
+        required_event_idx
+    };
     let actions = offered_actions(result, party);
     StoryInput {
         kind,
@@ -312,6 +359,7 @@ pub(crate) fn from_turn(
         actions,
         mechanics,
         setting_fact,
+        required_fact,
     }
 }
 
@@ -350,12 +398,26 @@ fn offered_actions(
     }
 }
 
+fn strip_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let body = rest
+        .strip_prefix("json")
+        .or_else(|| rest.strip_prefix("JSON"))
+        .unwrap_or(rest)
+        .trim_start_matches(['\r', '\n']);
+    body.strip_suffix("```").map_or(trimmed, str::trim)
+}
+
 impl StoryInput {
     fn compose(&self, selection: &Selection) -> Option<PublicStory> {
         let ids = &selection.facts;
         if !(1..=3).contains(&ids.len())
             || ids[0] != 0
             || ids.iter().copied().collect::<HashSet<_>>().len() != ids.len()
+            || self.required_fact.is_some_and(|id| !ids.contains(&id))
             || self
                 .setting_fact
                 .is_some_and(|id| self.kind == PrimaryPostKind::Location && !ids.contains(&id))
@@ -395,10 +457,16 @@ impl StoryInput {
         } else {
             Vec::new()
         };
+        let mechanics = self
+            .mechanics
+            .iter()
+            .filter(|line| !lines.contains(*line))
+            .cloned()
+            .collect();
         Some(PublicStory {
             lines,
             action_labels,
-            mechanics: self.mechanics.clone(),
+            mechanics,
         })
     }
 
@@ -408,27 +476,59 @@ impl StoryInput {
             spotlight: None,
             action: (!self.actions.is_empty()).then_some(0),
         };
-        if self.facts.len() > 1 {
-            let second = self
-                .setting_fact
-                .filter(|_| self.kind == PrimaryPostKind::Location)
-                .unwrap_or(1);
-            if second != 0 {
-                selection.facts.push(second);
-            }
+        if let Some(req) = self.required_fact
+            && req != 0
+            && !selection.facts.contains(&req)
+        {
+            selection.facts.push(req);
+        }
+        if let Some(setting) = self.setting_fact
+            && matches!(
+                self.kind,
+                PrimaryPostKind::Location | PrimaryPostKind::Reward | PrimaryPostKind::Twist
+            )
+            && setting != 0
+            && !selection.facts.contains(&setting)
+            && selection.facts.len() < 3
+        {
+            selection.facts.push(setting);
+        }
+        if selection.facts.len() == 1 && self.facts.len() > 1 {
+            selection.facts.push(1);
         }
         self.compose(&selection)
+            .or_else(|| {
+                if let Some(req) = self.required_fact
+                    && req != 0
+                {
+                    selection.facts = vec![0, req];
+                    return self.compose(&selection);
+                }
+                None
+            })
             .or_else(|| {
                 selection.facts.truncate(1);
                 self.compose(&selection)
             })
-            .unwrap_or_else(|| PublicStory {
-                lines: self.setting_fact.map_or_else(
-                    || vec!["Итоги сохранены в подробностях.".to_owned()],
-                    |id| vec![self.facts[id].text.clone()],
-                ),
-                action_labels: self.actions.iter().take(2).cloned().collect(),
-                mechanics: self.mechanics.clone(),
+            .unwrap_or_else(|| {
+                let lines = if let Some(req) = self.required_fact {
+                    vec![self.facts[req].text.clone()]
+                } else if let Some(id) = self.setting_fact {
+                    vec![self.facts[id].text.clone()]
+                } else {
+                    vec!["Итоги сохранены в подробностях.".to_owned()]
+                };
+                let mechanics = self
+                    .mechanics
+                    .iter()
+                    .filter(|line| !lines.contains(*line))
+                    .cloned()
+                    .collect();
+                PublicStory {
+                    lines,
+                    action_labels: self.actions.iter().take(2).cloned().collect(),
+                    mechanics,
+                }
             })
     }
 
@@ -471,15 +571,34 @@ impl StoryInput {
             max_tokens: 96,
             reasoning_effort: None,
         };
-        if let Ok(Ok(response)) =
-            tokio::time::timeout(Duration::from_millis(750), provider.complete(request)).await
-            && response.tool_calls.is_empty()
-            && let Some(text) = response.text
-            && let Ok(selection) = serde_json::from_str(&text)
-            && let Some(story) = self.compose(&selection)
+        let started = std::time::Instant::now();
+        let outcome = match tokio::time::timeout(
+            Duration::from_millis(750),
+            provider.complete(request),
+        )
+        .await
         {
-            return story;
-        }
+            Err(_) => "timeout",
+            Ok(Err(_)) => "provider_error",
+            Ok(Ok(response)) if !response.tool_calls.is_empty() => "unexpected_tool_call",
+            Ok(Ok(response)) => match response.text {
+                None => "empty",
+                Some(text) => match serde_json::from_str::<Selection>(strip_code_fence(&text)) {
+                    Err(_) => "invalid_json",
+                    Ok(selection) => match self.compose(&selection) {
+                        Some(story) => return story,
+                        None => "rejected_selection",
+                    },
+                },
+            },
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::warn!(
+            outcome,
+            elapsed_ms,
+            kind = ?self.kind,
+            "public story selection fell back"
+        );
         self.fallback()
     }
 }
@@ -510,6 +629,7 @@ mod tests {
             actions: vec!["Осмотреть сцену".into(), "Продвинуться вперед".into()],
             mechanics: vec!["Лира: -2 HP, осталось 3.".into()],
             setting_fact: None,
+            required_fact: None,
         }
     }
 
@@ -608,6 +728,195 @@ mod tests {
         assert_eq!(
             normal.select(&invented, Some("editor"), -1).await,
             normal.fallback()
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_json_and_unset_model_behave_cleanly() {
+        let provider = MockLlmProvider::new(vec![CompletionResponse {
+            text: Some("```json\n{\"facts\":[0,1],\"spotlight\":1,\"action\":1}\n```".into()),
+            tool_calls: Vec::new(),
+            finish_reason: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+        }]);
+        let normal = input(PrimaryPostKind::Outcome);
+        assert_eq!(normal.select(&provider, None, -1).await, normal.fallback());
+        assert!(provider.recorded_requests().is_empty());
+
+        let selected = normal.select(&provider, Some("editor"), -1).await;
+        assert_eq!(selected.lines[1], "Торин вывел Лиру из-под удара.");
+        assert_eq!(selected.action_labels, ["Продвинуться вперед"]);
+    }
+
+    #[tokio::test]
+    async fn timeout_falls_back_to_local_copy() {
+        struct SlowProvider;
+        #[async_trait::async_trait]
+        impl LlmProvider for SlowProvider {
+            fn kind(&self) -> dnd_ai::provider::ProviderKind {
+                dnd_ai::provider::ProviderKind::OpenAiCompatible
+            }
+
+            async fn complete(
+                &self,
+                _req: CompletionRequest,
+            ) -> Result<CompletionResponse, dnd_ai::provider::LlmError> {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err(dnd_ai::provider::LlmError::InvalidResponse(
+                    "timed out".into(),
+                ))
+            }
+        }
+        let normal = input(PrimaryPostKind::Outcome);
+        assert_eq!(
+            normal.select(&SlowProvider, Some("editor"), -1).await,
+            normal.fallback()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_event_templates_produce_clean_russian_without_question_marks() {
+        let cid = dnd_domain::model::CampaignId("c1".into());
+        let ch_id = CharacterId("h1".into());
+        let mut sheet = dnd_rules::pregens::build_pregen(
+            dnd_rules::pregens::PregenArchetype::Fighter,
+            ch_id.clone(),
+            cid.clone(),
+            UserId(1),
+        );
+        sheet.name = "Лира".into();
+        sheet.exhaustion_level = 2;
+        let mut party = BTreeMap::new();
+        party.insert(ch_id.clone(), sheet);
+        let actors = HashSet::from([UserId(1)]);
+        let item = dnd_domain::model::Item {
+            name: "Медный ключ".into(),
+            quantity: 1,
+            notes: None,
+            is_key: false,
+            hook_id: None,
+            status: dnd_domain::model::ItemStatus::default(),
+        };
+        let cases = vec![
+            (
+                GameEvent::HpChanged {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    delta: -2,
+                    temp_hp_delta: 0,
+                    new_current: 3,
+                },
+                "Лира: -2 HP, осталось 3.",
+            ),
+            (
+                GameEvent::HpChanged {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    delta: -2,
+                    temp_hp_delta: -3,
+                    new_current: 3,
+                },
+                "Лира: -2 HP, осталось 3, временные HP -3.",
+            ),
+            (
+                GameEvent::SpellSlotSpent {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    slot_level: 1,
+                    remaining: 2,
+                },
+                "Лира: потрачен слот 1, осталось 2.",
+            ),
+            (
+                GameEvent::ItemRemoved {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    item: item.clone(),
+                },
+                "Лира: использовано «Медный ключ».",
+            ),
+            (
+                GameEvent::ConditionApplied {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    condition: dnd_domain::model::Condition::Exhaustion,
+                    duration_rounds: None,
+                },
+                "Лира: истощение 2/6.",
+            ),
+            (
+                GameEvent::ConditionRemoved {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    condition: dnd_domain::model::Condition::Unconscious,
+                },
+                "Лира: снято состояние «Без сознания».",
+            ),
+            (
+                GameEvent::EnemyDamaged {
+                    campaign_id: cid.clone(),
+                    enemy_id: "e1".into(),
+                    enemy_name: "Гоблин".into(),
+                    damage: 5,
+                    remaining_hp: 0,
+                    defeated: true,
+                },
+                "Гоблин: 5 урона, противник повержен.",
+            ),
+            (
+                GameEvent::ItemGranted {
+                    campaign_id: cid.clone(),
+                    character: ch_id.clone(),
+                    item,
+                },
+                "Лира получает «Медный ключ».",
+            ),
+            (
+                GameEvent::PartyRested {
+                    campaign_id: cid.clone(),
+                    long_rest: true,
+                    clock_ticked: false,
+                },
+                "Отряд завершил долгий отдых.",
+            ),
+            (
+                GameEvent::PartyRested {
+                    campaign_id: cid.clone(),
+                    long_rest: false,
+                    clock_ticked: false,
+                },
+                "Отряд завершил привал.",
+            ),
+            (
+                GameEvent::BossPhaseChanged {
+                    campaign_id: cid,
+                    enemy_id: "b1".into(),
+                    enemy_name: "Атаман".into(),
+                    phase: 2,
+                    telegraphed_attack: None,
+                },
+                "Атаман: началась фаза 2.",
+            ),
+        ];
+        for (ev, expected) in cases {
+            let fact = event_fact(&ev, &party, &actors).expect("fact");
+            assert_eq!(fact.text, expected);
+            assert!(!fact.text.contains('?'), "{}", fact.text);
+        }
+    }
+
+    #[test]
+    fn mechanics_are_deduplicated_against_selected_lines_and_unconscious_is_kept() {
+        let mut story_in = input(PrimaryPostKind::Outcome);
+        story_in.facts[0].text = "Лира: -2 HP, осталось 3.".into();
+        let out = story_in.fallback();
+        assert!(
+            !out.mechanics
+                .contains(&"Лира: -2 HP, осталось 3.".to_owned())
         );
     }
 }

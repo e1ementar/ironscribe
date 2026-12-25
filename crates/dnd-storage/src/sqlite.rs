@@ -1715,6 +1715,7 @@ impl Storage for SqliteStorage {
               WHERE campaign_id = ?1
                 AND action_kind IN (
                     'roll_now', 'safe_fallback', 'confirm_action',
+                    'scene_menu', 'scene_stakes',
                     'vote', 'vote_option',
                     'join_fighter', 'join_rogue', 'join_cleric', 'join_wizard', 'join_pregen'
                 )",
@@ -2252,6 +2253,17 @@ impl Storage for SqliteStorage {
         .execute(&self.writer)
         .await?;
         Ok(())
+    }
+
+    async fn mark_first_delivery_part(&self, id: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE pending_deliveries SET sent_parts = 1
+              WHERE id = ?1 AND status = 'pending' AND sent_parts = 0",
+        )
+        .bind(id)
+        .execute(&self.writer)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()> {
@@ -3586,6 +3598,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_card_can_only_be_marked_once_even_on_retry() {
+        let storage = memory_storage().await;
+        let campaign = campaign_fixture("camp-photo-outbox", 6007);
+        storage.upsert_campaign(&campaign).await.unwrap();
+        crate::assert_initial_delivery_part_survives_retry(
+            &storage,
+            &PendingDelivery {
+                id: "scene-photo-cas".into(),
+                campaign_id: campaign.id.clone(),
+                chat_id: 6007,
+                thread_id: None,
+                payload_json: serde_json::json!({}),
+                attempts: 0,
+                next_attempt_at_ms: 100,
+                sent_parts: 0,
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn pending_deliveries_enqueue_retry_and_ack() {
         let storage = memory_storage().await;
         let campaign = campaign_fixture("camp-outbox", 6006);
@@ -3893,7 +3926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extend_window_callbacks_updates_vote_and_join_tokens() {
+    async fn extend_window_callbacks_updates_gameplay_tokens() {
         let storage = memory_storage().await;
         let camp = storage
             .upsert_campaign(&campaign_fixture("c-ext", -902))
@@ -3903,6 +3936,8 @@ mod tests {
             ("t-vote", "vote"),
             ("t-join", "join_fighter"),
             ("t-roll", "roll_now"),
+            ("t-scene", "scene_menu"),
+            ("t-scene-stakes", "scene_stakes"),
             ("t-repl", "replace_oneshot"),
         ] {
             storage
@@ -3921,7 +3956,18 @@ mod tests {
             .extend_window_callbacks(&camp.id, 9_000)
             .await
             .unwrap();
-        assert_eq!(updated, 3);
+        assert_eq!(updated, 5);
+        for token in ["t-scene", "t-scene-stakes"] {
+            assert_eq!(
+                storage
+                    .get_ui_callback(token, 5_000)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expires_at_ms,
+                9_000
+            );
+        }
         assert_eq!(
             storage
                 .get_ui_callback("t-vote", 5_000)

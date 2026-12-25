@@ -225,6 +225,7 @@ pub struct BotContext {
     pub monetization: crate::v012::MonetizationConfig,
     /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
     pub short_delivery_enabled: bool,
+    pub(crate) illustrations: crate::illustrations::IllustrationCatalog,
     /// Opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` (`RICH_MESSAGES_ENABLED`).
     pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
@@ -250,6 +251,7 @@ impl BotContext {
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
+            illustrations: crate::illustrations::IllustrationCatalog::default(),
             rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
@@ -259,6 +261,12 @@ impl BotContext {
     #[must_use]
     pub fn with_short_delivery_enabled(mut self, enabled: bool) -> Self {
         self.short_delivery_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_illustrated_chats(mut self, chats: Vec<i64>) -> Self {
+        self.illustrations.chats = chats.into_iter().collect();
         self
     }
 
@@ -298,7 +306,7 @@ impl BotContext {
         let _ = self.bot_id.set(id);
     }
 
-    fn bot_id(&self) -> Option<teloxide::types::UserId> {
+    pub(crate) fn bot_id(&self) -> Option<teloxide::types::UserId> {
         self.bot_id.get().copied()
     }
 
@@ -2601,60 +2609,24 @@ async fn handle_action_inner(
         |w| callback_expiry_for_window(w, now),
     );
 
-    let token = short_token();
-    try_or_report!(
-        storage
-            .put_ui_callback(&UiCallback {
-                token: token.clone(),
-                campaign_id: campaign.id.clone(),
-                user_id: user,
-                action_kind: "roll_now".to_string(),
-                payload: json!({
-                    "window_id": window_id.0,
-                    "action_rev": action_rev,
-                    "reply_to": msg.id.0,
-                }),
-                expires_at_ms: expires_at,
-            })
-            .await,
+    let row = try_or_report!(
+        stakes_buttons(
+            ctx.as_ref(),
+            &campaign.id,
+            &window_id,
+            user,
+            action_rev,
+            msg.id,
+            &stakes,
+            expires_at,
+            false,
+        )
+        .await,
         bot,
         target,
         ctx
     );
-
-    let confirm_label = if stakes.requires_roll() {
-        "🎲 Рискнуть"
-    } else {
-        "✅ Подтвердить действие"
-    };
-    let mut row = vec![InlineKeyboardButton::callback(
-        confirm_label,
-        format!("{CB_PREFIX_ROLL}{token}"),
-    )];
-    if stakes.requires_roll() && !stakes.safe_fallback.trim().is_empty() {
-        let sf_token = short_token();
-        if storage
-            .put_ui_callback(&UiCallback {
-                token: sf_token.clone(),
-                campaign_id: campaign.id.clone(),
-                user_id: user,
-                action_kind: "safe_fallback".to_string(),
-                payload: json!({
-                    "window_id": window_id.0,
-                    "action_rev": action_rev,
-                    "reply_to": msg.id.0,
-                }),
-                expires_at_ms: expires_at,
-            })
-            .await
-            .is_ok()
-        {
-            row.push(InlineKeyboardButton::callback(
-                "🛡 Безопасно",
-                format!("{CB_PREFIX_SAFE}{sf_token}"),
-            ));
-        }
-    }
+    let show_safe_option = row.len() > 1;
     let chars = storage
         .list_characters(&campaign.id)
         .await
@@ -2729,7 +2701,7 @@ async fn handle_action_inner(
     let keyboard = InlineKeyboardMarkup::new(rows);
     let names: HashMap<UserId, String> = chars.into_iter().map(|c| (c.owner, c.name)).collect();
     let hero_name = names.get(&user).map(String::as_str);
-    let card_html = format_stakes_card(hero_name, &stakes);
+    let card_html = format_stakes_card(hero_name, &stakes, show_safe_option);
 
     let key = (campaign.id.clone(), user, window_id.clone());
     let cached_msg = { ctx.stakes_messages.lock().await.get(&key).copied() };
@@ -2795,6 +2767,59 @@ async fn handle_action_inner(
         .set_slot_stakes_message_id(&campaign.id, &window_id, user, i64::from(sent.id.0))
         .await;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stakes_buttons(
+    ctx: &BotContext,
+    campaign_id: &CampaignId,
+    window_id: &WindowId,
+    user_id: UserId,
+    action_rev: u32,
+    reply_to: MessageId,
+    stakes: &dnd_domain::window::StakesProposal,
+    expires_at_ms: u64,
+    private_stakes: bool,
+) -> Result<Vec<InlineKeyboardButton>, dnd_storage::StorageError> {
+    let risky = stakes.requires_roll();
+    let confirm = if risky {
+        "🎲 Рискнуть"
+    } else {
+        "✅ Подтвердить действие"
+    };
+    let mut row = Vec::new();
+    for (kind, prefix, label) in [
+        ("roll_now", CB_PREFIX_ROLL, confirm),
+        ("safe_fallback", CB_PREFIX_SAFE, "🛡 Безопасно"),
+    ] {
+        if kind == "safe_fallback" && (!risky || stakes.safe_fallback.trim().is_empty()) {
+            continue;
+        }
+        let token = short_token();
+        let registered = ctx
+            .coordinator
+            .storage
+            .put_ui_callback(&UiCallback {
+                token: token.clone(),
+                campaign_id: campaign_id.clone(),
+                user_id,
+                action_kind: kind.to_owned(),
+                expires_at_ms,
+                payload: json!({"window_id": window_id.0, "action_rev": action_rev,
+                    "reply_to": reply_to.0, "private_stakes": private_stakes}),
+            })
+            .await;
+        if kind == "roll_now" {
+            registered?;
+        } else if registered.is_err() {
+            break;
+        }
+        row.push(InlineKeyboardButton::callback(
+            label,
+            format!("{prefix}{token}"),
+        ));
+    }
+    Ok(row)
 }
 
 pub fn handle_callback(
@@ -3669,10 +3694,10 @@ async fn handle_ui_token_callback(
                 .get(&user)
                 .map(|n| format!("<b>{}</b> · ", escape_html(n)))
                 .unwrap_or_default();
-            let mut text = format!(
-                "{hero_prefix}Выбран безопасный вариант (без броска): {}",
-                escape_html(&locked.fallback_text)
-            );
+            let mut text = format!("{hero_prefix}Выбран безопасный вариант (без броска)");
+            if cb.payload["private_stakes"] != true {
+                let _ = write!(text, ": {}", escape_html(&locked.fallback_text));
+            }
             if locked.ready_to_resolve {
                 text.push_str("\n<i>Все сходили, мастер пишет итог хода...</i>");
             } else if let Ok(Some(open_window)) = storage.get_open_window(&campaign.id).await
