@@ -4,7 +4,7 @@ use super::{answer_toast, scene_input_from_state};
 use crate::TgBot;
 use crate::bot::{BotContext, SHARED_BUTTON_USER, now_ms, short_token, stakes_buttons};
 use crate::delivery::callback_expiry_for_window;
-use crate::render::{escape_html, friendly_error_message};
+use crate::render::escape_html;
 use crate::target::{ChatTarget, send_text_html_reply};
 use dnd_domain::memory::{EntryKind, EpistemicEntry, EpistemicStatus};
 use dnd_domain::model::{CharacterSheet, UserId};
@@ -18,7 +18,11 @@ use dnd_engine::scene_actions::{
 use dnd_storage::UiCallback;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use teloxide::types::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId};
+use teloxide::prelude::Request as _;
+use teloxide::types::{
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode,
+};
+use tg_raw::{BotApi10Ext as _, EphemeralMessageParameters, SendEphemeralMessageSetters as _};
 
 #[cfg(test)]
 mod tests;
@@ -320,7 +324,7 @@ pub(super) async fn handle_callback(
         return true;
     }
     if stakes_view {
-        show_stakes(bot, q, ctx, user, &cb, &window, index == Some(1)).await;
+        show_stakes(bot, q, ctx, target, user, &cb, &window, index == Some(1)).await;
         return true;
     }
     let Ok(menu) = serde_json::from_value::<PublishedMenu>(cb.payload) else {
@@ -380,16 +384,83 @@ pub(super) async fn handle_callback(
             submit(bot, q, ctx, target, msg.id, &window, user, hero, action).await;
         }
     } else {
-        let rows: Vec<_> = menu
-            .actions
-            .iter()
-            .enumerate()
-            .skip(menu.shared_count)
-            .filter(|(_, action)| available(action))
-            .map(|(index, action)| vec![button(token, index, action)])
+        let part = partition_scene_actions(None, build_scene_actions(&input));
+        let mut extra: Vec<SceneAction> = part
+            .more_menu
+            .into_iter()
+            .filter(|action| can_use(action, user, &input))
             .collect();
-        if rows.is_empty() {
+        // Always include live ally-support plans in «Еще» even when they rank into shared_top
+        // relative to the old published snapshot.
+        for ally_action in part.shared_top.iter().filter(|action| {
+            action.category == SceneActionCategory::AllyPlan && can_use(action, user, &input)
+        }) {
+            if !extra.iter().any(|existing| existing.id == ally_action.id) {
+                extra.insert(0, ally_action.clone());
+            }
+        }
+        if extra.is_empty() {
+            extra = part
+                .shared_top
+                .into_iter()
+                .filter(|action| can_use(action, user, &input))
+                .collect();
+        }
+        if extra.is_empty() {
             answer_toast(bot, ctx, q, "Дополнительных действий сейчас нет.", false).await;
+            return true;
+        }
+        let fresh_token = short_token();
+        let fresh_menu = PublishedMenu {
+            window_id: window.id.0.clone(),
+            scene_id: window.scene_id.clone(),
+            shared_count: 0,
+            lead_id: menu.lead_id.clone(),
+            actions: extra,
+        };
+        let _ = storage
+            .put_ui_callback(&UiCallback {
+                token: fresh_token.clone(),
+                campaign_id: window.campaign_id.clone(),
+                user_id: SHARED_BUTTON_USER,
+                action_kind: "scene_menu".into(),
+                payload: serde_json::to_value(&fresh_menu).unwrap_or_default(),
+                expires_at_ms: callback_expiry_for_window(&window, now),
+            })
+            .await;
+        let kb = InlineKeyboardMarkup::new(
+            fresh_menu
+                .actions
+                .iter()
+                .enumerate()
+                .map(|(index, action)| vec![button(&fresh_token, index, action)])
+                .collect::<Vec<_>>(),
+        );
+        if target.chat_id.0 < 0 {
+            let sent = bot
+                .send_ephemeral_message(
+                    EphemeralMessageParameters::for_callback_query(q.id.clone()),
+                    "<b>Дополнительные действия</b>".to_owned(),
+                )
+                .chat_id(target.chat_id)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(kb.clone())
+                .send()
+                .await;
+            if sent.is_ok() {
+                answer_toast(bot, ctx, q, "", false).await;
+            } else if let Ok(sent) = send_text_html_reply(
+                bot,
+                &ctx.metrics,
+                target,
+                "<b>Дополнительные действия</b>",
+                Some(kb),
+                Some(msg.id),
+            )
+            .await
+            {
+                crate::bot::schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
+            }
         } else {
             answer_toast(bot, ctx, q, "Дополнительные действия", false).await;
             let _ = send_text_html_reply(
@@ -397,7 +468,7 @@ pub(super) async fn handle_callback(
                 &ctx.metrics,
                 target,
                 "<b>Дополнительные действия</b>",
-                Some(InlineKeyboardMarkup::new(rows)),
+                Some(kb),
                 Some(msg.id),
             )
             .await;
@@ -406,7 +477,7 @@ pub(super) async fn handle_callback(
     true
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn submit(
     bot: &TgBot,
     q: &CallbackQuery,
@@ -434,16 +505,20 @@ async fn submit(
             action_rev, stakes, ..
         }) => (action_rev, stakes),
         Err(EngineError::QuickActionSlotTaken) => return,
-        result => {
-            let text = result.err().map_or_else(
-                || "Не удалось принять действие.".to_owned(),
-                |error| friendly_error_message(&error.to_string()).to_owned(),
-            );
+        Err(EngineError::QuickActionInFlight) => {
+            answer_toast(bot, ctx, q, "Уже проверяем действие…", false).await;
+            return;
+        }
+        Err(error) => {
+            let _ = crate::bot::report_error_with_ctx(bot, target, ctx, error).await;
+            return;
+        }
+        Ok(_) => {
             let _ = send_text_html_reply(
                 bot,
                 &ctx.metrics,
                 target,
-                &escape_html(&text),
+                "Не удалось принять действие.",
                 None,
                 Some(reply),
             )
@@ -451,7 +526,9 @@ async fn submit(
             return;
         }
     };
-    let Ok(keyboard) = confirmation_keyboard(ctx, window, user, action_rev, reply, &stakes).await
+    let is_private = target.chat_id.0 > 0;
+    let Ok(keyboard) =
+        confirmation_keyboard(ctx, window, user, action_rev, reply, &stakes, !is_private).await
     else {
         let _ = ctx
             .coordinator
@@ -480,10 +557,17 @@ async fn submit(
         escape_html(hero),
         escape_html(&action.action_text)
     );
-    if stakes.requires_roll() {
+    if is_private {
+        text.push('\n');
+        text.push_str(&crate::render::format_stakes_card(
+            Some(hero),
+            &stakes,
+            stakes.requires_roll() && !stakes.safe_fallback.trim().is_empty(),
+        ));
+    } else if stakes.requires_roll() {
         text.push_str("\nОткройте условия перед подтверждением.");
     }
-    let _ = send_text_html_reply(
+    if let Ok(sent) = send_text_html_reply(
         bot,
         &ctx.metrics,
         target,
@@ -491,7 +575,46 @@ async fn submit(
         Some(keyboard),
         Some(reply),
     )
-    .await;
+    .await
+    {
+        ctx.stakes_messages.lock().await.insert(
+            (window.campaign_id.clone(), user, window.id.clone()),
+            sent.id,
+        );
+        ctx.metrics.record_turn_submitted();
+        dnd_telemetry::log_biz_event(
+            "turn_submitted",
+            target.chat_id.0,
+            None,
+            Some(&window.campaign_id.0),
+            "source=scene_button",
+        );
+    } else {
+        let _ = ctx
+            .coordinator
+            .cancel_unconfirmed_action(
+                &window.campaign_id,
+                &window.id,
+                user,
+                Some(action_rev),
+                Some(0),
+                now_ms(),
+            )
+            .await;
+        tracing::warn!(
+            outcome = "card_send_failed",
+            "quick action card send failed; rolled back"
+        );
+        let _ = send_text_html_reply(
+            bot,
+            &ctx.metrics,
+            target,
+            "Не удалось открыть карточку. Попробуйте еще раз.",
+            None,
+            Some(reply),
+        )
+        .await;
+    }
 }
 
 async fn confirmation_keyboard(
@@ -501,6 +624,7 @@ async fn confirmation_keyboard(
     action_rev: u32,
     reply: MessageId,
     stakes: &dnd_domain::window::StakesProposal,
+    private_stakes: bool,
 ) -> dnd_storage::Result<InlineKeyboardMarkup> {
     let expiry = callback_expiry_for_window(window, now_ms());
     let controls = stakes_buttons(
@@ -512,7 +636,7 @@ async fn confirmation_keyboard(
         reply,
         stakes,
         expiry,
-        true,
+        private_stakes,
     )
     .await?;
     if !stakes.requires_roll() {
@@ -543,10 +667,12 @@ async fn confirmation_keyboard(
     Ok(InlineKeyboardMarkup::new(vec![previews, controls]))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn show_stakes(
     bot: &TgBot,
     q: &CallbackQuery,
     ctx: &BotContext,
+    target: ChatTarget,
     user: UserId,
     cb: &UiCallback,
     window: &ActionWindow,
@@ -573,21 +699,42 @@ async fn show_stakes(
         }) = window.slots.get(&user)
         && cb.payload["action_rev"] == *action_rev
     {
-        let text = if safe {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(label) = stakes.check_label.as_deref() {
+            parts.push(label.to_owned());
+        }
+        if let Some(formula) = &stakes.formula {
+            parts.push(formula.to_string());
+        }
+        if let Some(dc) = stakes.dc {
+            parts.push(format!("DC {dc}"));
+        }
+        parts.push(if safe {
             stakes.safe_fallback.clone()
         } else if stakes.failure_cost.trim().is_empty() {
-            format!(
-                "DC {}. Конкретное последствие провала не указано.",
-                stakes.dc.unwrap_or_default()
-            )
+            "Конкретное последствие провала не указано.".to_owned()
         } else {
-            format!(
-                "DC {}\n{}",
-                stakes.dc.unwrap_or_default(),
-                stakes.failure_cost
-            )
-        };
-        answer_toast(bot, ctx, q, &text, true).await;
+            stakes.failure_cost.clone()
+        });
+        let plain = parts.join("\n");
+        if plain.encode_utf16().count() <= 200 {
+            answer_toast(bot, ctx, q, &plain, true).await;
+        } else {
+            let sent = bot
+                .send_ephemeral_message(
+                    EphemeralMessageParameters::for_callback_query(q.id.clone()),
+                    escape_html(&plain),
+                )
+                .chat_id(target.chat_id)
+                .parse_mode(ParseMode::Html)
+                .send()
+                .await;
+            if sent.is_ok() {
+                answer_toast(bot, ctx, q, "", false).await;
+            } else {
+                answer_toast(bot, ctx, q, &plain, true).await;
+            }
+        }
     } else {
         answer_toast(bot, ctx, q, "Эта карточка устарела.", false).await;
     }

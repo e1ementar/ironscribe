@@ -317,11 +317,27 @@ fn is_dm_drawer(regular_msg: Option<&teloxide::types::Message>) -> bool {
 }
 
 async fn answer_toast(bot: &TgBot, ctx: &BotContext, q: &CallbackQuery, text: &str, alert: bool) {
+    // Telegram caps callback answer text at 200 UTF-16 code units.
+    let truncated = if text.encode_utf16().count() <= 200 {
+        text.to_owned()
+    } else {
+        let mut out = String::with_capacity(199);
+        let mut units = 0;
+        for ch in text.chars() {
+            if units + ch.len_utf16() > 199 {
+                break;
+            }
+            out.push(ch);
+            units += ch.len_utf16();
+        }
+        out.push('…');
+        out
+    };
     let _ = observe_tg(
         &ctx.metrics,
         "answerCallbackQuery",
         bot.answer_callback_query(q.id.clone())
-            .text(text.chars().take(195).collect::<String>())
+            .text(truncated)
             .show_alert(alert)
             .send(),
     )

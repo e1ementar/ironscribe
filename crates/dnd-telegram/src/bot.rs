@@ -225,6 +225,7 @@ pub struct BotContext {
     pub monetization: crate::v012::MonetizationConfig,
     /// Global switch for compact v0.13.0 short delivery (`SHORT_DELIVERY_ENABLED`).
     pub short_delivery_enabled: bool,
+    pub(crate) illustrations: crate::illustrations::IllustrationCatalog,
     /// Opt-in Bot API 10.5 Rich Messages (`TableSpec`) for `/status` (`RICH_MESSAGES_ENABLED`).
     pub rich_messages_enabled: bool,
     last_billing_alert_ms: AtomicU64,
@@ -250,6 +251,7 @@ impl BotContext {
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
+            illustrations: crate::illustrations::IllustrationCatalog::default(),
             rich_messages_enabled: false,
             last_billing_alert_ms: AtomicU64::new(0),
             last_dead_outbox_alert_ms: AtomicU64::new(0),
@@ -259,6 +261,12 @@ impl BotContext {
     #[must_use]
     pub fn with_short_delivery_enabled(mut self, enabled: bool) -> Self {
         self.short_delivery_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_illustrated_chats(mut self, chats: Vec<i64>) -> Self {
+        self.illustrations.chats = chats.into_iter().collect();
         self
     }
 
@@ -298,7 +306,7 @@ impl BotContext {
         let _ = self.bot_id.set(id);
     }
 
-    fn bot_id(&self) -> Option<teloxide::types::UserId> {
+    pub(crate) fn bot_id(&self) -> Option<teloxide::types::UserId> {
         self.bot_id.get().copied()
     }
 
@@ -2618,6 +2626,7 @@ async fn handle_action_inner(
         target,
         ctx
     );
+    let show_safe_option = row.len() > 1;
     let chars = storage
         .list_characters(&campaign.id)
         .await
@@ -2692,7 +2701,7 @@ async fn handle_action_inner(
     let keyboard = InlineKeyboardMarkup::new(rows);
     let names: HashMap<UserId, String> = chars.into_iter().map(|c| (c.owner, c.name)).collect();
     let hero_name = names.get(&user).map(String::as_str);
-    let card_html = format_stakes_card(hero_name, &stakes);
+    let card_html = format_stakes_card(hero_name, &stakes, show_safe_option);
 
     let key = (campaign.id.clone(), user, window_id.clone());
     let cached_msg = { ctx.stakes_messages.lock().await.get(&key).copied() };

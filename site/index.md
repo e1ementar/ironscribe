@@ -1,49 +1,39 @@
 # Ironscribe, a Telegram bot for D&D 5e with an AI Dungeon Master
 
-Your group can play even when everyone is online at different times. An AI Dungeon Master narrates each scene. The Rust engine rolls the dice, applies the rules and tracks turns.
+An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
 Version 0.15.0, released 2026-12-21. Source repository at https://github.com/websanya/ironscribe.
 
-## Built for real group chats, not fragile chat demos
+## Talk all you like. The bot waits.
 
-Most AI RPG bots either interrupt every casual message or stall forever when one player gets busy. Ironscribe treats async pacing and verifiable math as first-class constraints.
+Chat and plan as usual. When you're ready to act, reply to the DM's latest scene with what your character does.
 
-### Dice rolls and combat in Rust
+## Know the risk before you roll
 
-Formulas like 2d20kh1+5 roll through a local CSPRNG with anti-DoS caps. Enemies from a 10-monster SRD bestiary strike hero AC, and two-phase bosses telegraph save attacks.
+You see the check, the DC and what happens if you fail. Tap Risk it and code rolls the d20, or Play it safe when a safer path exists.
 
-### Stakes before you roll
+## At a fork, the party votes
 
-Reply to a scene (or write directly in DMs) to see intent, modifier breakdown, DC, failure cost, and an optional safe no-roll path. Natural 20 grants Inspiration.
+Whoever is around decides, so nobody holds up the party. Torin wants the passage, Bran wants the bridge. Break the tie in the chat.
 
-### Class kits, rest, and 3-act arcs
+## Busy friends don't stop the story
 
-Fighter, Rogue, Cleric, and Wizard get ability buttons and spell slots (●●○) in /hero, plus /rest trade-offs and level 1-3 perks across Oneshot, Evening, and Saga formats.
+A turn usually stays open for 12 hours and closes early if everyone acts. Miss one and there's no penalty. Send /summary to catch up.
 
-### Bot API 10.5 UX and calm windows
+## Enemies roll against your AC
 
-Compact single-card turns (/brief) with paginated turn details, ephemeral group /hero cards, non-leaking DM secrets, opt-in /tags, 2h/12h/24h windows, and /pause catch-ups.
+The Rust engine rolls enemy attacks against your AC and tracks HP. If your own roll falls a point or two short, it still works, at a cost.
 
-### Pure-Rust PNG battlemaps
+## Not every ending is kind
 
-The dnd-map crate computes 5e distances, line of sight, cover, and AoE templates, then sends crisp PNG maps via /map.
+When you generate an adventure, choose Classic, Grim or Brutal. Darker modes raise the chance of a grim twist, and Brutal makes 0 HP deadly.
 
-### Epistemic memory and sheet import
+## Set up your table
 
-Summaries separate pinned clues, facts, and hypotheses, alongside scene tracks, faction standing, and Foundry or D&D Beyond JSON import.
-
-## What ships in v0.13 and what stays out
-
-Clear scope beats vague roadmaps. Below is what is tested in CI and live Telegram, and what is intentionally deferred.
-
-- Storage backends (Atomic turn commits + CI tests). SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN).
-- Combat, classes & formats (CC-BY-4.0 SRD only). 10-monster SRD bestiary, 2-phase bosses, class abilities, spell slots, /rest, 1-3 act modes, levels 1-3.
-- Telegram Bot API 10.5 (Group Privacy ON; /tags needs tag right). Compact turns (/brief) & details viewer, styled/disabled buttons, ephemeral /hero & DM secrets, /tags, Forum Topics, DM play, /cleanup.
-- LLM & observability (Fail-closed /admin/stats). OpenAI-compatible APIs (Google AI Studio (Gemini), OpenRouter, Ollama), OpenMetrics, Loki JSON + Tempo traces.
-- Security & optional billing (Cargo Deny, Trivy, Hadolint). DNS/host SSRF guard, private-DM /byok (XChaCha20-Poly1305, off by default), optional Stars XTR (off by default), forbid(unsafe_code).
-- Not in v0.13 (Intentionally deferred). Telegram Mini App UI, voice-to-text, live chat image generation.
-
-## Run your own instance in two minutes
+1. Create a bot with @BotFather. Leave Group Privacy on.
+2. Choose a model that supports tool calling. Get an API key from OpenRouter, Google AI Studio or OpenAI.
+3. Copy `.env.example` to `.env`. Set the bot token, API URL, API key and model name. Clear `LLM_MODEL_ROUTER` unless you use OpenRouter. Then start the bot.
+4. Add the bot to your group. Send `/new_oneshot` and a theme for your own story, or `/new_oneshot starter` to play this one.
 
 ```bash
 git clone https://github.com/websanya/ironscribe.git
@@ -53,20 +43,24 @@ cp .env.example .env
 docker compose --profile sqlite up -d
 ```
 
-## Questions
+## Before the first roll
 
-### Does Ironscribe read every message in my Telegram group?
+### Can we play in English?
 
-No. Keep BotFather Group Privacy enabled. The bot only receives slash commands, button clicks, and direct replies to its own messages.
+Games and menus are in Russian only. The chat here is translated into English.
 
-### Can the AI fudge dice rolls or ignore character HP?
+### Will the bot treat normal chat as actions?
 
-No. Dice expressions are parsed and rolled in Rust, and HP or item changes pass through clamped engine tools.
+No. Leave Group Privacy on and talk as usual. To take your turn, reply to the DM's latest scene.
 
-### Which LLM providers work out of the box?
+### Can the AI fudge a roll?
 
-Any OpenAI-compatible Chat Completions API with tool calling, including OpenRouter, Google AI Studio, OpenAI, and local Ollama or vLLM (with LLM_ALLOW_PRIVATE_URLS=true).
+No. The Rust engine rolls the dice and shows the result with your modifiers in the chat.
 
-### What happens if a friend disappears for two days?
+### Can I bring my own character?
 
-The turn window closes on its deadline without punishing the absent hero. When they return, /resume gives a short catch-up.
+You can't upload a character sheet in Telegram. Send /join to pick a fighter, rogue, cleric or wizard. Use /rename to change your character's name.
+
+### What does it cost?
+
+Ironscribe is free and open source. You cover hosting and any fees your model provider charges.

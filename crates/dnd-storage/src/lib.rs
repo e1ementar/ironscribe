@@ -209,6 +209,34 @@ pub struct PendingDelivery {
     pub sent_parts: u32,
 }
 
+#[cfg(test)]
+async fn assert_initial_delivery_part_survives_retry(
+    storage: &dyn Storage,
+    delivery: &PendingDelivery,
+) {
+    let id = &delivery.id;
+    assert!(!storage.mark_first_delivery_part(id).await.unwrap());
+    storage.enqueue_pending_delivery(delivery).await.unwrap();
+    let (a, b) = tokio::join!(
+        storage.mark_first_delivery_part(id),
+        storage.mark_first_delivery_part(id),
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    let retry_at = delivery.next_attempt_at_ms + 1_000;
+    storage.mark_delivery_failed(id, retry_at).await.unwrap();
+    let retry = storage
+        .claim_due_deliveries(retry_at, 60_000, 3, 500)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == *id)
+        .expect("retry row");
+    assert_eq!(retry.sent_parts, 1);
+    assert!(!storage.mark_first_delivery_part(id).await.unwrap());
+    storage.mark_delivery_succeeded(id, retry_at).await.unwrap();
+    assert!(!storage.mark_first_delivery_part(id).await.unwrap());
+}
+
 /// Durable player-allowed record of a resolved turn for the "Подробности" button (#37).
 ///
 /// Security invariant: MUST never store `prompt_seed`, internal `scene_id`, or `PartySecret` bodies.
@@ -536,6 +564,8 @@ pub trait Storage: Send + Sync {
         limit: i64,
     ) -> Result<Vec<PendingDelivery>>;
     async fn mark_delivery_progress(&self, id: &str, sent_parts: u32) -> Result<()>;
+    /// Records a sent primary card once. Only the successful caller may decorate that card.
+    async fn mark_first_delivery_part(&self, id: &str) -> Result<bool>;
     async fn mark_delivery_succeeded(&self, id: &str, now_ms: u64) -> Result<()>;
     async fn mark_delivery_failed(&self, id: &str, next_attempt_at_ms: u64) -> Result<()>;
     async fn mark_delivery_dead(&self, id: &str) -> Result<()>;

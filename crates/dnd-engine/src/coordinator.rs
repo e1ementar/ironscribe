@@ -33,7 +33,7 @@ use dnd_domain::model::{
     CombatMode, Condition, Item, ItemStatus, Locale, RollId, RulesetKind, TurnNumber,
     TurnTriggerMode, UserId,
 };
-use dnd_domain::scenario::{FrontClock, ScenarioGraph, SceneId};
+use dnd_domain::scenario::{FrontClock, ScenarioGraph, SceneId, SceneKind};
 use dnd_domain::window::{
     ActionWindow, PlayerSlotState, RollOutcome, StakesChoice, StakesProposal, TieBreaker,
     VoteOption, VoteWindowState, WindowError, WindowId, WindowKind, WindowPreset, WindowStatus,
@@ -87,6 +87,8 @@ pub enum EngineError {
     OneshotResolving,
     #[error("a quick action requires an empty slot")]
     QuickActionSlotTaken,
+    #[error("quick action is already being checked")]
+    QuickActionInFlight,
     #[error("only a campaign DM can replace the active oneshot")]
     NotCampaignDm,
     #[error("invalid scene transition: {0}")]
@@ -234,7 +236,41 @@ pub struct TurnCoordinator {
     generating_chats: Mutex<HashSet<i64>>,
     /// Per-(`window_id`, `user_id`) anti-spam counters: (`questions_asked`, `stakes_recalcs`, `last_seq`).
     window_usage: Mutex<WindowUsageMap>,
+    /// In-flight quick-action keys: (`window_id`, `user_id`).
+    quick_action_inflight: Mutex<HashSet<(String, UserId)>>,
     usage_seq: std::sync::atomic::AtomicU64,
+}
+
+/// RAII guard: holds a quick-action key in-flight until dropped.
+struct QuickActionGuard<'a> {
+    inflight: &'a Mutex<HashSet<(String, UserId)>>,
+    key: (String, UserId),
+}
+
+impl<'a> QuickActionGuard<'a> {
+    fn acquire(
+        inflight: &'a Mutex<HashSet<(String, UserId)>>,
+        window_id: String,
+        user: UserId,
+    ) -> Option<Self> {
+        let key = (window_id, user);
+        let mut set = inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !set.insert(key.clone()) {
+            return None;
+        }
+        Some(Self { inflight, key })
+    }
+}
+
+impl Drop for QuickActionGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 fn compute_turn_metadata(
@@ -495,6 +531,7 @@ impl TurnCoordinator {
             scenario,
             generating_chats: Mutex::new(HashSet::new()),
             window_usage: Mutex::new(HashMap::new()),
+            quick_action_inflight: Mutex::new(HashSet::new()),
             usage_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -572,10 +609,37 @@ impl TurnCoordinator {
         scene_id: &str,
     ) -> Option<(String, String)> {
         let scenario = self.scenario_for_campaign(campaign_id).await.ok()?;
-        scenario
-            .scenes
-            .get(&SceneId(scene_id.to_string()))
-            .map(|scene| (scene.title.clone(), scene.player_intro.clone()))
+        let scene_id = SceneId(scene_id.to_owned());
+        let scene = scenario.scenes.get(&scene_id)?;
+        let stored_intro = scene.player_intro.trim();
+        let legacy_starter_intro = scenario.id == "ashen-dawn"
+            && stored_intro == "За окном ливень. У камина спорят о пропавших учениках гильдии.";
+        let intro = if !scene.is_start || (!stored_intro.is_empty() && !legacy_starter_intro) {
+            scene.player_intro.as_str()
+        } else if scenario.id == self.scenario.id
+            && scenario.version == self.scenario.version
+            && let Some(bundled) = self.scenario.scenes.get(&scene_id)
+            && !bundled.player_intro.trim().is_empty()
+        {
+            // Older copies of the bundled adventure can lack the public intro field.
+            bundled.player_intro.as_str()
+        } else if !stored_intro.is_empty() {
+            scene.player_intro.as_str()
+        } else {
+            match scene.kind {
+                SceneKind::Combat | SceneKind::BossFinale => {
+                    "Начинается бой. Оцените, откуда исходит опасность, и решите, как на нее ответить."
+                }
+                SceneKind::Social => {
+                    "Начните с разговора: выясните, что здесь произошло и кому нужна помощь."
+                }
+                SceneKind::Chase => {
+                    "Начинается погоня. Осмотритесь и выберите, как сократить расстояние или оторваться."
+                }
+                _ => "",
+            }
+        };
+        Some((scene.title.clone(), intro.to_owned()))
     }
 
     pub(crate) async fn load_campaign(&self, id: &CampaignId) -> Result<Campaign, EngineError> {
@@ -1016,8 +1080,9 @@ impl TurnCoordinator {
             .into_iter()
             .find(|sheet| sheet.owner == user)
         {
-            let can_switch = if campaign.turn.0 == 1 {
-                self.storage
+            let can_switch = campaign.turn.0 == 1
+                && self
+                    .storage
                     .get_open_window(campaign_id)
                     .await?
                     .is_none_or(|w| {
@@ -1026,10 +1091,7 @@ impl TurnCoordinator {
                                 w.slots.get(&user),
                                 Some(PlayerSlotState::ActionRecorded { .. })
                             )
-                    })
-            } else {
-                false
-            };
+                    });
             if can_switch {
                 let updated = build_pregen_for_scenario(
                     &scenario,
@@ -1170,6 +1232,9 @@ impl TurnCoordinator {
         text: String,
         now_ms: u64,
     ) -> Result<SubmitOutcome, EngineError> {
+        let _guard =
+            QuickActionGuard::acquire(&self.quick_action_inflight, window_id.0.clone(), user)
+                .ok_or(EngineError::QuickActionInFlight)?;
         self.submit_action_inner(campaign_id, user, text, 0, now_ms, Some(window_id))
             .await
     }
@@ -1180,6 +1245,9 @@ impl TurnCoordinator {
         user: UserId,
         now_ms: u64,
     ) -> Result<(), EngineError> {
+        if window.status != WindowStatus::Open {
+            return Err(EngineError::OneshotResolving);
+        }
         if &window.id != expected || now_ms >= window.deadline_ms {
             return Err(EngineError::NoOpenWindow);
         }

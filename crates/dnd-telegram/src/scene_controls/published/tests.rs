@@ -39,9 +39,13 @@ async fn telegram_stub(
         reader.read_exact(&mut body).await.unwrap();
         let mut payload: Value = serde_json::from_slice(&body).unwrap();
         let result = if path.ends_with("/sendmessage") {
-            message_id += 1;
-            payload["sent_id"] = json!(message_id);
-            json!({"message_id": message_id, "date": 1, "chat": chat, "text": payload["text"]})
+            if payload.get("ephemeral_message_parameters").is_some() {
+                json!({"message_id": 0, "ephemeral_message_id": 1, "date": 1, "chat": chat, "text": payload["text"]})
+            } else {
+                message_id += 1;
+                payload["sent_id"] = json!(message_id);
+                json!({"message_id": message_id, "date": 1, "chat": chat, "text": payload["text"]})
+            }
         } else if path.ends_with("/editmessagereplymarkup") {
             json!({"message_id": payload["message_id"], "date": 1, "chat": chat, "text": "Карточка"})
         } else {
@@ -90,7 +94,7 @@ impl TestBot {
         };
         let coordinator = Arc::new(TurnCoordinator::new(
             Arc::new(storage),
-            Arc::new(MockLlmProvider::new(vec![response; 2])),
+            Arc::new(MockLlmProvider::new(vec![response; 1])),
             "mock".to_owned(),
             starter_oneshot_ashen_dawn(),
         ));
@@ -198,7 +202,15 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
         let ask = find_button(&published, "Расспросить");
         let more = find_button(&published, "Еще");
         api.click(more, 10, None).await;
-        let extra = api.requests().pop().unwrap();
+        let reqs = api.requests();
+        let extra = reqs
+            .iter()
+            .find(|r| r.get("ephemeral_message_parameters").is_some() || r.get("sent_id").is_some())
+            .cloned()
+            .unwrap();
+        if chat_id < 0 {
+            assert!(!extra["ephemeral_message_parameters"].is_null());
+        }
         let scout = find_button(&extra, "Осмотреть сцену");
         assert!(scout.starts_with(ACTION_PREFIX));
         assert!(
@@ -240,7 +252,12 @@ async fn published_buttons_execute_once_and_keep_group_stakes_private() {
         } else {
             "Расспрашиваю собеседников"
         }));
-        assert!(!card.to_string().contains("ЛИЧНАЯ"));
+        if chat_id < 0 {
+            assert!(!card.to_string().contains("ЛИЧНАЯ"));
+        } else {
+            assert!(card.to_string().contains("Ставки"));
+            assert!(card.to_string().contains("ЛИЧНАЯ ЦЕНА"));
+        }
         assert!(find_button(card, "🎲 Рискнуть").starts_with(crate::CB_PREFIX_ROLL));
         let price = find_button(card, "Цена риска");
         api.click(price, 11, None).await;
@@ -402,4 +419,171 @@ async fn scene_buttons_recheck_the_window_scene_and_hero() {
     storage.upsert_window(&window).await.unwrap();
     api.click(ask, 10, None).await;
     assert_eq!(api.requests()[0]["text"], "Этот ход уже закрыт.");
+}
+
+#[tokio::test]
+async fn long_stakes_and_missing_dc_in_group_use_ephemeral_without_dc_zero() {
+    let mut api =
+        TestBot::new(json!({"id":-100,"type":"supergroup","title":"Test","is_forum":true})).await;
+    let (campaign, mut window) = api
+        .ctx
+        .coordinator
+        .start_oneshot(
+            -100,
+            None,
+            UserId(10),
+            WindowPreset::LiveEvening15m,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    let long_cost = "Очень длинное последствие провала. ".repeat(12);
+    window.slots.insert(
+        UserId(10),
+        PlayerSlotState::ActionRecorded {
+            text: "Осмотреться".into(),
+            source_message_id: 0,
+            stakes: Some(Box::new(dnd_domain::window::StakesProposal {
+                understood_intent: "Тест".into(),
+                check_label: Some("Внимание".into()),
+                formula: None,
+                difficulty_label: None,
+                dc: None,
+                failure_cost: long_cost.clone(),
+                safe_fallback: "Отойти".into(),
+                message_id: None,
+                leverage_label: None,
+                leverage_hook_id: None,
+                is_save: false,
+                formula_breakdown: None,
+                chosen_branch: dnd_domain::window::StakesChoice::default(),
+            })),
+            stakes_message_id: None,
+            confirmed: false,
+            ready: false,
+            action_rev: 1,
+            locked_roll: None,
+        },
+    );
+    api.ctx
+        .coordinator
+        .storage
+        .upsert_window(&window)
+        .await
+        .unwrap();
+    let token = short_token();
+    api.ctx
+        .coordinator
+        .storage
+        .put_ui_callback(&UiCallback {
+            token: token.clone(),
+            campaign_id: campaign.id,
+            user_id: UserId(10),
+            action_kind: "scene_stakes".into(),
+            payload: json!({"window_id": window.id.0, "action_rev": 1}),
+            expires_at_ms: callback_expiry_for_window(&window, now_ms()),
+        })
+        .await
+        .unwrap();
+    api.click(&format!("{STAKES_PREFIX}{token}:0"), 10, None)
+        .await;
+    let reqs = api.requests();
+    let eph = reqs
+        .iter()
+        .find(|r| r.get("ephemeral_message_parameters").is_some())
+        .expect("expected ephemeral stakes message");
+    let text = eph["text"].as_str().unwrap();
+    assert!(text.contains(long_cost.trim()), "{text}");
+    assert!(!text.contains("DC 0"), "{text}");
+    assert!(!text.contains("DC "), "{text}");
+}
+
+#[tokio::test]
+async fn answer_toast_truncates_by_utf16_units_with_ellipsis() {
+    let mut api =
+        TestBot::new(json!({"id":-100,"type":"supergroup","title":"Test","is_forum":true})).await;
+    for sample in ["а".repeat(250), "🎲".repeat(120)] {
+        let q = api.query(10, "noop", None, 21);
+        answer_toast(&api.bot, &api.ctx, &q, &sample, true).await;
+    }
+    let reqs = api.requests();
+    assert_eq!(reqs.len(), 2);
+    for req in reqs {
+        let text = req["text"].as_str().unwrap();
+        assert!(text.encode_utf16().count() <= 200, "{text}");
+        assert!(text.ends_with('…'), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn more_menu_recomputes_dynamic_ally_plan() {
+    let mut api =
+        TestBot::new(json!({"id":-100,"type":"supergroup","title":"Test","is_forum":true})).await;
+    let (campaign, window) = api
+        .ctx
+        .coordinator
+        .start_oneshot(
+            -100,
+            None,
+            UserId(10),
+            WindowPreset::LiveEvening15m,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    api.ctx
+        .coordinator
+        .join_with_pregen(
+            &campaign.id,
+            UserId(11),
+            dnd_rules::pregens::PregenArchetype::Fighter,
+        )
+        .await
+        .unwrap();
+    crate::delivery::send_started_oneshot(
+        &api.bot,
+        ChatTarget::from_db(-100, None),
+        &api.ctx,
+        &campaign,
+        &window,
+        false,
+        now_ms(),
+    )
+    .await
+    .unwrap();
+    let published = api.requests().pop().unwrap();
+    let more = find_button(&published, "Еще");
+    let mut live = api
+        .ctx
+        .coordinator
+        .storage
+        .get_open_window(&campaign.id)
+        .await
+        .unwrap()
+        .unwrap();
+    live.record_action(UserId(11), "Прикрою дверь".into(), 99, None)
+        .unwrap();
+    api.ctx
+        .coordinator
+        .storage
+        .upsert_window(&live)
+        .await
+        .unwrap();
+    api.click(more, 10, None).await;
+    let reqs = api.requests();
+    let extra = reqs
+        .iter()
+        .find(|r| r.get("ephemeral_message_parameters").is_some())
+        .expect("expected ephemeral more panel");
+    let has_help = extra["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .any(|btn| {
+            btn["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Помочь"))
+        });
+    assert!(has_help, "{extra:?}");
 }

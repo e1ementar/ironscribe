@@ -87,6 +87,10 @@ jobs:
         env:
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --workspace --locked
+      - name: Check playtest campaigns and reports
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: python3 -B scripts/test-playtest.py
 
   postgres-tests:
     name: PostgreSQL Integration Tests
