@@ -85,6 +85,10 @@ pub enum EngineError {
     },
     #[error("the current oneshot is still resolving")]
     OneshotResolving,
+    #[error("a quick action requires an empty slot")]
+    QuickActionSlotTaken,
+    #[error("quick action is already being checked")]
+    QuickActionInFlight,
     #[error("only a campaign DM can replace the active oneshot")]
     NotCampaignDm,
     #[error("invalid scene transition: {0}")]
@@ -232,7 +236,41 @@ pub struct TurnCoordinator {
     generating_chats: Mutex<HashSet<i64>>,
     /// Per-(`window_id`, `user_id`) anti-spam counters: (`questions_asked`, `stakes_recalcs`, `last_seq`).
     window_usage: Mutex<WindowUsageMap>,
+    /// In-flight quick-action keys: (`window_id`, `user_id`).
+    quick_action_inflight: Mutex<HashSet<(String, UserId)>>,
     usage_seq: std::sync::atomic::AtomicU64,
+}
+
+/// RAII guard: holds a quick-action key in-flight until dropped.
+struct QuickActionGuard<'a> {
+    inflight: &'a Mutex<HashSet<(String, UserId)>>,
+    key: (String, UserId),
+}
+
+impl<'a> QuickActionGuard<'a> {
+    fn acquire(
+        inflight: &'a Mutex<HashSet<(String, UserId)>>,
+        window_id: String,
+        user: UserId,
+    ) -> Option<Self> {
+        let key = (window_id, user);
+        let mut set = inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !set.insert(key.clone()) {
+            return None;
+        }
+        Some(Self { inflight, key })
+    }
+}
+
+impl Drop for QuickActionGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.key);
+    }
 }
 
 fn compute_turn_metadata(
@@ -493,6 +531,7 @@ impl TurnCoordinator {
             scenario,
             generating_chats: Mutex::new(HashSet::new()),
             window_usage: Mutex::new(HashMap::new()),
+            quick_action_inflight: Mutex::new(HashSet::new()),
             usage_seq: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -1173,7 +1212,6 @@ impl TurnCoordinator {
         entry.2 = seq;
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn submit_action(
         &self,
         campaign_id: &CampaignId,
@@ -1182,6 +1220,57 @@ impl TurnCoordinator {
         source_message_id: i64,
         now_ms: u64,
     ) -> Result<SubmitOutcome, EngineError> {
+        self.submit_action_inner(campaign_id, user, text, source_message_id, now_ms, None)
+            .await
+    }
+
+    pub async fn submit_scene_action(
+        &self,
+        campaign_id: &CampaignId,
+        window_id: &WindowId,
+        user: UserId,
+        text: String,
+        now_ms: u64,
+    ) -> Result<SubmitOutcome, EngineError> {
+        let _guard =
+            QuickActionGuard::acquire(&self.quick_action_inflight, window_id.0.clone(), user)
+                .ok_or(EngineError::QuickActionInFlight)?;
+        self.submit_action_inner(campaign_id, user, text, 0, now_ms, Some(window_id))
+            .await
+    }
+
+    fn check_quick_action_slot(
+        window: &ActionWindow,
+        expected: &WindowId,
+        user: UserId,
+        now_ms: u64,
+    ) -> Result<(), EngineError> {
+        if window.status != WindowStatus::Open {
+            return Err(EngineError::OneshotResolving);
+        }
+        if &window.id != expected || now_ms >= window.deadline_ms {
+            return Err(EngineError::NoOpenWindow);
+        }
+        if matches!(
+            window.slots.get(&user),
+            Some(PlayerSlotState::ActionRecorded { .. })
+        ) {
+            return Err(EngineError::QuickActionSlotTaken);
+        }
+        Ok(window.can_accept_action(user)?)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn submit_action_inner(
+        &self,
+        campaign_id: &CampaignId,
+        user: UserId,
+        text: String,
+        source_message_id: i64,
+        now_ms: u64,
+        expected_window: Option<&WindowId>,
+    ) -> Result<SubmitOutcome, EngineError> {
+        let started = std::time::Instant::now();
         let campaign = self.load_campaign(campaign_id).await?;
         Self::require_member(&campaign, user)?;
         let initial_window = self
@@ -1191,6 +1280,9 @@ impl TurnCoordinator {
             .ok_or(EngineError::NoOpenWindow)?;
         if initial_window.status != WindowStatus::Open {
             return Err(EngineError::OneshotResolving);
+        }
+        if let Some(expected) = expected_window {
+            Self::check_quick_action_slot(&initial_window, expected, user, now_ms)?;
         }
         if initial_window.kind == WindowKind::Action {
             // Check unconsciousness before `can_accept_action` because unconscious heroes are
@@ -1221,18 +1313,23 @@ impl TurnCoordinator {
             });
         }
 
-        let stakes = match self
+        let mut stakes = match self
             .propose_stakes_or_answer(
                 &campaign,
                 &initial_window,
                 user,
                 &text,
                 source_message_id,
-                questions_used < MAX_QUESTIONS_PER_WINDOW,
+                expected_window.is_none() && questions_used < MAX_QUESTIONS_PER_WINDOW,
             )
             .await?
         {
             StakesOrAnswer::Answer(answer) => {
+                if expected_window.is_some() {
+                    return Err(EngineError::Llm(LlmError::InvalidResponse(
+                        "stakes router answered a quick action without proposing stakes".into(),
+                    )));
+                }
                 self.bump_window_usage(&initial_window.id.0, user, true);
                 // Persist brief Q&A trace so DM remembers answers given before turn resolution.
                 let qa_note = format!(
@@ -1259,6 +1356,9 @@ impl TurnCoordinator {
                 *stakes
             }
         };
+        if expected_window.is_some() {
+            stakes.message_id = None;
+        }
 
         for attempt in 0..3 {
             let mut window = self
@@ -1269,7 +1369,23 @@ impl TurnCoordinator {
             if window.id != initial_window.id {
                 return Err(EngineError::NoOpenWindow);
             }
+            if let Some(expected) = expected_window {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Self::check_quick_action_slot(
+                    &window,
+                    expected,
+                    user,
+                    now_ms.saturating_add(elapsed),
+                )?;
+            }
             window.record_action(user, text.clone(), source_message_id, Some(stakes.clone()))?;
+            if expected_window.is_some()
+                && let Some(PlayerSlotState::ActionRecorded { action_rev, .. }) =
+                    window.slots.get_mut(&user)
+            {
+                // A canceled quick action must not leave a button that confirms its replacement.
+                *action_rev = (1 << 31) | u32::try_from(window.version).unwrap_or(u32::MAX);
+            }
             match self.storage.upsert_window(&window).await {
                 Ok(saved) => {
                     let action_rev = saved.slot_action_rev(user).unwrap_or(1);
