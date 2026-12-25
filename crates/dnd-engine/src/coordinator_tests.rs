@@ -1613,6 +1613,15 @@ async fn zero_hp_applies_unconscious_and_healing_removes_it() {
             .iter()
             .any(|s| s.contains("без сознания"))
     );
+    let story1 = res1.public_story.as_ref().expect("public_story on 0 HP");
+    assert!(
+        story1
+            .lines
+            .iter()
+            .chain(&story1.mechanics)
+            .any(|s| s.contains("Без сознания")),
+        "{story1:?}"
+    );
     match coordinator
         .submit_action(&campaign.id, UserId(1), "встаю сам".into(), 3, 3_500)
         .await
@@ -1653,6 +1662,18 @@ async fn zero_hp_applies_unconscious_and_healing_removes_it() {
         res2.state_changes
             .iter()
             .any(|s| s.contains("приходит в сознание"))
+    );
+    let story2 = res2
+        .public_story
+        .as_ref()
+        .expect("public_story on heal from 0 HP");
+    assert!(
+        story2
+            .lines
+            .iter()
+            .chain(&story2.mechanics)
+            .any(|s| s.contains("снято состояние «Без сознания»")),
+        "{story2:?}"
     );
     assert!(matches!(
         res2.next_window
